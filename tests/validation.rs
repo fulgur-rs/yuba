@@ -132,7 +132,8 @@ mod external {
                 } else {
                     page.destination("鶴", yuba::Destination::Fit)?;
                 }
-                page.finish()?;
+                let page_id = page.finish_with(|_| {})?;
+                doc.bookmark(i as i32, line, false, page_id, yuba::Destination::Fit)?;
                 doc.flush()?;
             }
             let meta = Metadata {

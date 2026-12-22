@@ -4,6 +4,10 @@ use std::io::{self, Result, Write};
 const BATCH: usize = 128;
 const LIMIT: usize = 65536;
 const MAX_OFFSET: u64 = 9_999_999_999;
+// Classic xref offsets use at most 34 bits. Keeping the page marker here
+// avoids allocating a second index for navigation.
+const PAGE: u64 = 1 << 63;
+const _: () = assert!(MAX_OFFSET < PAGE);
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -103,6 +107,16 @@ impl<W: Write> Writer<W> {
         let id = i32::try_from(self.offsets.len()).map_err(|_| invalid("too many objects"))?;
         self.offsets.push(0);
         Ok(Ref::new(id))
+    }
+    pub fn page_object(&mut self, id: Ref, write: impl FnOnce(&mut Chunk)) -> Result<()> {
+        self.object(id, write)?;
+        self.offsets[id.get() as usize] |= PAGE;
+        Ok(())
+    }
+    pub fn is_page(&self, id: Ref) -> bool {
+        self.offsets
+            .get(id.get() as usize)
+            .is_some_and(|v| v & PAGE != 0)
     }
     pub fn object(&mut self, id: Ref, write: impl FnOnce(&mut Chunk)) -> Result<()> {
         if self.failed {
@@ -220,6 +234,7 @@ fn write_index(
     let mut out = io::BufWriter::with_capacity(LIMIT, out);
     write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
     for offset in &offsets[1..] {
+        let offset = offset & !PAGE;
         write!(out, "{offset:010} 00000 n\r\n")?;
     }
     let info = info

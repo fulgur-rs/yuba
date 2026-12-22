@@ -419,7 +419,7 @@ impl<'a, W: Write> Page<'a, W> {
                     }
                     None
                 };
-                w.object(id, |c| {
+                w.page_object(id, |c| {
                     let mut p = c.page(id);
                     p.parent(parent);
                     marks.write(&mut p);
@@ -484,7 +484,7 @@ impl<W: Write> Document<W> {
         let id = self.writer.reserve()?;
         let annotations = defer.then(|| self.annotation_list(id)).transpose()?;
         let parent = add(&mut self.writer, &mut self.tree, 0, id, 1)?;
-        self.writer.object(id, |c| {
+        self.writer.page_object(id, |c| {
             let mut page = c.page(id);
             page.parent(parent);
             if let Some(list) = &annotations {

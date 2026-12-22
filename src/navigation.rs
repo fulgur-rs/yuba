@@ -52,20 +52,9 @@ impl<W: Write> Page<'_, W> {
         if self.doc.destinations.defined.contains_key(&key) {
             return Err(invalid("duplicate named destination"));
         }
-        if let Destination::Position { x, y, zoom } = view
-            && (!x.is_finite() || !y.is_finite() || zoom.is_some_and(|v| !v.is_finite() || v <= 0.))
-        {
-            return Err(invalid("invalid destination coordinates"));
-        }
+        view.check()?;
         let page = self.drawing.marks.page(&mut self.doc.writer)?;
-        let id = self.doc.reserve()?;
-        self.doc.object(id, |c| {
-            let dest = c.destination(id).page(page);
-            match view {
-                Destination::Fit => dest.fit(),
-                Destination::Position { x, y, zoom } => dest.xyz(x, y, zoom),
-            }
-        })?;
+        let id = view.write(&mut self.doc.writer, page)?;
         self.doc.destinations.pending.remove(&key);
         self.doc.destinations.defined.insert(key, id);
         Ok(id)
@@ -127,5 +116,38 @@ impl<W: Write> Page<'_, W> {
             self.doc.destinations.pending.insert(key);
         }
         Ok(id)
+    }
+}
+
+impl Destination {
+    pub(crate) fn check(self) -> Result<()> {
+        if let Destination::Position { x, y, zoom } = self
+            && (!x.is_finite() || !y.is_finite() || zoom.is_some_and(|v| !v.is_finite() || v <= 0.))
+        {
+            return Err(invalid("invalid destination coordinates"));
+        }
+        Ok(())
+    }
+    fn write(self, w: &mut Writer<impl Write>, page: Ref) -> Result<Ref> {
+        let id = w.reserve()?;
+        w.object(id, |c| {
+            let dest = c.destination(id).page(page);
+            match self {
+                Destination::Fit => dest.fit(),
+                Destination::Position { x, y, zoom } => dest.xyz(x, y, zoom),
+            }
+        })?;
+        Ok(id)
+    }
+}
+impl<W: Write> crate::Document<W> {
+    /// Write a destination for a page already emitted by this document.
+    /// The reference can be shared by multiple deferred annotations.
+    pub fn destination(&mut self, page: Ref, view: Destination) -> Result<Ref> {
+        if !self.writer.is_page(page) {
+            return Err(invalid("destination requires an emitted page"));
+        }
+        view.check()?;
+        view.write(&mut self.writer, page)
     }
 }

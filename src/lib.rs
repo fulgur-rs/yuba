@@ -2,6 +2,7 @@
 mod attachment;
 mod name_tree;
 mod navigation;
+mod outline;
 pub use attachment::{AssociationKind, Attachment};
 pub use navigation::{Destination, LinkTarget};
 mod color;
@@ -82,6 +83,7 @@ pub struct Document<W: Write> {
     labels: labels::Labels,
     files: attachment::Files,
     destinations: navigation::Destinations,
+    outline: outline::Outline,
     tags: Option<Box<tagging::Structure>>,
     tree: Vec<page::Node>,
     open: bool,
@@ -123,6 +125,7 @@ impl<W: Write> Document<W> {
             labels: Default::default(),
             files: Default::default(),
             destinations: Default::default(),
+            outline: Default::default(),
             tags: None,
             tree: Vec::new(),
             open: false,
@@ -222,12 +225,16 @@ impl<W: Write> Document<W> {
             .transpose()?;
         let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
+        let outline = self.outline.finish(&mut self.writer)?;
         let files = self.files.finish(&mut self.writer)?;
         let dests = self.destinations.finish(&mut self.writer)?;
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
             files.write(&mut catalog, dests);
+            if let Some(id) = outline {
+                catalog.outlines(id);
+            }
             if let Some(id) = self.profiles.intent {
                 catalog
                     .insert(pdf_writer::Name(b"OutputIntents"))

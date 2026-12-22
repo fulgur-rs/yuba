@@ -101,6 +101,10 @@ impl Stroke {
         }
         Ok(())
     }
+    pub(crate) fn apply(&self, c: &mut Content) {
+        self.color.apply(c, true);
+        self.apply_style(c);
+    }
     pub(crate) fn apply_style(&self, c: &mut Content) {
         c.set_line_width(self.width)
             .set_line_cap(match self.cap {
@@ -197,8 +201,7 @@ fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke
         f.color.apply(c, false);
     }
     if let Some(s) = stroke {
-        s.color.apply(c, true);
-        s.apply_style(c);
+        s.apply(c);
     }
     append(c, path);
     match (fill.map(|f| f.rule), stroke.is_some()) {

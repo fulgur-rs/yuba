@@ -352,3 +352,55 @@ fn outline_only_page_has_ink_without_text_or_font_resources() {
     let pixels = raster.stdout.strip_prefix(b"P6\n100 100\n255\n").unwrap();
     assert!(pixels.iter().filter(|&&v| v == 0).count() > 500);
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP and pdftotext"]
+fn stroke_text_is_scoped_and_extractable_once() -> std::io::Result<()> {
+    use yuba::paint::{Color, Stroke};
+    let data = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data.clone(), 0, &[])?;
+    let mut page = doc.start_page(240., 100.)?;
+    let stroke = Stroke {
+        color: Color::Rgb(0, 0, 255),
+        width: 1.5,
+        ..Default::default()
+    };
+    let glyph = Glyph {
+        id: face.glyph_index('日').unwrap().0,
+        x: 10.,
+        y: 25.,
+        text: "日",
+    };
+    page.stroke_clustered_glyphs(font, 60., [(0, glyph)], &stroke, false)?;
+    let glyph = Glyph { x: 72., ..glyph };
+    page.stroke_clustered_glyphs(font, 60., [(0, glyph)], &stroke, true)?;
+    let glyph = Glyph { x: 134., ..glyph };
+    page.stroke_glyph_outlines(font, 60., [glyph], &stroke)?;
+    page.draw_glyphs(font, 60., &[glyph])?;
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("1 Tr") && raw.contains("2 Tr"));
+    let mut child = Command::new("pdftotext")
+        .args(["-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&pdf)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>(),
+        "日日日"
+    );
+    Ok(())
+}

@@ -34,6 +34,28 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
+        self.outlines(id, size, glyphs, None)
+    }
+
+    /// Stroke only the outlines, leaving extraction to a subsequent text pass.
+    pub fn stroke_glyph_outlines<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        stroke: &crate::paint::Stroke,
+    ) -> Result<()> {
+        stroke.validate()?;
+        self.outlines(id, size, glyphs, Some(stroke))
+    }
+
+    fn outlines<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        stroke: Option<&crate::paint::Stroke>,
+    ) -> Result<()> {
         let font = self
             .doc
             .fonts
@@ -55,6 +77,9 @@ impl<W: Write> Page<'_, W> {
         }
         let scale = size / f32::from(face.units_per_em());
         let mut outline = Outline::default();
+        if let Some(style) = stroke {
+            style.apply(self.drawing.content.save_state());
+        }
         for g in glyphs {
             self.before_glyph(&g, face.number_of_glyphs())?;
             if face.outline_glyph(GlyphId(g.id), &mut outline).is_none() {
@@ -67,8 +92,15 @@ impl<W: Write> Page<'_, W> {
                 return Err(invalid("invalid transformed glyph outline"));
             };
             crate::paint::append(&mut self.drawing.content, &path);
-            self.drawing.content.fill_nonzero();
+            if stroke.is_some() {
+                self.drawing.content.stroke();
+            } else {
+                self.drawing.content.fill_nonzero();
+            }
             outline.0 = path.clear();
+        }
+        if stroke.is_some() {
+            self.drawing.content.restore_state();
         }
         Ok(())
     }

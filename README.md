@@ -28,6 +28,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 組版済みの字形は `draw_glyphs` や `draw_glyphs_iter` に直接渡せます。`draw_clustered_glyphs` は同じキーを持つ連続した字形に先頭の抽出用文字列を一度だけ割り当てます。範囲全体の抽出文字列を指定する場合は `draw_glyphs_with_actual_text` を使います。改ページで同じ行を複数ページに描く場合は、文字抽出を担当するページ以外で `draw_glyph_outlines` を使うと、抽出文字列の重複を避けられます。これらは `default-features = false` でも利用できます。
 
+`stroke_clustered_glyphs` は抽出可能な文字に線を引きます。最後の引数を `true` にすると、現在の塗り色で字形を塗ってから線を描きます。線を先に描く場合は `stroke_glyph_outlines` に続けて `draw_clustered_glyphs` を使います。線だけを輪郭で描くため、文字列は一度だけ抽出されます。
+
 [縦書きと横書きのサンプル](examples/text.rs) は日本語フォントを引数に取ります。
 
 ```sh

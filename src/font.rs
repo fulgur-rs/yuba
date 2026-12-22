@@ -156,7 +156,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.draw_run(id, size, glyphs.into_iter().map(|g| (None, g)), None)
+        self.draw_run(id, size, glyphs.into_iter().map(|g| (None, g)), None, None)
     }
 
     /// Draw positioned glyphs in visual order with one logical replacement
@@ -177,6 +177,7 @@ impl<W: Write> Page<'_, W> {
             size,
             glyphs.into_iter().map(|g| (None, g)),
             Some(actual_text),
+            None,
         )
     }
 
@@ -196,6 +197,27 @@ impl<W: Write> Page<'_, W> {
             size,
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
+            None,
+        )
+    }
+
+    /// Stroke selectable glyphs, optionally filling them first with the
+    /// current fill color. The text mode and stroke style are scoped to this run.
+    pub fn stroke_clustered_glyphs<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
+        stroke: &crate::paint::Stroke,
+        fill: bool,
+    ) -> Result<()> {
+        stroke.validate()?;
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
+            None,
+            Some((stroke, fill)),
         )
     }
 
@@ -205,6 +227,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl Iterator<Item = (Option<usize>, Glyph<'t>)>,
         actual_text: Option<&str>,
+        stroke: Option<(&crate::paint::Stroke, bool)>,
     ) -> Result<()> {
         let mut glyphs = glyphs.peekable();
         let font = self
@@ -230,10 +253,21 @@ impl<W: Write> Page<'_, W> {
                 .properties()
                 .actual_text(pdf_writer::TextStr(text));
         }
+        if let Some((style, _)) = stroke {
+            style.apply(self.drawing.content.save_state());
+        }
         self.drawing
             .content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
+        if let Some((_, fill)) = stroke {
+            use pdf_writer::types::TextRenderingMode;
+            self.drawing.content.set_text_rendering_mode(if fill {
+                TextRenderingMode::FillStroke
+            } else {
+                TextRenderingMode::Stroke
+            });
+        }
         let count = font.count;
         let mut in_cluster = false;
         while let Some((key, g)) = glyphs.next() {
@@ -264,6 +298,9 @@ impl<W: Write> Page<'_, W> {
             in_cluster = continues;
         }
         self.drawing.content.end_text();
+        if stroke.is_some() {
+            self.drawing.content.restore_state();
+        }
         if actual_text.is_some() {
             self.drawing.content.end_marked_content();
         }

@@ -1,0 +1,279 @@
+//! Solid vector paint. Coordinates are in points unless a transform is active.
+use crate::{
+    geom::{Path, PathSegment, Point, Transform},
+    writer::invalid,
+};
+use pdf_writer::{
+    Content, Rect,
+    types::{LineCapStyle, LineJoinStyle},
+};
+use std::io::Result;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Gray(u8),
+    Rgb(u8, u8, u8),
+    Cmyk(u8, u8, u8, u8),
+}
+
+impl Color {
+    fn apply(self, c: &mut Content, stroke: bool) {
+        let n = |v: u8| f32::from(v) / 255.;
+        match (self, stroke) {
+            (Self::Gray(g), false) => c.set_fill_gray(n(g)),
+            (Self::Gray(g), true) => c.set_stroke_gray(n(g)),
+            (Self::Rgb(r, g, b), false) => c.set_fill_rgb(n(r), n(g), n(b)),
+            (Self::Rgb(r, g, b), true) => c.set_stroke_rgb(n(r), n(g), n(b)),
+            (Self::Cmyk(a, b, y, k), false) => c.set_fill_cmyk(n(a), n(b), n(y), n(k)),
+            (Self::Cmyk(a, b, y, k), true) => c.set_stroke_cmyk(n(a), n(b), n(y), n(k)),
+        };
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Fill {
+    pub color: Color,
+    pub rule: FillRule,
+}
+impl From<Color> for Fill {
+    fn from(color: Color) -> Self {
+        Self {
+            color,
+            rule: FillRule::NonZero,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum LineJoin {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub enum LineCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+#[derive(Debug, Clone)]
+pub struct Stroke {
+    pub color: Color,
+    pub width: f32,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f32,
+    pub dash: Vec<f32>,
+    pub dash_offset: f32,
+}
+impl Default for Stroke {
+    fn default() -> Self {
+        Self {
+            color: Color::Gray(0),
+            width: 1.,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 10.,
+            dash: Vec::new(),
+            dash_offset: 0.,
+        }
+    }
+}
+impl Stroke {
+    fn validate(&self) -> Result<()> {
+        if !self.width.is_finite()
+            || self.width < 0.
+            || !self.miter_limit.is_finite()
+            || self.miter_limit < 1.
+            || !self.dash_offset.is_finite()
+            || self.dash_offset < 0.
+            || self.dash.iter().any(|d| !d.is_finite() || *d < 0.)
+            || (!self.dash.is_empty() && self.dash.iter().all(|d| *d == 0.))
+        {
+            return Err(invalid("invalid stroke parameters"));
+        }
+        Ok(())
+    }
+    fn apply(&self, c: &mut Content) {
+        self.color.apply(c, true);
+        c.set_line_width(self.width)
+            .set_line_cap(match self.cap {
+                LineCap::Butt => LineCapStyle::ButtCap,
+                LineCap::Round => LineCapStyle::RoundCap,
+                LineCap::Square => LineCapStyle::ProjectingSquareCap,
+            })
+            .set_line_join(match self.join {
+                LineJoin::Miter => LineJoinStyle::MiterJoin,
+                LineJoin::Round => LineJoinStyle::RoundJoin,
+                LineJoin::Bevel => LineJoinStyle::BevelJoin,
+            })
+            .set_miter_limit(self.miter_limit)
+            .set_dash_pattern(self.dash.iter().copied(), self.dash_offset);
+    }
+}
+
+fn matrix(t: Transform) -> [f32; 6] {
+    [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
+}
+
+fn append(c: &mut Content, path: &Path) {
+    let mut start = Point::zero();
+    let mut prev = start;
+    for segment in path.segments() {
+        prev = match segment {
+            PathSegment::MoveTo(p) => {
+                c.move_to(p.x, p.y);
+                start = p;
+                p
+            }
+            PathSegment::LineTo(p) => {
+                c.line_to(p.x, p.y);
+                p
+            }
+            PathSegment::QuadTo(q, p) => {
+                // Degree elevation. Use f64 for the intermediate weighted sum.
+                let mix = |a: f32, b: f32| ((f64::from(a) + 2. * f64::from(b)) / 3.) as f32;
+                c.cubic_to(
+                    mix(prev.x, q.x),
+                    mix(prev.y, q.y),
+                    mix(p.x, q.x),
+                    mix(p.y, q.y),
+                    p.x,
+                    p.y,
+                );
+                p
+            }
+            PathSegment::CubicTo(a, b, p) => {
+                c.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
+                p
+            }
+            PathSegment::Close => {
+                c.close_path();
+                start
+            }
+        };
+    }
+}
+
+/// Paint in the content stream's current coordinates. The surrounding
+/// graphics state is restored afterwards.
+pub fn fill_path(content: &mut Content, path: &Path, fill: Fill) {
+    content.save_state();
+    draw(content, path, Some(fill), None);
+    content.restore_state();
+}
+
+fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke>) {
+    if fill.is_none() && stroke.is_none() {
+        return;
+    }
+    if let Some(f) = fill {
+        f.color.apply(c, false);
+    }
+    if let Some(s) = stroke {
+        s.apply(c);
+    }
+    append(c, path);
+    match (fill.map(|f| f.rule), stroke.is_some()) {
+        (None, _) => c.stroke(),
+        (Some(FillRule::NonZero), false) => c.fill_nonzero(),
+        (Some(FillRule::EvenOdd), false) => c.fill_even_odd(),
+        (Some(FillRule::NonZero), true) => c.fill_nonzero_and_stroke(),
+        (Some(FillRule::EvenOdd), true) => c.fill_even_odd_and_stroke(),
+    };
+}
+
+/// Scoped, top-left-origin drawing. Transforms and clips nest. Paint choices
+/// persist across pops. Dropping the surface restores the page graphics state.
+pub struct Surface<'a> {
+    content: &'a mut Content,
+    fill: Option<Fill>,
+    stroke: Option<Stroke>,
+    ctm: Transform,
+    stack: Vec<Transform>,
+}
+impl<'a> Surface<'a> {
+    pub(crate) fn new(content: &'a mut Content, media: Rect) -> Self {
+        let ctm = Transform::from_row(1., 0., 0., -1., media.x1, media.y2);
+        content.save_state().transform(matrix(ctm));
+        Self {
+            content,
+            fill: Some(Color::Gray(0).into()),
+            stroke: None,
+            ctm,
+            stack: Vec::new(),
+        }
+    }
+    pub fn set_fill(&mut self, fill: Option<Fill>) {
+        self.fill = fill;
+    }
+    pub fn get_fill(&self) -> Option<&Fill> {
+        self.fill.as_ref()
+    }
+    pub fn set_stroke(&mut self, stroke: Option<Stroke>) -> Result<()> {
+        if let Some(s) = &stroke {
+            s.validate()?;
+        }
+        self.stroke = stroke;
+        Ok(())
+    }
+    pub fn get_stroke(&self) -> Option<&Stroke> {
+        self.stroke.as_ref()
+    }
+    pub fn draw_path(&mut self, path: &Path) {
+        draw(self.content, path, self.fill, self.stroke.as_ref());
+    }
+    pub fn ctm(&self) -> Transform {
+        self.ctm
+    }
+    pub fn push_transform(&mut self, t: Transform) -> Result<()> {
+        let next = self.ctm.pre_concat(t);
+        if !t.is_finite() || !next.is_finite() {
+            return Err(invalid("non-finite transform"));
+        }
+        self.stack.push(self.ctm);
+        self.content.save_state().transform(matrix(t));
+        self.ctm = next;
+        Ok(())
+    }
+    pub fn push_clip_path(&mut self, path: &Path, rule: FillRule) {
+        self.stack.push(self.ctm);
+        self.content.save_state();
+        append(self.content, path);
+        match rule {
+            FillRule::NonZero => self.content.clip_nonzero(),
+            FillRule::EvenOdd => self.content.clip_even_odd(),
+        }
+        .end_path();
+    }
+    pub fn pop(&mut self) -> Result<()> {
+        self.ctm = self
+            .stack
+            .pop()
+            .ok_or_else(|| invalid("unmatched graphics state pop"))?;
+        self.content.restore_state();
+        Ok(())
+    }
+    /// Report unbalanced pushes, restoring the page even on error.
+    pub fn finish(self) -> Result<()> {
+        if self.stack.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("unbalanced graphics state"))
+        }
+    }
+}
+impl Drop for Surface<'_> {
+    fn drop(&mut self) {
+        for _ in 0..=self.stack.len() {
+            self.content.restore_state();
+        }
+    }
+}

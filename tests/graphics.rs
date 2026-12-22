@@ -20,3 +20,110 @@ fn clipped_table_rule() {
     assert!(pdf.contains("W\nn"));
     assert!(pdf.contains("300 100 l\nS\nQ"));
 }
+
+#[test]
+fn print_boxes_and_surface_origin() {
+    use yuba::{Document, PageBox, PageSettings};
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let settings = PageSettings::new(PageBox::new(-10., -20., 300., 400.))
+        .with_crop_box(Some(PageBox::new(0., 0., 290., 390.)))
+        .with_bleed_box(Some(PageBox::new(1., 1., 281., 381.)))
+        .with_trim_box(Some(PageBox::new(2., 2., 280., 380.)))
+        .with_art_box(Some(PageBox::new(5., 5., 275., 375.)));
+    let mut page = doc.start_page_with(settings).unwrap();
+    page.surface().finish().unwrap();
+    page.finish().unwrap();
+    let bytes = doc.finish().unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    for token in [
+        "/MediaBox [-10 -20 300 400]",
+        "/CropBox [0 0 290 390]",
+        "/BleedBox [1 1 281 381]",
+        "/TrimBox [2 2 280 380]",
+        "/ArtBox [5 5 275 375]",
+        "1 0 0 -1 -10 400 cm",
+    ] {
+        assert!(pdf.contains(token), "{token}");
+    }
+}
+
+#[test]
+fn invalid_boxes_do_not_open_a_page() {
+    use yuba::{Document, PageBox, PageSettings};
+    let mut doc = Document::new(Vec::new()).unwrap();
+    for bad in [
+        PageBox::new(0., 0., f32::NAN, 1.),
+        PageBox::new(0., 1., 1., 1.),
+    ] {
+        assert!(doc.start_page_with(PageSettings::new(bad)).is_err());
+        assert!(
+            doc.start_page_with(
+                PageSettings::from_wh(100., 100.)
+                    .unwrap()
+                    .with_crop_box(Some(bad))
+            )
+            .is_err()
+        );
+    }
+    doc.start_page(1., 1.).unwrap().finish().unwrap();
+    doc.finish().unwrap();
+}
+
+#[test]
+fn paths_transform_clip_and_stroke() {
+    use yuba::{
+        Document,
+        geom::{PathBuilder, Transform},
+        paint::{Color, Fill, FillRule, Stroke},
+    };
+    let mut builder = PathBuilder::new();
+    builder.move_to(0., 0.);
+    builder.quad_to(3., 6., 6., 0.);
+    builder.line_to(6., 8.);
+    builder.close();
+    let path = builder.finish().unwrap();
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let mut page = doc.start_page(100., 120.).unwrap();
+    let mut surface = page.surface();
+    let base = surface.ctm();
+    surface
+        .push_transform(Transform::from_translate(1., 2.))
+        .unwrap();
+    surface.push_clip_path(&path, FillRule::EvenOdd);
+    surface.set_fill(Some(Fill {
+        color: Color::Rgb(255, 0, 0),
+        rule: FillRule::EvenOdd,
+    }));
+    surface
+        .set_stroke(Some(Stroke {
+            width: 2.,
+            dash: vec![2., 4.],
+            ..Default::default()
+        }))
+        .unwrap();
+    surface.draw_path(&path);
+    surface.pop().unwrap();
+    surface.pop().unwrap();
+    assert_eq!(surface.ctm(), base);
+    assert!(surface.pop().is_err());
+    assert!(
+        surface
+            .set_stroke(Some(Stroke {
+                dash: vec![0., 0.],
+                ..Default::default()
+            }))
+            .is_err()
+    );
+    assert!(
+        surface
+            .push_transform(Transform::from_scale(f32::NAN, 1.))
+            .is_err()
+    );
+    surface.finish().unwrap();
+    page.finish().unwrap();
+    let bytes = doc.finish().unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    for op in ["2 4 4 4 6 0 c", "W*", "[2 4] 0 d", "1 0 0 rg", "B*"] {
+        assert!(pdf.contains(op), "{op}");
+    }
+}

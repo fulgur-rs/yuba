@@ -72,10 +72,86 @@ pub(crate) fn finish_tree<W: Write>(w: &mut Writer<W>, tree: &mut Vec<Node>) -> 
     Ok(tree[level].id)
 }
 
+/// Physical page boundaries, in PDF points with y increasing upwards.
+/// Optional boxes are omitted when absent, preserving PDF inheritance.
+#[derive(Clone, Copy, Debug)]
+pub struct PageSettings {
+    media: Rect,
+    crop: Option<Rect>,
+    bleed: Option<Rect>,
+    trim: Option<Rect>,
+    art: Option<Rect>,
+}
+impl PageSettings {
+    pub fn new(media: Rect) -> Self {
+        Self {
+            media,
+            crop: None,
+            bleed: None,
+            trim: None,
+            art: None,
+        }
+    }
+    pub fn from_wh(width: f32, height: f32) -> Option<Self> {
+        let s = Self::new(Rect::new(0., 0., width, height));
+        s.validate().ok()?;
+        Some(s)
+    }
+    #[must_use]
+    pub fn with_crop_box(mut self, crop: Option<Rect>) -> Self {
+        self.crop = crop;
+        self
+    }
+    #[must_use]
+    pub fn with_bleed_box(mut self, bleed: Option<Rect>) -> Self {
+        self.bleed = bleed;
+        self
+    }
+    #[must_use]
+    pub fn with_trim_box(mut self, trim: Option<Rect>) -> Self {
+        self.trim = trim;
+        self
+    }
+    #[must_use]
+    pub fn with_art_box(mut self, art: Option<Rect>) -> Self {
+        self.art = art;
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        for r in [Some(self.media), self.crop, self.bleed, self.trim, self.art]
+            .into_iter()
+            .flatten()
+        {
+            let w = r.x2 - r.x1;
+            let h = r.y2 - r.y1;
+            if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
+                return Err(invalid("invalid page box"));
+            }
+        }
+        Ok(())
+    }
+    fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
+        page.media_box(self.media);
+        if let Some(r) = self.crop {
+            page.crop_box(r);
+        }
+        if let Some(r) = self.bleed {
+            page.bleed_box(r);
+        }
+        if let Some(r) = self.trim {
+            page.trim_box(r);
+        }
+        if let Some(r) = self.art {
+            page.art_box(r);
+        }
+    }
+}
+
 /// A single in-progress page. Coordinates use a bottom-left origin.
 pub struct Page<'a, W: Write> {
     pub(crate) doc: &'a mut Document<W>,
-    bounds: Rect,
+    settings: PageSettings,
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) segment_glyphs: Option<usize>,
@@ -83,16 +159,20 @@ pub struct Page<'a, W: Write> {
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
 impl<'a, W: Write> Page<'a, W> {
-    pub(crate) fn new(doc: &'a mut Document<W>, width: f32, height: f32) -> Self {
+    pub(crate) fn new(doc: &'a mut Document<W>, settings: PageSettings) -> Self {
         Self {
             doc,
-            bounds: Rect::new(0., 0., width, height),
+            settings,
             content: Content::new(),
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
             forms: Default::default(),
         }
+    }
+    /// A scoped drawing surface with the origin at the media box top left.
+    pub fn surface(&mut self) -> crate::paint::Surface<'_> {
+        crate::paint::Surface::new(&mut self.content, self.settings.media)
     }
     pub fn content(&mut self) -> &mut Content {
         &mut self.content
@@ -172,7 +252,7 @@ impl<'a, W: Write> Page<'a, W> {
             let bytes = encode(bytes, doc.compress)?;
             w.object(id, |c| {
                 let mut f = c.form_xobject(id, &bytes);
-                f.bbox(self.bounds);
+                f.bbox(self.settings.media);
                 if doc.compress {
                     f.filter(pdf_writer::Filter::FlateDecode);
                 }
@@ -193,7 +273,8 @@ impl<'a, W: Write> Page<'a, W> {
             };
             w.object(id, |c| {
                 let mut p = c.page(id);
-                p.parent(parent).media_box(self.bounds);
+                p.parent(parent);
+                self.settings.write(&mut p);
                 if let Some(stream) = single {
                     p.contents(stream);
                 } else {

@@ -5,7 +5,12 @@ pub use metadata::{Metadata, Timestamp};
 mod page;
 pub use font::{FontData, FontId, Glyph};
 mod writer;
-pub use page::Page;
+pub use page::{Page, PageSettings};
+pub use pdf_writer::Rect as PageBox;
+pub mod paint;
+pub mod geom {
+    pub use tiny_skia_path::{Path, PathBuilder, PathSegment, Point, Rect, Transform};
+}
 use pdf_writer::{Ref, writers::Catalog};
 use std::io::{Result, Write};
 use writer::{Writer, invalid};
@@ -59,14 +64,19 @@ impl<W: Write> Document<W> {
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.
     pub fn start_page(&mut self, width: f32, height: f32) -> Result<Page<'_, W>> {
+        self.start_page_with(
+            PageSettings::from_wh(width, height)
+                .ok_or_else(|| invalid("invalid page dimensions"))?,
+        )
+    }
+    /// Start a page with explicit print boundaries in PDF coordinates.
+    pub fn start_page_with(&mut self, settings: PageSettings) -> Result<Page<'_, W>> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
-        if !(width > 0. && height > 0. && width.is_finite() && height.is_finite()) {
-            return Err(invalid("invalid page dimensions"));
-        }
+        settings.validate()?;
         self.open = true;
-        Ok(Page::new(self, width, height))
+        Ok(Page::new(self, settings))
     }
     /// Compress newly generated page contents.
     pub fn compress_content(&mut self, enabled: bool) {

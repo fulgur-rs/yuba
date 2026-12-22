@@ -29,8 +29,7 @@ pub struct TagId {
 #[must_use = "deferred content must be attached to a structure element"]
 pub struct ContentId {
     owner: Arc<()>,
-    page: Ref,
-    stream: Option<Ref>,
+    source: Ref,
     mcid: i32,
 }
 
@@ -199,6 +198,9 @@ pub(crate) struct Structure {
     roles: BTreeMap<String, Role>,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
+    // A form belongs to one page, shared by all its MCIDs. Keeping this
+    // relation per pending form avoids an extra reference in every handle.
+    form_pages: BTreeMap<Ref, Ref>,
     pending_pages: usize,
     next: i32,
 }
@@ -304,6 +306,7 @@ impl<W: Write> Document<W> {
                 roles: Default::default(),
                 parents: Default::default(),
                 pending: Default::default(),
+                form_pages: Default::default(),
                 pending_pages: 0,
                 next: 0,
             }));
@@ -335,9 +338,11 @@ impl<W: Write> Document<W> {
             return Err(invalid("foreign marked content"));
         }
         let tree = self.tags.as_mut().unwrap();
-        let page = content.page;
         let mcid = content.mcid;
-        let stream = content.stream;
+        let (page, stream) = match tree.form_pages.get(&content.source) {
+            Some(&page) => (page, Some(content.source)),
+            None => (content.source, None),
+        };
         let pending = tree
             .pending
             .get_mut(&(page, stream))
@@ -358,7 +363,10 @@ impl<W: Write> Document<W> {
                 .remove(&(page, stream))
                 .unwrap()
                 .write(&mut self.writer)?;
-            if !tree.pending_on(page) {
+            if let Some(stream) = stream {
+                tree.form_pages.remove(&stream);
+            }
+            if (stream.is_none() && tree.form_pages.is_empty()) || !tree.pending_on(page) {
                 tree.pending_pages -= 1;
             }
         }
@@ -452,8 +460,11 @@ impl Marks {
             if pending.remaining == 0 {
                 pending.write(w)?;
             } else {
-                if !tree.pending_on(page) {
+                if tree.form_pages.is_empty() || !tree.pending_on(page) {
                     tree.pending_pages += 1;
+                }
+                if let Some(stream) = self.stream {
+                    tree.form_pages.insert(stream, page);
                 }
                 tree.pending.insert((page, self.stream), pending);
             }
@@ -549,8 +560,7 @@ impl<W: Write> Page<'_, W> {
         marks.active = true;
         Ok(ContentId {
             owner: self.doc.owner.clone(),
-            page,
-            stream,
+            source: stream.unwrap_or(page),
             mcid,
         })
     }

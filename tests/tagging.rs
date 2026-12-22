@@ -543,3 +543,50 @@ fn unplaced_tagged_group_fails() {
     let _unused = page.end_group(Default::default()).unwrap();
     assert!(page.finish().is_err());
 }
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn deferred_id_fits_two_words() {
+    assert_eq!(
+        std::mem::size_of::<yuba::ContentId>(),
+        2 * std::mem::size_of::<usize>()
+    );
+}
+
+#[test]
+fn deferred_forms_keep_their_page_until_every_source_resolves() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut sources = Vec::new();
+    for _ in 0..3 {
+        let mut page = doc.start_page(60., 60.)?;
+        let main = page.begin_deferred_tag()?;
+        page.end_mark()?;
+        sources.push(main);
+        for _ in 0..2 {
+            page.begin_group(Rect::new(0., 0., 60., 60.))?;
+            sources.push(page.begin_deferred_tag()?);
+            page.end_mark()?;
+            let group = page.end_group(Default::default())?;
+            page.draw_group(&group)?;
+        }
+        page.finish()?;
+    }
+    for (index, left) in [
+        (0, 3),
+        (2, 3),
+        (5, 3),
+        (4, 3),
+        (7, 3),
+        (1, 2),
+        (3, 1),
+        (6, 1),
+        (8, 0),
+    ] {
+        doc.attach_tag(&root, &sources[index])?;
+        assert!(doc.attach_tag(&root, &sources[index]).is_err());
+        assert_eq!(doc.stats().pending_tag_pages, left);
+    }
+    doc.finish()?;
+    Ok(())
+}

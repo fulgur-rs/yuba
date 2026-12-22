@@ -19,9 +19,17 @@ pub(crate) struct Writer<W> {
     failed: bool,
 }
 impl<W: Write> Writer<W> {
-    pub fn new(mut out: W) -> Result<Self> {
-        let header = b"%PDF-1.7\n%\x80\x80\x80\x80\n";
-        out.write_all(header)?;
+    pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
+        if !matches!(version, (1, 4..=7) | (2, 0)) {
+            return Err(invalid("unsupported PDF version"));
+        }
+        let mut header = *b"%PDF-1.7\n%\x80\x80\x80\x80\n";
+        header[5] = b'0' + version.0;
+        header[7] = b'0' + version.1;
+        if ascii_marker {
+            header[10..14].copy_from_slice(b"Yuba");
+        }
+        out.write_all(&header)?;
         Ok(Self {
             out,
             pos: header.len() as u64,
@@ -30,6 +38,9 @@ impl<W: Write> Writer<W> {
             count: 0,
             failed: false,
         })
+    }
+    pub fn index_bytes(&self) -> usize {
+        self.offsets.capacity() * 8
     }
     pub fn reserve(&mut self) -> Result<Ref> {
         let id = i32::try_from(self.offsets.len()).map_err(|_| invalid("too many objects"))?;
@@ -78,7 +89,14 @@ impl<W: Write> Writer<W> {
         }
         Ok(())
     }
-    pub fn finish(mut self, root: Ref) -> Result<W> {
+    pub fn flush(&mut self) -> Result<()> {
+        self.drain()?;
+        self.failed = true;
+        self.out.flush()?;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn finish(mut self, root: Ref, info: Option<Ref>) -> Result<W> {
         self.drain()?;
         let n = self.offsets.len();
         if self.offsets[1..].contains(&0) || self.pos > MAX_OFFSET {
@@ -89,9 +107,12 @@ impl<W: Write> Writer<W> {
         for offset in &self.offsets[1..] {
             write!(out, "{offset:010} 00000 n\r\n")?;
         }
+        let info = info
+            .map(|r| format!(" /Info {} 0 R", r.get()))
+            .unwrap_or_default();
         write!(
             out,
-            "trailer\n<< /Size {n} /Root {} 0 R >>\nstartxref\n{}\n%%EOF\n",
+            "trailer\n<< /Size {n} /Root {} 0 R{info} >>\nstartxref\n{}\n%%EOF\n",
             root.get(),
             self.pos
         )?;

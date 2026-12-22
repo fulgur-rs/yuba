@@ -119,3 +119,32 @@ fn failures_are_terminal() {
     drop(doc.start_page(300., 500.).unwrap());
     assert!(doc.finish().is_err());
 }
+
+#[test]
+fn deferred_objects_and_custom_pages() {
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false).unwrap();
+    let annotations = doc.reserve().unwrap();
+    let first = doc
+        .start_page(300., 500.)
+        .unwrap()
+        .finish_with(|page| {
+            page.pair(pdf_writer::Name(b"Annots"), annotations);
+        })
+        .unwrap();
+    doc.write_page(|page| {
+        page.media_box(pdf_writer::Rect::new(0., 0., 300., 500.))
+            .rotate(90)
+            .resources();
+    })
+    .unwrap();
+    doc.object(annotations, |c| {
+        c.indirect(annotations).array();
+    })
+    .unwrap();
+    let pdf = doc.finish().unwrap();
+    assert!(pdf.starts_with(b"%PDF-1.4"));
+    let mut reader = strict(pdf).unwrap();
+    let pages = flpdf::pages::page_refs(&mut reader).unwrap();
+    assert_eq!(pages[0].number, first.get() as u32);
+    assert_eq!(pages.len(), 2);
+}

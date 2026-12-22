@@ -92,6 +92,13 @@ impl<'a, W: Write> Page<'a, W> {
         &mut self.content
     }
     pub fn finish(self) -> Result<()> {
+        self.finish_with(|_| {}).map(|_| ())
+    }
+    /// Add page attributes other than Parent, Contents, MediaBox and Resources.
+    pub fn finish_with(
+        self,
+        extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
+    ) -> Result<Ref> {
         let doc = self.doc;
         let w = &mut doc.writer;
         let id = w.reserve()?;
@@ -101,12 +108,27 @@ impl<'a, W: Write> Page<'a, W> {
         if bytes.len() > i32::MAX as usize {
             return Err(invalid("page stream too long"));
         }
-        w.object(stream, |c| {
-            c.stream(stream, &bytes);
-        })?;
+        if doc.compress {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&bytes)?;
+            let compressed = encoder.finish()?;
+            if compressed.len() > i32::MAX as usize {
+                return Err(invalid("compressed stream too long"));
+            }
+            w.object(stream, |c| {
+                c.stream(stream, &compressed)
+                    .filter(pdf_writer::Filter::FlateDecode);
+            })?;
+        } else {
+            w.object(stream, |c| {
+                c.stream(stream, &bytes);
+            })?;
+        }
         w.object(id, |c| {
             let mut page = c.page(id);
             page.parent(parent).media_box(self.bounds).contents(stream);
+            extra(&mut page);
             let mut resources = page.resources();
             if !self.fonts.is_empty() {
                 let mut fonts = resources.fonts();
@@ -117,6 +139,30 @@ impl<'a, W: Write> Page<'a, W> {
         })?;
         w.drain()?;
         doc.open = false;
-        Ok(())
+        Ok(id)
+    }
+}
+
+impl<W: Write> Document<W> {
+    /// Add a page with externally supplied resources and content streams.
+    /// The callback supplies all dictionary fields except Type and Parent.
+    pub fn write_page(
+        &mut self,
+        build: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
+    ) -> Result<Ref> {
+        if self.open {
+            return Err(invalid("unfinished page"));
+        }
+        self.open = true;
+        let id = self.writer.reserve()?;
+        let parent = add(&mut self.writer, &mut self.tree, 0, id, 1)?;
+        self.writer.object(id, |c| {
+            let mut page = c.page(id);
+            page.parent(parent);
+            build(&mut page);
+        })?;
+        self.writer.drain()?;
+        self.open = false;
+        Ok(id)
     }
 }

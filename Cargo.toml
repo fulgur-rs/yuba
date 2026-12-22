@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 pdf-writer = "0.14.0"
+flate2 = "1"
 subsetter = { version = "0.2.6", features = ["variable-fonts"] }
 ttf-parser = "0.25.1"
 

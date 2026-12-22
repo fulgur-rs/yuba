@@ -14,17 +14,24 @@ pub struct Document<W: Write> {
     catalog: Ref,
     tree: Vec<page::Node>,
     open: bool,
+    compress: bool,
     fonts: Vec<font::Font>,
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
-        let mut writer = Writer::new(out)?;
+        Self::with_header(out, (1, 7), false)
+    }
+    /// Choose the PDF version and whether the header marker must be ASCII.
+    /// The caller is responsible for matching imported resources to this version.
+    pub fn with_header(out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
+        let mut writer = Writer::new(out, version, ascii_marker)?;
         let catalog = writer.reserve()?;
         Ok(Self {
             writer,
             catalog,
             tree: Vec::new(),
             open: false,
+            compress: false,
             fonts: Vec::new(),
         })
     }
@@ -39,7 +46,35 @@ impl<W: Write> Document<W> {
         self.open = true;
         Ok(Page::new(self, width, height))
     }
-    pub fn finish(mut self) -> Result<W> {
+    /// Compress newly generated page contents.
+    pub fn compress_content(&mut self, enabled: bool) {
+        self.compress = enabled;
+    }
+    /// Allocate a forward reference. Every reservation must be written exactly once.
+    pub fn reserve(&mut self) -> Result<Ref> {
+        self.writer.reserve()
+    }
+    /// Append exactly one indirect object under the reserved reference.
+    pub fn object(&mut self, id: Ref, write: impl FnOnce(&mut pdf_writer::Chunk)) -> Result<()> {
+        self.writer.object(id, write)
+    }
+    /// Flush pending objects and the caller's writer without closing the PDF.
+    pub fn flush(&mut self) -> Result<()> {
+        self.writer.flush()
+    }
+    /// Index storage in bytes, excluding the bounded right edge of the page tree.
+    pub fn index_bytes(&self) -> usize {
+        self.writer.index_bytes()
+    }
+    pub fn finish(self) -> Result<W> {
+        self.finish_with(None, |_| {})
+    }
+    /// Attach document-level entries after all page references are known.
+    pub fn finish_with(
+        mut self,
+        info: Option<Ref>,
+        extra: impl FnOnce(&mut Catalog<'_>),
+    ) -> Result<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
@@ -48,8 +83,10 @@ impl<W: Write> Document<W> {
         }
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
         self.writer.object(self.catalog, |c| {
-            c.indirect(self.catalog).start::<Catalog>().pages(root);
+            let mut catalog = c.indirect(self.catalog).start::<Catalog>();
+            catalog.pages(root);
+            extra(&mut catalog);
         })?;
-        self.writer.finish(self.catalog)
+        self.writer.finish(self.catalog, info)
     }
 }

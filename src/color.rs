@@ -18,7 +18,7 @@ pub const SGRAY: &[u8] = include_bytes!("../assets/icc/sGray.icc");
 /// Content identifier. Register the same bytes in each document using the profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IccProfileId {
-    digest: [u8; 32],
+    pub(crate) digest: [u8; 32],
     channels: u8,
 }
 impl IccProfileId {
@@ -58,13 +58,30 @@ impl Defaults {
         }
     }
 
-    pub fn write(self, space: ColorSpace<'_>, channels: usize) {
-        let id = match channels {
+    pub fn profile(self, channels: usize) -> Option<Ref> {
+        match channels {
             1 => self.gray,
             3 => self.rgb,
             _ => self.cmyk,
-        };
-        match (id, channels) {
+        }
+    }
+
+    pub fn write(self, space: ColorSpace<'_>, channels: usize) {
+        Space {
+            channels,
+            profile: self.profile(channels),
+        }
+        .write(space)
+    }
+}
+
+pub(crate) struct Space {
+    pub channels: usize,
+    pub profile: Option<Ref>,
+}
+impl Space {
+    pub fn write(self, space: ColorSpace<'_>) {
+        match (self.profile, self.channels) {
             (Some(id), _) => space.icc_based(id),
             (None, 1) => space.device_gray(),
             (None, 3) => space.device_rgb(),
@@ -149,6 +166,15 @@ impl<W: Write> Document<W> {
         Ok(key)
     }
 
+    /// Return the profile stream reference for low-level ICCBased color spaces.
+    pub fn icc_profile_ref(&self, profile: IccProfileId) -> Result<Ref> {
+        self.profiles
+            .entries
+            .get(&profile)
+            .map(|entry| entry.0)
+            .ok_or_else(|| invalid("unregistered ICC profile"))
+    }
+
     fn check_color_defaults(&self) -> Result<()> {
         if self.colors_locked || !self.images.is_empty() || !self.gradients.is_empty() {
             return Err(invalid(
@@ -163,11 +189,7 @@ impl<W: Write> Document<W> {
     /// defaults before the first drawing or paint resource registration.
     pub fn set_default_profile(&mut self, profile: IccProfileId) -> Result<()> {
         self.check_color_defaults()?;
-        let &(id, _) = self
-            .profiles
-            .entries
-            .get(&profile)
-            .ok_or_else(|| invalid("unregistered ICC profile"))?;
+        let id = self.icc_profile_ref(profile)?;
         match profile.channels {
             1 => self.colors.gray = Some(id),
             3 => self.colors.rgb = Some(id),

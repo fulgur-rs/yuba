@@ -1,4 +1,4 @@
-use crate::{Document, Page, PageBox, writer::invalid};
+use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::{Name, Ref};
 use std::io::{Result, Write};
@@ -13,11 +13,40 @@ pub enum PixelFormat {
     Cmyk,
 }
 
+/// Per-image interpretation of samples, without changing document defaults.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ImageOptions {
+    /// Smooth the image and its soft mask when scaling.
+    pub interpolate: bool,
+    /// Match the color channels excluding alpha. Samples are not converted.
+    pub profile: Option<crate::IccProfileId>,
+}
+
 /// Content identifier. Register the same image separately in each document.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ImageId([u8; 32]);
 
 impl<W: Write> Document<W> {
+    fn image_space(
+        &self,
+        channels: usize,
+        options: ImageOptions,
+        hash: &mut blake3::Hasher,
+    ) -> Result<Space> {
+        let mut profile = self.colors.profile(channels);
+        if let Some(id) = options.profile {
+            if usize::from(id.channels()) != channels {
+                return Err(invalid("ICC profile does not match image channels"));
+            }
+            let reference = self.icc_profile_ref(id)?;
+            if profile != Some(reference) {
+                hash.update(b"ICC").update(&id.digest);
+                profile = Some(reference);
+            }
+        }
+        Ok(Space { profile, channels })
+    }
+
     /// Embed borrowed pixels once. The input may be released immediately after this call.
     pub fn register_pixels(
         &mut self,
@@ -37,6 +66,27 @@ impl<W: Write> Document<W> {
         data: &[u8],
         interpolate: bool,
     ) -> Result<ImageId> {
+        self.register_pixels_with_options(
+            width,
+            height,
+            format,
+            data,
+            ImageOptions {
+                interpolate,
+                ..Default::default()
+            },
+        )
+    }
+    /// Embed interleaved samples with explicit color and interpolation settings.
+    pub fn register_pixels_with_options(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: &[u8],
+        options: ImageOptions,
+    ) -> Result<ImageId> {
+        let interpolate = options.interpolate;
         use PixelFormat::*;
         let (colors, alpha) = match format {
             Gray => (1, false),
@@ -58,6 +108,7 @@ impl<W: Write> Document<W> {
             return Err(invalid("invalid image dimensions or sample count"));
         }
         let mut hash = blake3::Hasher::new();
+        let space = self.image_space(colors, options, &mut hash)?;
         hash.update(&[format as u8, interpolate as u8])
             .update(&width.to_le_bytes())
             .update(&height.to_le_bytes())
@@ -88,7 +139,10 @@ impl<W: Write> Document<W> {
                 mask = Some(self.image_plane(
                     width,
                     height,
-                    None,
+                    Space {
+                        channels: 1,
+                        profile: None,
+                    },
                     &gray.finish()?,
                     None,
                     interpolate,
@@ -97,14 +151,7 @@ impl<W: Write> Document<W> {
         } else {
             pixels.write_all(data)?;
         }
-        let id = self.image_plane(
-            width,
-            height,
-            Some(colors),
-            &pixels.finish()?,
-            mask,
-            interpolate,
-        )?;
+        let id = self.image_plane(width, height, space, &pixels.finish()?, mask, interpolate)?;
         self.images.insert(key, id);
         Ok(key)
     }
@@ -112,23 +159,17 @@ impl<W: Write> Document<W> {
         &mut self,
         w: u32,
         h: u32,
-        colors: Option<usize>,
+        space: Space,
         bytes: &[u8],
         mask: Option<Ref>,
         interpolate: bool,
     ) -> Result<Ref> {
-        let defaults = self.colors;
         let data = self.writer.stream_data(bytes)?;
         let id = self.reserve()?;
         self.object(id, |chunk| {
             let mut image = chunk.image_xobject(id, data.bytes());
             image.width(w as i32).height(h as i32).bits_per_component(8);
-            if let Some(channels) = colors {
-                defaults.write(image.color_space(), channels);
-            } else {
-                // Soft-mask samples represent opacity, not color.
-                image.color_space().device_gray();
-            }
+            space.write(image.color_space());
             data.filters(&mut image, Some(Name(b"FlateDecode")));
             if interpolate {
                 image.interpolate(true);
@@ -170,6 +211,16 @@ impl<W: Write> Document<W> {
     /// Width and height limits are strict. Decoder allocation limits are best effort.
     /// Direct JPEG embedding checks headers and the end marker, not the entropy data.
     pub fn register_image(&mut self, data: &[u8], limits: crate::ImageLimits) -> Result<ImageId> {
+        self.register_image_with_options(data, limits, ImageOptions::default())
+    }
+    /// Register an encoded image with an explicit profile for the decoded
+    /// channels. Supported JPEGs retain their original compressed bytes.
+    pub fn register_image_with_options(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<ImageId> {
         use ::image::{DynamicImage, ImageFormat, ImageReader};
         use zune_jpeg::{
             JpegDecoder,
@@ -195,16 +246,21 @@ impl<W: Write> Document<W> {
                     && matches!(info.components, 1 | 3)
                 {
                     let mut hash = blake3::Hasher::new();
-                    hash.update(b"JPEG").update(data);
+                    let space = self.image_space(info.components as usize, options, &mut hash)?;
+                    hash.update(b"JPEG")
+                        .update(&[options.interpolate as u8])
+                        .update(data);
                     let key = ImageId(hash.finalize().into());
                     if !self.images.contains_key(&key) {
-                        let defaults = self.colors;
                         let data = self.writer.stream_data(data)?;
                         let id = self.reserve()?;
                         self.object(id, |chunk| {
                             let mut image = chunk.image_xobject(id, data.bytes());
                             image.width(w as i32).height(h as i32).bits_per_component(8);
-                            defaults.write(image.color_space(), info.components as usize);
+                            space.write(image.color_space());
+                            if options.interpolate {
+                                image.interpolate(true);
+                            }
                             data.filters(&mut image, Some(Name(b"DCTDecode")));
                         })?;
                         self.images.insert(key, id);
@@ -224,6 +280,12 @@ impl<W: Write> Document<W> {
             DynamicImage::ImageRgba8(_) => PixelFormat::Rgba,
             _ => return Err(invalid("expected 8-bit image samples")),
         };
-        self.register_pixels(image.width(), image.height(), format, image.as_bytes())
+        self.register_pixels_with_options(
+            image.width(),
+            image.height(),
+            format,
+            image.as_bytes(),
+            options,
+        )
     }
 }

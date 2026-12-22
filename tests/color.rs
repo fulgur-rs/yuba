@@ -161,3 +161,138 @@ fn cmyk_output_and_icc_references() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn image_profiles_participate_in_deduplication() -> std::io::Result<()> {
+    use yuba::ImageOptions;
+    let mut doc = Document::new(Vec::new())?;
+    let rgb = doc.register_icc_profile(SRGB)?;
+    let gray = doc.register_icc_profile(SGRAY)?;
+    let raw = [1, 2, 3, 128];
+    let opts = ImageOptions {
+        profile: Some(rgb),
+        interpolate: true,
+    };
+    let n = doc.stats().objects;
+    assert!(
+        doc.register_pixels_with_options(
+            1,
+            1,
+            PixelFormat::Rgba,
+            &raw,
+            ImageOptions {
+                profile: Some(gray),
+                ..opts
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(doc.stats().objects, n);
+    let id = doc.register_pixels_with_options(1, 1, PixelFormat::Rgba, &raw, opts)?;
+    assert_eq!(
+        id,
+        doc.register_pixels_with_options(1, 1, PixelFormat::Rgba, &raw, opts)?
+    );
+    assert_ne!(
+        id,
+        doc.register_pixels_with_interpolation(1, 1, PixelFormat::Rgba, &raw, true)?
+    );
+    for format in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut buf, format)
+            .unwrap();
+        let image = doc.register_image_with_options(buf.get_ref(), Default::default(), opts)?;
+        assert_ne!(
+            image,
+            doc.register_image(buf.get_ref(), Default::default())?
+        );
+        assert_eq!(
+            image,
+            doc.register_image_with_options(buf.get_ref(), Default::default(), opts)?
+        );
+    }
+    doc.start_page(50., 50.)?.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/ColorSpace [/ICCBased ").count(), 3);
+    assert_eq!(pdf.matches("/DCTDecode").count(), 2);
+    assert_eq!(pdf.matches("/DeviceGray").count(), 2);
+    Ok(())
+}
+
+#[test]
+fn profile_versions_and_intent_classes() -> std::io::Result<()> {
+    for (pdf, max) in [
+        ((1, 4), 0x22),
+        ((1, 5), 0x40),
+        ((1, 6), 0x41),
+        ((1, 7), 0x42),
+        ((2, 0), 0x43),
+    ] {
+        let mut doc = Document::with_header(Vec::new(), pdf, false)?;
+        // Exercise the header gate independently of transform data.
+        for version in [0x21, 0x22, 0x40, 0x41, 0x42, 0x43, 0x44] {
+            let mut bytes = SRGB.to_vec();
+            bytes[8] = version >> 4;
+            bytes[9] = version << 4;
+            assert_eq!(
+                doc.register_icc_profile(&bytes).is_ok(),
+                version <= max,
+                "{pdf:?}, ICC {version:x}"
+            );
+        }
+    }
+    let mut doc = Document::new(Vec::new())?;
+    let mut bytes = SRGB.to_vec();
+    bytes[12..16].copy_from_slice(b"scnr");
+    let input = doc.register_icc_profile(&bytes)?;
+    let display = doc.register_icc_profile(SRGB)?;
+    assert!(
+        doc.set_output_intent(input, OutputIntentSubtype::PDFA, "input", None)
+            .is_err()
+    );
+    assert!(
+        doc.set_output_intent(display, OutputIntentSubtype::PDFA, " ", None)
+            .is_err()
+    );
+    doc.set_output_intent(display, OutputIntentSubtype::PDFA, "display", None)?;
+    assert!(
+        doc.set_output_intent(display, OutputIntentSubtype::PDFA, "duplicate", None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_default_image_and_tile_share_profile() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let rgb = doc.register_icc_profile(SRGB)?;
+    let id = doc.register_pixels(1, 1, PixelFormat::Rgb, &[255; 3])?;
+    let opts = yuba::ImageOptions {
+        profile: Some(rgb),
+        interpolate: false,
+    };
+    assert_eq!(
+        id,
+        doc.register_pixels_with_options(1, 1, PixelFormat::Rgb, &[255; 3], opts)?
+    );
+    let mut tile = doc.start_page(10., 10.)?;
+    tile.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+    let pattern = tile.finish_as_pattern(10., 10., yuba::geom::Transform::identity())?;
+    let mut page = doc.start_page(30., 30.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 30., 30.).unwrap());
+    page.fill_pattern(&pattern, &path, FillRule::EvenOdd)?;
+    page.finish()?;
+    let reference = doc.icc_profile_ref(rgb)?.get();
+    let data = doc.finish()?;
+    let raw = String::from_utf8_lossy(&data);
+    assert_eq!(
+        raw.matches(&format!("/DefaultRGB [/ICCBased {reference} 0 R]"))
+            .count(),
+        2
+    );
+    assert_eq!(raw.matches("/Subtype /Image").count(), 1);
+    Ok(())
+}

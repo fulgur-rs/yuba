@@ -6,7 +6,7 @@ mod gradient;
 mod image;
 pub use ::image::Limits as ImageLimits;
 pub use gradient::{Gradient, GradientId, GradientSpread};
-pub use image::{ImageId, PixelFormat};
+pub use image::{ImageId, ImageOptions, PixelFormat};
 mod labels;
 mod number_tree;
 mod tagging;

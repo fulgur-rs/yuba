@@ -93,6 +93,16 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 `Transparency::mask` にグループと `MaskType::Alpha` または `MaskType::Luminosity` を指定します。輝度マスクには明示的な色空間を持つ分離グループが必要です。既定の分離グループは DeviceRGB を使います。
 
+## カラーマネジメント
+
+描画や画像の登録を始める前に `doc.use_srgb()?` を呼ぶと、RGB とグレーに組み込みの ICC プロファイルを適用します。ページ、フォーム、パターンでプロファイルを共有します。画像のアルファ値は色変換から除外します。
+
+独自の Gray、RGB、CMYK プロファイルは `let id = doc.register_icc_profile(&bytes)?;` で登録します。登録時にヘッダーとタグの範囲を確認します。色変換の妥当性はプロファイルの提供元で確認してください。元のバッファは登録後に解放できます。
+
+- `doc.set_default_profile(id)?` で該当する色空間の既定値を設定します。
+- 個別の画像には `ImageOptions { profile: Some(id), interpolate: true }` を `register_pixels_with_options` または `register_image_with_options` に渡します。プロファイルはアルファを除く画素の色成分に合わせてください。ピクセル値はそのまま使います。
+- 印刷や表示の対象となるプロファイルは `doc.set_output_intent(id, subtype, identifier, info)?` で指定します。出力インテントだけで PDF/A や PDF/X の適合宣言は行いません。
+
 ## 画像
 
 `Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
@@ -155,4 +165,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。CMYK の検証には Ghostscript の `default_cmyk.icc` を使います。別のプロファイルは `YUBA_TEST_CMYK` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

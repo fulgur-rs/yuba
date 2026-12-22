@@ -8,6 +8,8 @@ pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
+mod pattern;
+pub use pattern::Pattern;
 mod transparency;
 pub use font::{FontData, FontId, Glyph};
 pub use pdf_writer::types::{BlendMode, MaskType};

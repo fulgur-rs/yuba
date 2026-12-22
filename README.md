@@ -30,6 +30,10 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 円錐グラデーションは `Gradient::Sweep([x, y, start_degrees])` で指定します。PDF 座標の正の X 軸から反時計回りに開始角を取り、1 周で全色を補間します。1 区間が最大 11.25 度のメッシュで近似し、塗るパスの範囲に合わせて拡大します。画像への変換は行いません。
 
+## タイリングパターン
+
+`Page::finish_as_pattern(x_step, y_step, transform)` は MediaBox をタイルの描画範囲とし、タイルの原点を指定した間隔で繰り返します。変換行列はタイルの座標を既定の PDF 座標に移します。タイル内で画像、フォント、透過、グラデーションを使えます。`Page::fill_pattern` に同じパターンを渡して複数のページを塗れます。タイルはページ数に含まれず、タイル内部では本文を分割できません。
+
 ## 透過と合成
 
 `Page::with_transparency` の中で塗りと線の不透明度、ブレンドモード、ソフトマスクを指定できます。省略した項目は外側の設定を引き継ぎます。描画処理がエラーを返しても描画状態は復元されます。出力済みの命令は取り消せません。
@@ -89,4 +93,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。透過とグラデーションの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

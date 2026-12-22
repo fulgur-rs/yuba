@@ -119,7 +119,7 @@ impl Stroke {
     }
 }
 
-fn matrix(t: Transform) -> [f32; 6] {
+pub(crate) fn matrix(t: Transform) -> [f32; 6] {
     [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
 }
 

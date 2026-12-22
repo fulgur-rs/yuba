@@ -65,7 +65,7 @@ impl<W: Write> Page<'_, W> {
             id,
             isolated: options.isolated,
         };
-        self.emit(Some((id, Some(options))), |_| {})?;
+        self.emit(crate::page::Target::Form(id, Some(options)), |_| {})?;
         Ok(group)
     }
     fn group_ref(&self, group: &Group) -> Result<Ref> {

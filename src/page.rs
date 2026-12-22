@@ -148,6 +148,17 @@ impl PageSettings {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Page,
+    Form(Ref, Option<crate::GroupOptions>),
+    Tile {
+        id: Ref,
+        step: [f32; 2],
+        matrix: [f32; 6],
+    },
+}
+
 /// A single in-progress page. Coordinates use a bottom-left origin.
 pub struct Page<'a, W: Write> {
     pub(crate) doc: &'a mut Document<W>,
@@ -155,6 +166,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) segment_glyphs: Option<usize>,
+    pub(crate) patterns: std::collections::BTreeSet<Ref>,
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, Ref>,
@@ -169,6 +181,7 @@ impl<'a, W: Write> Page<'a, W> {
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
+            patterns: Default::default(),
             shadings: Default::default(),
             states: Default::default(),
             xobjects: Default::default(),
@@ -218,7 +231,7 @@ impl<'a, W: Write> Page<'a, W> {
     }
     /// Use this drawing as a form without adding it to the page tree.
     pub fn finish_as_form(self, id: Ref) -> Result<()> {
-        self.emit(Some((id, None)), |_| {}).map(|_| ())
+        self.emit(Target::Form(id, None), |_| {}).map(|_| ())
     }
     pub fn finish(self) -> Result<()> {
         self.finish_with(|_| {}).map(|_| ())
@@ -228,20 +241,26 @@ impl<'a, W: Write> Page<'a, W> {
         self,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
-        self.emit(None, extra)
+        self.emit(Target::Page, extra)
     }
     pub(crate) fn emit(
         self,
-        form: Option<(Ref, Option<crate::GroupOptions>)>,
+        target: Target,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
         let doc = self.doc;
         let w = &mut doc.writer;
-        if form.is_some() && !self.streams.is_empty() {
-            return Err(invalid("a form cannot contain multiple streams"));
+        if !matches!(target, Target::Page) && !self.streams.is_empty() {
+            return Err(invalid("forms and patterns require one stream"));
         }
         let bytes = w.finish_content(self.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
+            if !self.patterns.is_empty() {
+                let mut patterns = resources.patterns();
+                for id in self.patterns {
+                    patterns.pair(Name(format!("P{}", id.get()).as_bytes()), id);
+                }
+            }
             if !self.shadings.is_empty() {
                 let mut shadings = resources.shadings();
                 for id in self.shadings {
@@ -267,54 +286,75 @@ impl<'a, W: Write> Page<'a, W> {
                 }
             }
         };
-        let id = if let Some((id, group)) = form {
-            let bytes = encode(bytes, doc.compress)?;
-            w.object(id, |c| {
-                let mut f = c.form_xobject(id, &bytes);
-                f.bbox(self.settings.media);
-                if let Some(options) = group {
-                    let mut g = f.group();
-                    g.transparency()
-                        .isolated(options.isolated)
-                        .knockout(options.knockout);
-                    if options.isolated {
-                        g.color_space().device_rgb();
+        let id = match target {
+            Target::Tile { id, step, matrix } => {
+                use pdf_writer::types::{PaintType, TilingType};
+                let bytes = encode(bytes, doc.compress)?;
+                w.object(id, |c| {
+                    let mut tile = c.tiling_pattern(id, &bytes);
+                    tile.paint_type(PaintType::Colored)
+                        .tiling_type(TilingType::ConstantSpacing)
+                        .bbox(self.settings.media)
+                        .x_step(step[0])
+                        .y_step(step[1])
+                        .matrix(matrix);
+                    if doc.compress {
+                        tile.filter(pdf_writer::Filter::FlateDecode);
                     }
-                }
-                if doc.compress {
-                    f.filter(pdf_writer::Filter::FlateDecode);
-                }
-                resources(f.resources());
-            })?;
-            id
-        } else {
-            let id = w.reserve()?;
-            let parent = add(w, &mut doc.tree, 0, id, 1)?;
-            let mut streams = self.streams;
-            let single = if streams.is_empty() {
-                Some(write_stream(w, bytes, doc.compress)?)
-            } else {
-                if !bytes.is_empty() {
-                    streams.push(write_stream(w, bytes, doc.compress)?);
-                }
-                None
-            };
-            w.object(id, |c| {
-                let mut p = c.page(id);
-                p.parent(parent);
-                self.settings.write(&mut p);
-                if let Some(stream) = single {
-                    p.contents(stream);
+                    resources(tile.resources());
+                })?;
+                id
+            }
+            Target::Form(id, group) => {
+                let bytes = encode(bytes, doc.compress)?;
+                w.object(id, |c| {
+                    let mut f = c.form_xobject(id, &bytes);
+                    f.bbox(self.settings.media);
+                    if let Some(options) = group {
+                        let mut g = f.group();
+                        g.transparency()
+                            .isolated(options.isolated)
+                            .knockout(options.knockout);
+                        if options.isolated {
+                            g.color_space().device_rgb();
+                        }
+                    }
+                    if doc.compress {
+                        f.filter(pdf_writer::Filter::FlateDecode);
+                    }
+                    resources(f.resources());
+                })?;
+                id
+            }
+            Target::Page => {
+                let id = w.reserve()?;
+                let parent = add(w, &mut doc.tree, 0, id, 1)?;
+                let mut streams = self.streams;
+                let single = if streams.is_empty() {
+                    Some(write_stream(w, bytes, doc.compress)?)
                 } else {
-                    p.contents_array(streams);
-                }
-                extra(&mut p);
-                resources(p.resources());
-            })?;
-            id
+                    if !bytes.is_empty() {
+                        streams.push(write_stream(w, bytes, doc.compress)?);
+                    }
+                    None
+                };
+                w.object(id, |c| {
+                    let mut p = c.page(id);
+                    p.parent(parent);
+                    self.settings.write(&mut p);
+                    if let Some(stream) = single {
+                        p.contents(stream);
+                    } else {
+                        p.contents_array(streams);
+                    }
+                    extra(&mut p);
+                    resources(p.resources());
+                })?;
+                id
+            }
         };
         w.drain()?;
-        if form.is_none() {
+        if matches!(target, Target::Page) {
             doc.pages += 1;
         }
         doc.open = false;

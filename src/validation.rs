@@ -218,3 +218,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         Ok((out, diagnostics))
     }
 }
+
+#[cfg(feature = "verapdf")]
+mod vera;
+#[cfg(feature = "verapdf")]
+pub use vera::VeraPdf;

@@ -8,8 +8,11 @@ publish = false
 [features]
 default = ["text"]
 text = ["dep:rustybuzz"]
+verapdf = ["dep:roxmltree", "dep:tempfile"]
 
 [dependencies]
+roxmltree = { version = "0.21", optional = true }
+tempfile = { version = "3", optional = true }
 rustybuzz = { version = "0.20", optional = true }
 pdf-writer = "0.14.0"
 xmp-writer = "0.3.4"

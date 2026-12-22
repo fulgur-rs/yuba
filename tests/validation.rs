@@ -76,64 +76,20 @@ fn incompatible_targets_fail_before_header() {
     assert!(out.is_empty());
 }
 
-#[cfg(feature = "text")]
+#[cfg(all(feature = "text", feature = "verapdf"))]
 mod external {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::sync::Arc;
     use yuba::{Role, Tag};
 
-    #[derive(Default)]
-    struct Vera(Vec<u8>);
-    impl Write for Vera {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            self.0.write(b)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Verifier for Vera {
-        fn verify(self, targets: Targets) -> io::Result<Vec<Diagnostic>> {
-            let mut errors = Vec::new();
-            for profile in targets.profiles() {
-                let flavor = match profile {
-                    Profile::Ua1 => "ua1".into(),
-                    Profile::Archive(a) => format!("{a:?}")[1..].to_owned(),
-                };
-                let mut child =
-                    Command::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))
-                        .args(["--format", "xml", "-f", &flavor])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .spawn()?;
-                child.stdin.take().unwrap().write_all(&self.0)?;
-                let result = child.wait_with_output()?;
-                let xml = String::from_utf8(result.stdout).map_err(io::Error::other)?;
-                if !result.status.success() || !xml.contains("isCompliant=\"true\"") {
-                    for rule in xml.split("<rule ").skip(1) {
-                        let field = |key: &str, end: &str| {
-                            rule.split_once(key)
-                                .and_then(|(_, s)| s.split_once(end))
-                                .map(|v| v.0.to_owned())
-                                .unwrap()
-                        };
-                        errors.push(Diagnostic {
-                            profile,
-                            rule: field("clause=\"", "\""),
-                            message: field("<description>", "</description>"),
-                        });
-                    }
-                    assert!(!errors.is_empty(), "{xml}");
-                }
-            }
-            Ok(errors)
-        }
+    fn vera() -> io::Result<VeraPdf> {
+        VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))
     }
     #[test]
     #[ignore = "requires veraPDF"]
     fn untagged_is_rejected() -> io::Result<()> {
-        let mut doc = Document::new_checked(Vec::new(), Targets::UA1, Vera::default())?;
+        let mut doc = Document::new_checked(Vec::new(), Targets::UA1, vera()?)?;
         doc.start_page(50., 50.)?.finish()?;
         let (bytes, errors) = doc.finish_checked(&Metadata::default(), Mode::Report, |_| {})?;
         assert!(!errors.is_empty());
@@ -145,7 +101,7 @@ mod external {
     fn japanese_profiles() -> Result<(), Box<dyn std::error::Error>> {
         use PdfA::*;
         let font = Arc::new(std::fs::read(
-            std::env::var_os("YUBA_FONT")
+            std::env::var_os("YUBA_TEST_FONT")
                 .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
         )?);
         let mut failures = vec![];
@@ -154,7 +110,7 @@ mod external {
                 archive: Some(archive),
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
-            let mut doc = Document::new_checked(Vec::new(), targets, Vera::default())?;
+            let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;
             let para = doc.tag(Some(&root), Tag::new(Role::P))?;

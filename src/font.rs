@@ -100,6 +100,32 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
+        self.draw_run(id, size, glyphs, None)
+    }
+
+    /// Draw positioned glyphs in visual order with one logical replacement
+    /// string for the entire run. Use this for reordered or overlapping
+    /// clusters. Per-glyph text still supplies ToUnicode entries, so use
+    /// an empty glyph string when there is no independent mapping.
+    ///
+    /// Empty runs emit nothing. The replacement can span content streams.
+    pub fn draw_glyphs_with_actual_text<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        actual_text: &str,
+    ) -> Result<()> {
+        self.draw_run(id, size, glyphs, Some(actual_text))
+    }
+
+    fn draw_run<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        actual_text: Option<&str>,
+    ) -> Result<()> {
         let mut glyphs = glyphs.into_iter().peekable();
         let font = self
             .doc
@@ -116,6 +142,13 @@ impl<W: Write> Page<'_, W> {
             font.reference = Some(self.doc.writer.reserve()?);
         }
         self.drawing.fonts.insert(id, font.reference.unwrap());
+        if let Some(text) = actual_text {
+            self.drawing
+                .content
+                .begin_marked_content_with_properties(Name(b"Span"))
+                .properties()
+                .actual_text(pdf_writer::TextStr(text));
+        }
         self.drawing
             .content
             .begin_text()
@@ -137,7 +170,8 @@ impl<W: Write> Page<'_, W> {
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
             let alternate = !g.text.is_empty()
-                && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text;
+                && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text
+                && actual_text.is_none();
             if alternate {
                 content
                     .begin_marked_content_with_properties(Name(b"Span"))
@@ -152,6 +186,9 @@ impl<W: Write> Page<'_, W> {
             }
         }
         self.drawing.content.end_text();
+        if actual_text.is_some() {
+            self.drawing.content.end_marked_content();
+        }
         Ok(())
     }
 }

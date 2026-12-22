@@ -148,3 +148,77 @@ fn large_run_keeps_one_text_object_across_streams() {
     assert!(page.finish().is_err());
     assert!(doc.finish().is_err());
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftotext and qpdf"]
+fn logical_text_spans_streams_without_overriding_later_cids() {
+    let data = Arc::new(
+        std::fs::read(
+            std::env::var("YUBA_TEST_FONT")
+                .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let glyph = |c: char, x: f32, text: &'static str| Glyph {
+        id: face.glyph_index(c).unwrap().0,
+        x,
+        y: 400.,
+        text,
+    };
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let font = doc.register_font(data.clone(), 0, &[]).unwrap();
+    let mut page = doc.start_page(320., 500.).unwrap();
+    page.stream_text();
+    // Multiple marks occupy one logical cluster. Only its replacement text
+    // should be extracted, even across a content stream boundary.
+    page.draw_glyphs_with_actual_text(
+        font,
+        18.,
+        (0..1025).map(|i| {
+            if i == 0 {
+                glyph('日', 10., "日")
+            } else {
+                glyph('本', 28., "本")
+            }
+        }),
+        "日本語",
+    )
+    .unwrap();
+    page.draw_glyphs_with_actual_text(font, 18., [glyph('日', 68., "異")], "縦")
+        .unwrap();
+    page.draw_glyphs_with_actual_text(font, 18., [], "空")
+        .unwrap();
+    page.finish().unwrap();
+    let mut page = doc.start_page(320., 500.).unwrap();
+    page.draw_glyphs(font, 18., &[glyph('日', 10., "日"), glyph('本', 28., "本")])
+        .unwrap();
+    page.finish().unwrap();
+    let bytes = doc.finish().unwrap();
+    assert_eq!(
+        bytes.windows(11).filter(|s| *s == b"/ActualText").count(),
+        2
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("logical-text.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+    let checked = Command::new("qpdf")
+        .args(["--suppress-recovery", "--check"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = Command::new("pdftotext")
+        .arg(&path)
+        .arg("-")
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>(),
+        "日本語縦日本"
+    );
+}

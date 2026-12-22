@@ -3,7 +3,7 @@ mod font;
 mod gradient;
 mod image;
 pub use ::image::Limits as ImageLimits;
-pub use gradient::{Gradient, GradientId};
+pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};

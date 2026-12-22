@@ -1,0 +1,140 @@
+use super::{Color, Gradient, invalid, samples};
+use crate::geom::Rect;
+use std::io::{Result, Write};
+
+/// How a linear or radial gradient continues beyond its original interval.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GradientSpread {
+    #[default]
+    Pad,
+    Repeat,
+    Reflect,
+}
+
+pub(super) struct Periods {
+    pub shape: Gradient,
+    pub start: f32,
+    pub span: f32,
+    pub reflect: bool,
+}
+
+impl Periods {
+    /// Extend the axis to cover the requested rectangle. Compute the
+    /// projection in f64 to avoid overflow when squaring PDF coordinates.
+    pub fn new(shape: Gradient, spread: GradientSpread, bounds: Rect) -> Result<Self> {
+        let corners = [bounds.left(), bounds.right()].into_iter().flat_map(|x| {
+            [bounds.top(), bounds.bottom()]
+                .into_iter()
+                .map(move |y| (f64::from(x), f64::from(y)))
+        });
+        let (shape, lo, hi) = match shape {
+            Gradient::Linear(v) => {
+                let [x, y, x1, y1] = v.map(f64::from);
+                let (dx, dy) = (x1 - x, y1 - y);
+                let length2 = dx * dx + dy * dy;
+                if length2 == 0. || !length2.is_finite() {
+                    return Err(invalid("invalid gradient axis"));
+                }
+                let mut lo = 0.0_f64;
+                let mut hi = 1.0_f64;
+                for (a, b) in corners {
+                    let t = ((a - x) * dx + (b - y) * dy) / length2;
+                    lo = lo.min(t.floor());
+                    hi = hi.max(t.ceil());
+                }
+                (
+                    Gradient::Linear(
+                        [x + lo * dx, y + lo * dy, x + hi * dx, y + hi * dy].map(|v| v as f32),
+                    ),
+                    lo,
+                    hi,
+                )
+            }
+            Gradient::Radial(v) => {
+                let [x, y, r, x1, y1, r1] = v.map(f64::from);
+                let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
+                let growth = dr - dx.hypot(dy);
+                if r < 0. || growth <= 0. || !growth.is_finite() {
+                    return Err(invalid(
+                        "repeated circles must be strictly nested and increasing",
+                    ));
+                }
+                // At the apex the extrapolated circle has radius zero.
+                // Each unit of t then covers at least growth in every direction.
+                let lo = -r / dr;
+                let (a, b) = (x + lo * dx, y + lo * dy);
+                let hi = corners
+                    .map(|(u, v)| (lo + (u - a).hypot(v - b) / growth).ceil())
+                    .fold(1.0, f64::max);
+                (
+                    Gradient::Radial(
+                        [a, b, 0., x + hi * dx, y + hi * dy, r + hi * dr].map(|v| v as f32),
+                    ),
+                    lo,
+                    hi,
+                )
+            }
+            Gradient::Sweep(_) => return Err(invalid("a sweep already covers a full turn")),
+        };
+        let start = lo as f32;
+        let span = (hi - lo) as f32;
+        if !start.is_finite() || !span.is_finite() || span <= 0. {
+            return Err(invalid("gradient extent overflow"));
+        }
+        Ok(Self {
+            shape,
+            start,
+            span,
+            reflect: spread == GradientSpread::Reflect,
+        })
+    }
+
+    pub fn function(&self, stops: &[(f32, Color)]) -> Result<Vec<u8>> {
+        let mut code = Vec::new();
+        write!(code, "{{ {} mul {} add ", self.span, self.start)?;
+        if self.reflect {
+            // Triangle wave, including negative coordinates. No conversion
+            // to an integer or modulo operation with a signed remainder.
+            code.extend_from_slice(b"dup 2 div floor 2 mul sub 1 sub abs 1 exch sub ");
+        } else {
+            code.extend_from_slice(b"dup floor sub ");
+        }
+        let spans: Vec<_> = stops.windows(2).filter(|w| w[0].0 < w[1].0).collect();
+        interpolate(&mut code, &spans)?;
+        code.push(b'}');
+        Ok(code)
+    }
+}
+
+// Each branch consumes one coordinate and returns the color components.
+// A balanced tree keeps calculator nesting logarithmic in the stop count.
+fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, Color)]]) -> Result<()> {
+    if spans.len() > 1 {
+        let (l, r) = spans.split_at(spans.len() / 2);
+        write!(code, "dup {} lt {{ ", r[0][0].0)?;
+        interpolate(code, l)?;
+        code.extend_from_slice(b"} { ");
+        interpolate(code, r)?;
+        code.extend_from_slice(b"} ifelse ");
+        return Ok(());
+    }
+    let pair = spans[0];
+    let (a, n) = samples(pair[0].1);
+    let (b, _) = samples(pair[1].1);
+    write!(code, "{} sub {} div ", pair[0].0, pair[1].0 - pair[0].0)?;
+    for i in 0..n {
+        if i + 1 < n {
+            code.extend_from_slice(b"dup ");
+        }
+        write!(
+            code,
+            "{} mul {} add 255 div ",
+            i32::from(b[i]) - i32::from(a[i]),
+            a[i]
+        )?;
+        if i + 1 < n {
+            code.extend_from_slice(b"exch ");
+        }
+    }
+    Ok(())
+}

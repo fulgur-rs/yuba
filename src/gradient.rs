@@ -1,3 +1,4 @@
+mod spread;
 use crate::{
     Document, Page,
     geom::Path,
@@ -5,10 +6,11 @@ use crate::{
     writer::invalid,
 };
 use pdf_writer::{Name, types::FunctionShadingType};
+pub use spread::GradientSpread;
 use std::io::{Result, Write};
 
 /// Gradient geometry in the current PDF coordinate system.
-/// Both endpoint colors extend beyond the parameter interval.
+/// By default both endpoint colors extend beyond the parameter interval.
 #[derive(Clone, Copy, Debug)]
 pub enum Gradient {
     /// Start and end points [x0, y0, x1, y1].
@@ -50,6 +52,32 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
+        self.register_shading(shape, stops, None)
+    }
+
+    /// Register an axial or radial shading covering `bounds` in gradient space.
+    /// Repeating radial gradients require strictly nested, growing circles.
+    /// Repetition outside the requested bounds is unspecified.
+    pub fn register_gradient_with_spread(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        if spread == GradientSpread::Pad {
+            return self.register_gradient(shape, stops);
+        }
+        let periods = spread::Periods::new(shape, spread, bounds)?;
+        self.register_shading(periods.shape, stops, Some(periods))
+    }
+
+    fn register_shading(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+        periods: Option<spread::Periods>,
+    ) -> Result<GradientId> {
         let coords: &[f32] = match &shape {
             Gradient::Linear(v) if v[..2] != v[2..] => v,
             Gradient::Radial(v)
@@ -70,6 +98,13 @@ impl<W: Write> Document<W> {
         let count = samples(stops[0].1).1;
         let mut hash = blake3::Hasher::new();
         hash.update(&[coords.len() as u8, count as u8]);
+        if let Some(p) = &periods {
+            hash.update(&[1, u8::from(p.reflect)])
+                .update(&p.start.to_le_bytes())
+                .update(&p.span.to_le_bytes());
+        } else {
+            hash.update(&[0]);
+        }
         for v in coords {
             hash.update(&v.to_le_bytes());
         }
@@ -124,33 +159,45 @@ impl<W: Write> Document<W> {
                 return Ok(key);
             }
         };
-        let mut segments = Vec::with_capacity(stops.len() - 1);
-        let spans = || stops.windows(2).filter(|pair| pair[0].0 < pair[1].0);
-        for pair in spans() {
+        let function = if let Some(p) = periods {
+            let code = p.function(stops)?;
             let id = self.reserve()?;
             self.object(id, |chunk| {
                 chunk
-                    .exponential_function(id)
+                    .post_script_function(id, &code)
                     .domain([0., 1.])
-                    .c0(components(pair[0].1))
-                    .c1(components(pair[1].1))
-                    .n(1.);
-            })?;
-            segments.push(id);
-        }
-        let function = if segments.len() == 1 {
-            segments[0]
-        } else {
-            let id = self.reserve()?;
-            self.object(id, |chunk| {
-                chunk
-                    .stitching_function(id)
-                    .domain([0., 1.])
-                    .functions(segments.iter().copied())
-                    .bounds(spans().skip(1).map(|pair| pair[0].0))
-                    .encode(segments.iter().flat_map(|_| [0., 1.]));
+                    .range((0..count).flat_map(|_| [0., 1.]));
             })?;
             id
+        } else {
+            let mut segments = Vec::with_capacity(stops.len() - 1);
+            let spans = || stops.windows(2).filter(|pair| pair[0].0 < pair[1].0);
+            for pair in spans() {
+                let id = self.reserve()?;
+                self.object(id, |chunk| {
+                    chunk
+                        .exponential_function(id)
+                        .domain([0., 1.])
+                        .c0(components(pair[0].1))
+                        .c1(components(pair[1].1))
+                        .n(1.);
+                })?;
+                segments.push(id);
+            }
+            if segments.len() == 1 {
+                segments[0]
+            } else {
+                let id = self.reserve()?;
+                self.object(id, |chunk| {
+                    chunk
+                        .stitching_function(id)
+                        .domain([0., 1.])
+                        .functions(segments.iter().copied())
+                        .bounds(spans().skip(1).map(|pair| pair[0].0))
+                        .encode(segments.iter().flat_map(|_| [0., 1.]));
+                })?;
+                id
+            }
         };
         let id = self.reserve()?;
         self.object(id, |chunk| {

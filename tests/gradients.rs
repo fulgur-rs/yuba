@@ -205,3 +205,100 @@ fn hard_edge_pixels() -> Result<(), Box<dyn std::error::Error>> {
         1,
     )
 }
+
+fn spread_pdf(period: f32) -> std::io::Result<Vec<u8>> {
+    use yuba::GradientSpread::{Reflect, Repeat};
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [
+        (0., Color::Rgb(255, 0, 0)),
+        (0.5, Color::Rgb(0, 255, 0)),
+        (1., Color::Rgb(0, 0, 255)),
+    ];
+    let axis = Gradient::Linear([60., 0., 60. + period, 0.]);
+    let bounds = Rect::from_xywh(0., 0., 180., 180.).unwrap();
+    let mut ids = Vec::new();
+    for (shape, spread) in [
+        (axis, Repeat),
+        (axis, Reflect),
+        (Gradient::Radial([90., 30., 0., 90., 30., period]), Repeat),
+    ] {
+        let id = doc.register_gradient_with_spread(shape, &stops, spread, bounds)?;
+        assert_eq!(
+            id,
+            doc.register_gradient_with_spread(shape, &stops, spread, bounds)?
+        );
+        ids.push(id);
+    }
+    let mut page = doc.start_page(180., 180.)?;
+    for (y, id) in [120., 60., 0.].into_iter().zip(ids) {
+        let path = PathBuilder::from_rect(Rect::from_xywh(0., y, 180., 60.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    page.finish()?;
+    doc.finish()
+}
+#[test]
+fn spread_size_is_independent_of_period_count() -> std::io::Result<()> {
+    let small = spread_pdf(60.)?;
+    let large = spread_pdf(0.015625)?;
+    eprintln!(
+        "3 vs 11520 cycles: {} vs {} bytes",
+        small.len(),
+        large.len()
+    );
+    assert!(large.len().abs_diff(small.len()) < 128);
+    assert_eq!(
+        String::from_utf8_lossy(&large)
+            .matches("/FunctionType 4")
+            .count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn spread_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        spread_pdf(60.)?,
+        180,
+        180,
+        &[
+            (15, 30, [128, 128, 0]),
+            (75, 30, [128, 128, 0]),
+            (165, 30, [0, 128, 128]),
+            (15, 90, [0, 128, 128]),
+            (75, 90, [128, 128, 0]),
+            (165, 90, [128, 128, 0]),
+            (105, 150, [128, 128, 0]),
+            (135, 150, [0, 128, 128]),
+            (165, 150, [128, 128, 0]),
+        ],
+        10,
+    )
+}
+
+#[test]
+fn invalid_periods_do_not_allocate_objects() -> std::io::Result<()> {
+    use yuba::GradientSpread::Repeat;
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let bounds = Rect::from_xywh(-10., -10., 20., 20.).unwrap();
+    let before = doc.stats().objects;
+    for shape in [
+        Gradient::Sweep([0., 0., 0.]),
+        Gradient::Linear([0., 0., 0., 0.]),
+        Gradient::Linear([0., 0., f32::from_bits(1), 0.]),
+        Gradient::Radial([0., 0., -1., 0., 0., 1.]),
+        Gradient::Radial([0., 0., 1., 1., 0., 2.]),
+        Gradient::Radial([0., 0., 0., 0., 0., f32::NAN]),
+    ] {
+        assert!(
+            doc.register_gradient_with_spread(shape, &stops, Repeat, bounds)
+                .is_err(),
+            "{shape:?}"
+        );
+    }
+    assert_eq!(doc.stats().objects, before);
+    Ok(())
+}

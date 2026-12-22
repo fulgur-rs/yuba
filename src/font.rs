@@ -130,6 +130,9 @@ impl<W: Write> Page<'_, W> {
     }
 }
 impl Font {
+    pub(crate) fn used_glyphs(&self) -> u64 {
+        u64::from(self.map.num_gids().saturating_sub(1))
+    }
     pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
         let Some(root) = self.reference else {
             return Ok(());

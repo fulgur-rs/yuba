@@ -25,6 +25,7 @@ fn japanese() {
     let font = doc.register_font(raw.clone(), 0, &[]).unwrap();
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
     assert!(std::ptr::eq(doc.font_bytes(font).unwrap(), raw.as_slice()));
+    doc.compress_content(true);
     for s in ["日本", "語末", "日"] {
         let mut page = doc.start_page(300., 500.).unwrap();
         let mut x = 10.;
@@ -44,10 +45,13 @@ fn japanese() {
                 }],
             )
             .unwrap();
+            page.flush_content().unwrap();
             x += 18.;
         }
         page.finish().unwrap();
     }
+    let stats = doc.stats();
+    assert_eq!((stats.pages, stats.fonts, stats.glyphs), (3, 1, 4));
     let pdf = doc.finish().unwrap();
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("japanese.pdf");
     std::fs::write(&path, &pdf).unwrap();

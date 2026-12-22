@@ -8,12 +8,30 @@ use pdf_writer::{Ref, writers::Catalog};
 use std::io::{Result, Write};
 use writer::{Writer, invalid};
 
+/// Current document state, excluding caller buffers and unfinished page operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DocumentStats {
+    pub pages: u32,
+    /// Object numbers allocated, including pending forward references.
+    pub objects: usize,
+    /// Bytes successfully delivered in completed writes.
+    pub bytes_written: u64,
+    pub pending_bytes: usize,
+    pub index_bytes: usize,
+    pub fonts: usize,
+    /// Distinct glyphs per registered face, excluding the implicit .notdef.
+    pub glyphs: u64,
+}
+
 /// A forward-only PDF. Call finish explicitly to emit the index and trailer.
 pub struct Document<W: Write> {
     writer: Writer<W>,
     catalog: Ref,
     tree: Vec<page::Node>,
     open: bool,
+    pages: u32,
+    version: (u8, u8),
     compress: bool,
     fonts: Vec<font::Font>,
 }
@@ -31,6 +49,8 @@ impl<W: Write> Document<W> {
             catalog,
             tree: Vec::new(),
             open: false,
+            pages: 0,
+            version,
             compress: false,
             fonts: Vec::new(),
         })
@@ -69,6 +89,22 @@ impl<W: Write> Document<W> {
     /// Index storage in bytes, excluding the bounded right edge of the page tree.
     pub fn index_bytes(&self) -> usize {
         self.writer.index_bytes()
+    }
+    /// Snapshot without allocating. Only the registered font list is scanned.
+    pub fn stats(&self) -> DocumentStats {
+        DocumentStats {
+            pages: self.pages,
+            objects: self.writer.objects(),
+            bytes_written: self.writer.position(),
+            pending_bytes: self.pending_bytes(),
+            index_bytes: self.index_bytes(),
+            fonts: self.fonts.len(),
+            glyphs: self.fonts.iter().map(font::Font::used_glyphs).sum(),
+        }
+    }
+    /// Header version selected at creation.
+    pub fn version(&self) -> (u8, u8) {
+        self.version
     }
     pub fn finish(self) -> Result<W> {
         self.finish_with(None, |_| {})

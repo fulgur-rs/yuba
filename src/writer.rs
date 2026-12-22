@@ -39,6 +39,12 @@ impl<W: Write> Writer<W> {
             failed: false,
         })
     }
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+    pub fn objects(&self) -> usize {
+        self.offsets.len() - 1
+    }
     pub fn pending_bytes(&self) -> usize {
         self.chunk.len()
     }

@@ -77,6 +77,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) doc: &'a mut Document<W>,
     bounds: Rect,
     pub(crate) content: Content,
+    streams: Vec<Ref>,
     forms: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
@@ -87,6 +88,7 @@ impl<'a, W: Write> Page<'a, W> {
             bounds: Rect::new(0., 0., width, height),
             content: Content::new(),
             fonts: Default::default(),
+            streams: Vec::new(),
             forms: Default::default(),
         }
     }
@@ -103,6 +105,23 @@ impl<'a, W: Write> Page<'a, W> {
             .save_state()
             .x_object(Name(name.as_bytes()))
             .restore_state();
+        Ok(())
+    }
+    /// Send complete operators to Write before this page ends. PDF graphics
+    /// state carries across streams, but Content's local depth counter resets.
+    /// Once split, this page cannot be used as a Form XObject.
+    pub fn flush_content(&mut self) -> Result<()> {
+        let mut bytes = std::mem::replace(&mut self.content, Content::new())
+            .finish()
+            .into_vec();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // PDF readers may concatenate streams without inserting whitespace.
+        bytes.push(b'\n');
+        let id = write_stream(&mut self.doc.writer, bytes, self.doc.compress)?;
+        self.doc.writer.drain()?;
+        self.streams.push(id);
         Ok(())
     }
     /// Use this drawing as a form without adding it to the page tree.
@@ -126,18 +145,10 @@ impl<'a, W: Write> Page<'a, W> {
     ) -> Result<Ref> {
         let doc = self.doc;
         let w = &mut doc.writer;
-        let bytes = self.content.finish().into_vec();
-        let bytes = if doc.compress {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder.write_all(&bytes)?;
-            encoder.finish()?
-        } else {
-            bytes
-        };
-        if bytes.len() > i32::MAX as usize {
-            return Err(invalid("content stream too long"));
+        if form.is_some() && !self.streams.is_empty() {
+            return Err(invalid("a form cannot contain multiple streams"));
         }
+        let bytes = self.content.finish().into_vec();
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
             if !self.fonts.is_empty() {
                 let mut fonts = resources.fonts();
@@ -153,6 +164,7 @@ impl<'a, W: Write> Page<'a, W> {
             }
         };
         let id = if let Some(id) = form {
+            let bytes = encode(bytes, doc.compress)?;
             w.object(id, |c| {
                 let mut f = c.form_xobject(id, &bytes);
                 f.bbox(self.bounds);
@@ -165,22 +177,32 @@ impl<'a, W: Write> Page<'a, W> {
         } else {
             let id = w.reserve()?;
             let parent = add(w, &mut doc.tree, 0, id, 1)?;
-            let stream = w.reserve()?;
-            w.object(stream, |c| {
-                let mut s = c.stream(stream, &bytes);
-                if doc.compress {
-                    s.filter(pdf_writer::Filter::FlateDecode);
+            let mut streams = self.streams;
+            let single = if streams.is_empty() {
+                Some(write_stream(w, bytes, doc.compress)?)
+            } else {
+                if !bytes.is_empty() {
+                    streams.push(write_stream(w, bytes, doc.compress)?);
                 }
-            })?;
+                None
+            };
             w.object(id, |c| {
                 let mut p = c.page(id);
-                p.parent(parent).media_box(self.bounds).contents(stream);
+                p.parent(parent).media_box(self.bounds);
+                if let Some(stream) = single {
+                    p.contents(stream);
+                } else {
+                    p.contents_array(streams);
+                }
                 extra(&mut p);
                 resources(p.resources());
             })?;
             id
         };
         w.drain()?;
+        if form.is_none() {
+            doc.pages += 1;
+        }
         doc.open = false;
         Ok(id)
     }
@@ -205,7 +227,32 @@ impl<W: Write> Document<W> {
             build(&mut page);
         })?;
         self.writer.drain()?;
+        self.pages += 1;
         self.open = false;
         Ok(id)
     }
+}
+
+fn encode(bytes: Vec<u8>, compress: bool) -> Result<Vec<u8>> {
+    let bytes = if compress {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&bytes)?;
+        encoder.finish()?
+    } else {
+        bytes
+    };
+    i32::try_from(bytes.len()).map_err(|_| invalid("content stream too long"))?;
+    Ok(bytes)
+}
+
+fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> Result<Ref> {
+    let id = w.reserve()?;
+    let bytes = encode(bytes, compress)?;
+    w.object(id, |c| {
+        let mut s = c.stream(id, &bytes);
+        if compress {
+            s.filter(pdf_writer::Filter::FlateDecode);
+        }
+    })?;
+    Ok(id)
 }

@@ -177,3 +177,50 @@ fn pages_release_staged_bytes() {
     }
     doc.finish().unwrap();
 }
+
+#[test]
+fn split_page_delivers_before_page_end() {
+    let pipe = Pipe::default();
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe).unwrap();
+    let mut page = doc.start_page(300., 500.).unwrap();
+    page.content().save_state().rect(1., 2., 3., 4.).stroke();
+    page.flush_content().unwrap();
+    let prefix = data.borrow().clone();
+    assert!(String::from_utf8_lossy(&prefix).contains("1 2 3 4 re"));
+    assert!(!String::from_utf8_lossy(&prefix).contains("/Type /Page"));
+    page.flush_content().unwrap();
+    assert_eq!(*data.borrow(), prefix);
+    page.content().rect(5., 6., 7., 8.).stroke().restore_state();
+    page.finish().unwrap();
+    let stats = doc.stats();
+    assert_eq!(stats.pages, 1);
+    assert_eq!(stats.bytes_written, data.borrow().len() as u64);
+    assert_eq!(stats.pending_bytes, 0);
+    assert_eq!(stats.objects, 5);
+    doc.finish().unwrap();
+    let bytes = data.take();
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("endstream").count(), 2);
+    assert!(text.contains("/Contents ["));
+    let mut reader = strict(bytes).unwrap();
+    assert_eq!(flpdf::pages::page_refs(&mut reader).unwrap().len(), 1);
+    assert!(!reader.any_warnings());
+}
+
+#[test]
+fn split_failure_is_terminal() {
+    let mut doc = Document::new(Pipe {
+        limit: Some(24),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut page = doc.start_page(300., 300.).unwrap();
+    page.content().rect(1., 2., 3., 4.).stroke();
+    assert_eq!(
+        page.flush_content().unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+}

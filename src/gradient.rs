@@ -15,10 +15,17 @@ pub enum Gradient {
     Linear([f32; 4]),
     /// Start and end circles [x0, y0, r0, x1, y1, r1].
     Radial([f32; 6]),
+    /// One counterclockwise turn [center_x, center_y, start_degrees] from the positive x axis.
+    Sweep([f32; 3]),
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct GradientId([u8; 32]);
+
+pub(crate) struct Shading {
+    id: pdf_writer::Ref,
+    center: Option<[f32; 2]>,
+}
 
 fn samples(color: Color) -> ([u8; 4], usize) {
     match color {
@@ -39,13 +46,14 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        let (kind, coords): (FunctionShadingType, &[f32]) = match &shape {
-            Gradient::Linear(v) if v[..2] != v[2..] => (FunctionShadingType::Axial, v),
+        let coords: &[f32] = match &shape {
+            Gradient::Linear(v) if v[..2] != v[2..] => v,
             Gradient::Radial(v)
                 if v[..3] != v[3..] && v[2] >= 0. && v[5] >= 0. && (v[2] > 0. || v[5] > 0.) =>
             {
-                (FunctionShadingType::Radial, v)
+                v
             }
+            Gradient::Sweep(v) => v,
             _ => return Err(invalid("degenerate gradient")),
         };
         if !coords.iter().all(|v| v.is_finite())
@@ -74,6 +82,39 @@ impl<W: Write> Document<W> {
         if self.gradients.contains_key(&key) {
             return Ok(key);
         }
+        let kind = match shape {
+            Gradient::Linear(_) => FunctionShadingType::Axial,
+            Gradient::Radial(_) => FunctionShadingType::Radial,
+            Gradient::Sweep([x, y, start]) => {
+                let data = sweep_mesh(start, stops);
+                let id = self.reserve()?;
+                self.object(id, |chunk| {
+                    let mut mesh = chunk.stream_shading(id, &data);
+                    mesh.shading_type(pdf_writer::writers::StreamShadingType::CoonsPatch)
+                        .bits_per_coordinate(16)
+                        .bits_per_component(8)
+                        .bits_per_flag(8)
+                        .decode(
+                            [-1., 1., -1., 1.]
+                                .into_iter()
+                                .chain((0..count).flat_map(|_| [0., 1.])),
+                        );
+                    match count {
+                        1 => mesh.color_space().device_gray(),
+                        3 => mesh.color_space().device_rgb(),
+                        _ => mesh.color_space().device_cmyk(),
+                    }
+                })?;
+                self.gradients.insert(
+                    key,
+                    Shading {
+                        id,
+                        center: Some([x, y]),
+                    },
+                );
+                return Ok(key);
+            }
+        };
         let mut segments = Vec::with_capacity(stops.len() - 1);
         for pair in stops.windows(2) {
             let id = self.reserve()?;
@@ -115,7 +156,7 @@ impl<W: Write> Document<W> {
                 _ => shading.color_space().device_cmyk(),
             }
         })?;
-        self.gradients.insert(key, id);
+        self.gradients.insert(key, Shading { id, center: None });
         Ok(key)
     }
 }
@@ -128,11 +169,27 @@ impl<W: Write> Page<'_, W> {
         path: &Path,
         rule: FillRule,
     ) -> Result<()> {
-        let id = *self
+        let shading = self
             .doc
             .gradients
             .get(&gradient)
             .ok_or_else(|| invalid("unregistered gradient"))?;
+        let id = shading.id;
+        let mut matrix = None;
+        if let Some([x, y]) = shading.center {
+            let bounds = path.bounds();
+            let dx = (bounds.left() - x).abs().max((bounds.right() - x).abs());
+            let dy = (bounds.top() - y).abs().max((bounds.bottom() - y).abs());
+            // Circumscribe the clip even at the midpoint of a mesh chord.
+            let scale = dx.hypot(dy) * 1.01;
+            if !scale.is_finite() {
+                return Err(invalid("sweep extent overflow"));
+            }
+            if scale == 0. {
+                return Ok(());
+            }
+            matrix = Some([scale, 0., 0., scale, x, y]);
+        }
         self.shadings.insert(id);
         self.content.save_state();
         paint::append(&mut self.content, path);
@@ -140,9 +197,58 @@ impl<W: Write> Page<'_, W> {
             FillRule::EvenOdd => self.content.clip_even_odd(),
             FillRule::NonZero => self.content.clip_nonzero(),
         }
-        .end_path()
-        .shading(Name(format!("Sh{}", id.get()).as_bytes()))
-        .restore_state();
+        .end_path();
+        if let Some(matrix) = matrix {
+            self.content.transform(matrix);
+        }
+        self.content
+            .shading(Name(format!("Sh{}", id.get()).as_bytes()))
+            .restore_state();
         Ok(())
     }
+}
+
+// A unit fan of degenerate Coons patches. Only the angular coordinate
+// changes color. Each chord covers at most 1/32 turn, so the mesh is
+// independent of the page size and can be shared between different clips.
+fn sweep_mesh(start: f32, stops: &[(f32, Color)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let angle = f64::from(start).rem_euclid(360.).to_radians();
+    let point = |t: f64| {
+        let (y, x) = (angle + t * std::f64::consts::TAU).sin_cos();
+        [x, y]
+    };
+    let mut a = point(0.);
+    for pair in stops.windows(2) {
+        let (from, n) = samples(pair[0].1);
+        let (to, _) = samples(pair[1].1);
+        let base = f64::from(pair[0].0);
+        let span = f64::from(pair[1].0) - base;
+        let steps = (span * 32.).ceil() as u32;
+        for i in 0..steps {
+            let u = f64::from(i) / f64::from(steps);
+            let v = f64::from(i + 1) / f64::from(steps);
+            let b = point(base + span * v);
+            data.push(0);
+            // Twelve control points around center -> a -> b -> center.
+            let center = [0., 0.];
+            for (p, q) in [(center, a), (a, b), (b, center), (center, center)] {
+                for j in 0..3 {
+                    for k in 0..2 {
+                        let c = p[k] + (q[k] - p[k]) * f64::from(j) / 3.;
+                        data.extend_from_slice(
+                            &(((c + 1.) * 32767.5).round() as u16).to_be_bytes(),
+                        );
+                    }
+                }
+            }
+            for t in [u, u, v, v] {
+                for k in 0..n {
+                    data.push((f64::from(from[k]) * (1. - t) + f64::from(to[k]) * t).round() as u8);
+                }
+            }
+            a = b;
+        }
+    }
+    data
 }

@@ -107,3 +107,51 @@ fn gradient_pixels() -> Result<(), Box<dyn std::error::Error>> {
         5,
     )
 }
+
+fn sweep_pdf() -> std::io::Result<Vec<u8>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [
+        (0., Color::Rgb(255, 0, 0)),
+        (0.5, Color::Rgb(0, 255, 0)),
+        (1., Color::Rgb(0, 0, 255)),
+    ];
+    let shape = Gradient::Sweep([100., 100., 90.]);
+    let sweep = doc.register_gradient(shape, &stops)?;
+    let objects = doc.stats().objects;
+    assert_eq!(doc.register_gradient(shape, &stops)?, sweep);
+    assert!(
+        doc.register_gradient(Gradient::Sweep([0., 0., f32::NAN]), &stops)
+            .is_err()
+    );
+    assert_eq!(doc.stats().objects, objects);
+    let mut page = doc.start_page(200., 200.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 200., 200.).unwrap());
+    page.fill_gradient(sweep, &path, FillRule::NonZero)?;
+    page.finish()?;
+    doc.finish()
+}
+#[test]
+fn sweep_uses_one_vector_mesh() -> std::io::Result<()> {
+    let bytes = sweep_pdf()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/ShadingType 6").count(), 1);
+    assert!(!pdf.contains("/Subtype /Image"));
+    Ok(())
+}
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn sweep_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        sweep_pdf()?,
+        200,
+        200,
+        &[
+            (20, 100, [128, 128, 0]),
+            (100, 180, [0, 255, 0]),
+            (180, 100, [0, 128, 128]),
+            (2, 2, [191, 64, 0]),
+            (197, 2, [0, 64, 191]),
+        ],
+        6,
+    )
+}

@@ -53,7 +53,7 @@ pub struct Document<W: Write> {
     fonts: Vec<font::Font>,
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
-    gradients: std::collections::HashMap<GradientId, Ref>,
+    gradients: std::collections::HashMap<GradientId, gradient::Shading>,
     images: std::collections::HashMap<ImageId, Ref>,
 }
 impl<W: Write> Document<W> {

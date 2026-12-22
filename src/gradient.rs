@@ -39,7 +39,9 @@ fn components(color: Color) -> impl Iterator<Item = f32> {
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)
 }
 impl<W: Write> Document<W> {
-    /// Register a gradient with strictly increasing stops from 0 to 1.
+    /// Register a gradient with nondecreasing stops from 0 to 1.
+    /// Repeated interior offsets make a hard edge between the first
+    /// and last colors at that offset. Each endpoint must occur once.
     /// All stops must use the same device color space.
     pub fn register_gradient(
         &mut self,
@@ -72,7 +74,11 @@ impl<W: Write> Document<W> {
         let mut previous = -1.;
         for &(offset, color) in stops {
             let (bytes, n) = samples(color);
-            if !offset.is_finite() || offset <= previous || n != count {
+            if !offset.is_finite()
+                || offset < previous
+                || (offset == previous && (offset == 0. || offset == 1.))
+                || n != count
+            {
                 return Err(invalid("inconsistent gradient stops"));
             }
             previous = offset;
@@ -116,7 +122,8 @@ impl<W: Write> Document<W> {
             }
         };
         let mut segments = Vec::with_capacity(stops.len() - 1);
-        for pair in stops.windows(2) {
+        let spans = || stops.windows(2).filter(|pair| pair[0].0 < pair[1].0);
+        for pair in spans() {
             let id = self.reserve()?;
             self.object(id, |chunk| {
                 chunk
@@ -137,7 +144,7 @@ impl<W: Write> Document<W> {
                     .stitching_function(id)
                     .domain([0., 1.])
                     .functions(segments.iter().copied())
-                    .bounds(stops[1..stops.len() - 1].iter().map(|s| s.0))
+                    .bounds(spans().skip(1).map(|pair| pair[0].0))
                     .encode(segments.iter().flat_map(|_| [0., 1.]));
             })?;
             id

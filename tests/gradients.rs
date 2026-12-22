@@ -56,6 +56,8 @@ fn invalid_gradients_do_not_reserve_objects() {
         &[(0., black), (1., Color::Rgb(0, 0, 0))],
         &[(0., black), (f32::NAN, white), (1., black)],
         &[(0., black), (0., white), (1., black)],
+        &[(0., black), (1., white), (1., black)],
+        &[(0., black), (0.6, white), (0.5, black), (1., white)],
     ] {
         assert!(doc.register_gradient(axis, stops).is_err());
     }
@@ -153,5 +155,53 @@ fn sweep_pixels() -> Result<(), Box<dyn std::error::Error>> {
             (197, 2, [0, 64, 191]),
         ],
         6,
+    )
+}
+
+fn hard_edge_pdf() -> std::io::Result<Vec<u8>> {
+    let mut doc = Document::new(Vec::new())?;
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let stops = [
+        (0., red),
+        (0.5, red),
+        (0.5, Color::Rgb(0, 255, 0)),
+        (0.5, blue),
+        (1., blue),
+    ];
+    let linear = doc.register_gradient(Gradient::Linear([0., 0., 100., 0.]), &stops)?;
+    let radial = doc.register_gradient(Gradient::Radial([50., 50., 0., 50., 50., 50.]), &stops)?;
+    let mut p = doc.start_page(100., 200.)?;
+    for (y, id) in [(100., linear), (0., radial)] {
+        let path = PathBuilder::from_rect(Rect::from_xywh(0., y, 100., 100.).unwrap());
+        p.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    p.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn coincident_stops_emit_only_positive_spans() -> std::io::Result<()> {
+    let bytes = hard_edge_pdf()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/Bounds [0.5]").count(), 2);
+    assert_eq!(pdf.matches("/FunctionType 2").count(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn hard_edge_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        hard_edge_pdf()?,
+        100,
+        200,
+        &[
+            (48, 50, [255, 0, 0]),
+            (52, 50, [0, 0, 255]),
+            (72, 150, [255, 0, 0]),
+            (78, 150, [0, 0, 255]),
+        ],
+        1,
     )
 }

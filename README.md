@@ -40,7 +40,7 @@ cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > 
 
 ## グラデーション
 
-`Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定し、色はすべて同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。
+`Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定します。両端を除いて同じ位置に複数の色を指定すると、その位置で最初の色から最後の色に切り替わります。色はすべての色を同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。
 
 円錐グラデーションは `Gradient::Sweep([x, y, start_degrees])` で指定します。PDF 座標の正の X 軸から反時計回りに開始角を取り、1 周で全色を補間します。1 区間が最大 11.25 度のメッシュで近似し、塗るパスの範囲に合わせて拡大します。画像への変換は行いません。
 

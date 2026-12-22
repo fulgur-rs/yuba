@@ -492,8 +492,28 @@ impl Font {
                 }),
             );
         })?;
+        // The subset uses dense CIDs, including .notdef and components
+        // introduced by the subsetter. PDF/A-1 needs a high-bit-first map.
+        let cid_set = if w.version == (1, 4) {
+            let n = usize::from(face.number_of_glyphs());
+            let mut bits = vec![255u8; n.div_ceil(8)];
+            if let Some(last) = bits.last_mut() {
+                *last <<= (8 - n % 8) % 8;
+            }
+            let id = w.reserve()?;
+            let encoded = w.stream_data(&bits)?;
+            w.object(id, |c| {
+                encoded.filters(&mut c.stream(id, encoded.bytes()), None);
+            })?;
+            Some(id)
+        } else {
+            None
+        };
         w.object(descriptor, |c| {
             let mut d = c.font_descriptor(descriptor);
+            if let Some(id) = cid_set {
+                d.cid_set(id);
+            }
             d.name(name)
                 .flags(FontFlags::SYMBOLIC)
                 .bbox(bbox)

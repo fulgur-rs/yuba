@@ -1,0 +1,220 @@
+//! Gate conformance declarations on an application-supplied validator.
+//!
+//! The verifier receives the complete candidate, including its index. Only
+//! after approval does the destination receive the XMP packet and index.
+//! Use a trusted verifier that checks every requested profile. Human checks
+//! such as the accuracy of descriptions remain the author's responsibility.
+use crate::{Document, Metadata, writer::invalid};
+use pdf_writer::{TextStr, writers::Catalog};
+use std::io::{self, Write};
+use xmp_writer::XmpWriter;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfA {
+    A1a,
+    A1b,
+    A2a,
+    A2b,
+    A2u,
+    A3a,
+    A3b,
+    A3u,
+    A4,
+    A4e,
+    A4f,
+}
+impl PdfA {
+    fn identification(self) -> (i32, &'static str) {
+        use PdfA::*;
+        match self {
+            A1a => (1, "A"),
+            A1b => (1, "B"),
+            A2a => (2, "A"),
+            A2b => (2, "B"),
+            A2u => (2, "U"),
+            A3a => (3, "A"),
+            A3b => (3, "B"),
+            A3u => (3, "U"),
+            A4 => (4, ""),
+            A4e => (4, "E"),
+            A4f => (4, "F"),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Archive(PdfA),
+    Ua1,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Targets {
+    pub archive: Option<PdfA>,
+    pub ua1: bool,
+}
+impl Targets {
+    pub const UA1: Self = Self {
+        archive: None,
+        ua1: true,
+    };
+    pub fn profiles(self) -> impl Iterator<Item = Profile> {
+        self.archive
+            .map(Profile::Archive)
+            .into_iter()
+            .chain(self.ua1.then_some(Profile::Ua1))
+    }
+    pub fn version(self) -> io::Result<(u8, u8)> {
+        match (self.archive.map(|a| a.identification().0), self.ua1) {
+            (Some(1), false) => Ok((1, 4)),
+            (Some(2 | 3), _) | (None, true) => Ok((1, 7)),
+            (Some(4), false) => Ok((2, 0)),
+            _ => Err(invalid("empty or incompatible validation targets")),
+        }
+    }
+    fn declare(self, x: &mut XmpWriter<'_>) {
+        if let Some(a) = self.archive {
+            let (part, level) = a.identification();
+            x.pdfa_part(part);
+            if part == 4 {
+                x.pdfa_rev(2020);
+            }
+            if !level.is_empty() {
+                x.pdfa_conformance(level);
+            }
+            if part < 4 {
+                let mut schemas = x.extension_schemas();
+                schemas
+                    .xmp_media_management()
+                    .properties()
+                    .describe_instance_id();
+                schemas.pdf().properties().describe_all();
+                if self.ua1 {
+                    schemas.pdfua_id().properties().describe_part();
+                }
+            }
+        }
+        if self.ua1 {
+            x.pdfua_part(1);
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub profile: Profile,
+    pub rule: String,
+    pub message: String,
+}
+/// Inspect all profiles. Return an empty list only on positive validation.
+/// A missing, failed or inconclusive validator must return an I/O error.
+pub trait Verifier: Write {
+    fn verify(self, targets: Targets) -> io::Result<Vec<Diagnostic>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Leave an incomplete stream on rejection. Downcast the I/O error's
+    /// inner error to [Rejected] to inspect the diagnostics.
+    Strict,
+    /// Complete the PDF without any conformance declaration on rejection.
+    Report,
+}
+#[derive(Debug)]
+pub struct Rejected(pub Vec<Diagnostic>);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PDF validation failed with {} diagnostics", self.0.len())
+    }
+}
+impl std::error::Error for Rejected {}
+
+/// Forward the common prefix without retaining page data.
+pub struct CheckedWriter<W, V> {
+    out: W,
+    verifier: V,
+    targets: Targets,
+    hash: blake3::Hasher,
+}
+impl<W: Write, V: Verifier> Write for CheckedWriter<W, V> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.verifier.write_all(b)?;
+        self.out.write_all(b)?;
+        self.hash.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.verifier.flush()?;
+        self.out.flush()
+    }
+}
+impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
+    /// Start a checked document. Use [Self::finish_checked] to request validation.
+    /// Archival targets enable default RGB and gray profiles.
+    pub fn new_checked(out: W, targets: Targets, verifier: V) -> io::Result<Self> {
+        let version = targets.version()?;
+        let mut doc = Self::with_header(
+            CheckedWriter {
+                out,
+                targets,
+                verifier,
+                hash: blake3::Hasher::new(),
+            },
+            version,
+            false,
+        )?;
+        if targets.archive.is_some() {
+            doc.use_srgb()?;
+        }
+        doc.view.display_title = targets.ua1;
+        Ok(doc)
+    }
+    /// Validate the exact candidate. Validator I/O errors abort both modes.
+    pub fn finish_checked(
+        mut self,
+        metadata: &Metadata<'_>,
+        mode: Mode,
+        extra: impl FnOnce(&mut Catalog<'_>),
+    ) -> io::Result<(W, Vec<Diagnostic>)> {
+        // PDF/A-4 keeps dates in XMP and omits Info without PieceInfo.
+        let info = if self.version() == (2, 0) {
+            None
+        } else {
+            self.write_info(metadata)?
+        };
+        let id = self.reserve()?;
+        let root = self.catalog;
+        let mut xmp = self.xmp(metadata);
+        let fallback = (mode == Mode::Report).then(|| self.xmp(metadata));
+        let writer = self.prepare_catalog(|catalog| {
+            catalog.metadata(id);
+            if let Some(lang) = metadata.language {
+                catalog.lang(TextStr(lang));
+            }
+            extra(catalog);
+        })?;
+        let (
+            CheckedWriter {
+                mut out,
+                mut verifier,
+                targets,
+                mut hash,
+            },
+            tail,
+        ) = writer.split_tail(id, root, info)?;
+        targets.declare(&mut xmp);
+        let candidate = xmp.finish(None);
+        let digest = hash.update(candidate.as_bytes()).finalize().to_hex();
+        let file_id = &digest[..32];
+        tail.write(&mut verifier, &candidate, file_id)?;
+        let diagnostics = verifier.verify(targets)?;
+        if diagnostics.is_empty() {
+            tail.write(&mut out, &candidate, file_id)?;
+        } else if let Some(plain) = fallback {
+            tail.write(&mut out, &plain.finish(None), file_id)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                Rejected(diagnostics),
+            ));
+        }
+        Ok((out, diagnostics))
+    }
+}

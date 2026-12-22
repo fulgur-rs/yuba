@@ -160,26 +160,77 @@ impl<W: Write> Writer<W> {
     }
     pub fn finish(mut self, root: Ref, info: Option<Ref>) -> Result<W> {
         self.drain()?;
-        let n = self.offsets.len();
-        if self.offsets[1..].contains(&0) || self.pos > MAX_OFFSET {
-            return Err(invalid("unresolved PDF object or xref overflow"));
-        }
-        let mut out = io::BufWriter::with_capacity(LIMIT, &mut self.out);
-        write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
-        for offset in &self.offsets[1..] {
-            write!(out, "{offset:010} 00000 n\r\n")?;
-        }
-        let info = info
-            .map(|r| format!(" /Info {} 0 R", r.get()))
-            .unwrap_or_default();
-        write!(
-            out,
-            "trailer\n<< /Size {n} /Root {} 0 R{info} >>\nstartxref\n{}\n%%EOF\n",
-            root.get(),
-            self.pos
-        )?;
-        out.flush()?;
-        drop(out);
+        write_index(&mut self.out, &self.offsets, root, info, self.pos, None)?;
         Ok(self.out)
     }
+
+    // Only the reserved final metadata object is missing from the index.
+    pub(crate) fn split_tail(mut self, id: Ref, root: Ref, info: Option<Ref>) -> Result<(W, Tail)> {
+        self.drain()?;
+        let slot = self
+            .offsets
+            .get_mut(id.get() as usize)
+            .filter(|v| **v == 0)
+            .ok_or_else(|| invalid("invalid metadata reservation"))?;
+        *slot = self.pos;
+        Ok((
+            self.out,
+            Tail {
+                offsets: self.offsets,
+                root,
+                info,
+                pos: self.pos,
+                id,
+            },
+        ))
+    }
+}
+pub(crate) struct Tail {
+    offsets: Vec<u64>,
+    root: Ref,
+    info: Option<Ref>,
+    pos: u64,
+    id: Ref,
+}
+impl Tail {
+    pub fn write(&self, out: &mut impl Write, xml: &str, id: &str) -> Result<()> {
+        i32::try_from(xml.len()).map_err(|_| invalid("metadata too long"))?;
+        let mut chunk = Chunk::new();
+        chunk.metadata(self.id, xml.as_bytes());
+        let pos = self
+            .pos
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| invalid("xref overflow"))?;
+        out.write_all(chunk.as_bytes())?;
+        write_index(out, &self.offsets, self.root, self.info, pos, Some(id))
+    }
+}
+fn write_index(
+    out: &mut impl Write,
+    offsets: &[u64],
+    root: Ref,
+    info: Option<Ref>,
+    pos: u64,
+    id: Option<&str>,
+) -> Result<()> {
+    let n = offsets.len();
+    if offsets[1..].contains(&0) || pos > MAX_OFFSET {
+        return Err(invalid("unresolved PDF object or xref overflow"));
+    }
+    let mut out = io::BufWriter::with_capacity(LIMIT, out);
+    write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
+    for offset in &offsets[1..] {
+        write!(out, "{offset:010} 00000 n\r\n")?;
+    }
+    let info = info
+        .map(|r| format!(" /Info {} 0 R", r.get()))
+        .unwrap_or_default();
+    let ids = id.map(|v| format!(" /ID [<{v}><{v}>]")).unwrap_or_default();
+    write!(
+        out,
+        "trailer\n<< /Size {n} /Root {} 0 R{info}{ids} >>\nstartxref\n{}\n%%EOF\n",
+        root.get(),
+        pos
+    )?;
+    out.flush()
 }

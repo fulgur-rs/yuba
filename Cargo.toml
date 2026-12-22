@@ -12,7 +12,7 @@ text = ["dep:rustybuzz"]
 [dependencies]
 rustybuzz = { version = "0.20", optional = true }
 pdf-writer = "0.14.0"
-xmp-writer = "0.3.2"
+xmp-writer = "0.3.4"
 flate2 = "1"
 blake3 = "1.8"
 image = { version = "0.25.6", default-features = false, features = ["png", "gif", "webp", "jpeg"] }

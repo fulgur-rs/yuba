@@ -28,6 +28,7 @@ pub use viewer::{PageLayout, PageMode, ReadingDirection, ViewerPreferences};
 mod spot;
 pub use spot::{Colorant, SpotColor};
 mod stream_data;
+pub mod validation;
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
@@ -195,11 +196,11 @@ impl<W: Write> Document<W> {
         self.finish_with(None, |_| {})
     }
     /// Attach document-level entries after all page references are known.
-    pub fn finish_with(
-        mut self,
-        info: Option<Ref>,
-        extra: impl FnOnce(&mut Catalog<'_>),
-    ) -> Result<W> {
+    pub fn finish_with(self, info: Option<Ref>, extra: impl FnOnce(&mut Catalog<'_>)) -> Result<W> {
+        let root = self.catalog;
+        self.prepare_catalog(extra)?.finish(root, info)
+    }
+    fn prepare_catalog(mut self, extra: impl FnOnce(&mut Catalog<'_>)) -> Result<Writer<W>> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
@@ -231,6 +232,6 @@ impl<W: Write> Document<W> {
             self.view.write(&mut catalog);
             extra(&mut catalog);
         })?;
-        self.writer.finish(self.catalog, info)
+        Ok(self.writer)
     }
 }

@@ -92,7 +92,32 @@ impl<W: Write> Document<W> {
         include_xmp: bool,
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<W> {
-        let mut xmp = include_xmp.then(XmpWriter::new);
+        let info = self.write_info(metadata)?;
+        let xmp = include_xmp.then(|| self.xmp(metadata).finish(None));
+        let packet = if let Some(xml) = xmp {
+            let data = self.writer.stream_data(xml.as_bytes())?;
+            let id = self.reserve()?;
+            self.object(id, |c| {
+                data.filters(&mut c.metadata(id, data.bytes()), None);
+            })?;
+            Some(id)
+        } else {
+            None
+        };
+        self.finish_with(info, |catalog| {
+            if let Some(id) = packet {
+                catalog.metadata(id);
+            }
+            if let Some(lang) = metadata.language {
+                catalog.lang(TextStr(lang));
+            }
+            extra(catalog);
+        })
+    }
+    pub(crate) fn write_info(
+        &mut self,
+        metadata: &Metadata<'_>,
+    ) -> io::Result<Option<pdf_writer::Ref>> {
         let legacy = self.version().0 == 1;
         let authors = (!metadata.authors.is_empty() && legacy).then(|| metadata.authors.join(", "));
         let keywords = (!metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
@@ -143,64 +168,51 @@ impl<W: Write> Document<W> {
         } else {
             None
         };
-        if let Some(x) = &mut xmp {
-            if let Some(v) = metadata.title {
-                x.title([(None, v)]);
-            }
-            if let Some(v) = metadata.description {
-                x.description([(None, v)]);
-            }
-            if let Some(v) = &keywords {
-                x.pdf_keywords(v);
-            }
-            if let Some(v) = &authors {
-                x.creator([v.as_str()]);
-            } else if !metadata.authors.is_empty() {
-                x.creator(metadata.authors.iter().map(String::as_str));
-            }
-            if let Some(v) = metadata.language {
-                x.language([LangId(v)]);
-            }
-            if let Some(v) = metadata.creator {
-                x.creator_tool(v);
-            }
-            if let Some(v) = metadata.producer {
-                x.producer(v);
-            }
-            if let Some(Timestamp(y, m, d, h, min, s)) = metadata.created {
-                let date = DateTime::new(y, m, d, h, min, s, Timezone::Utc);
-                x.create_date(date).modify_date(date);
-            }
-            if let Some(v) = metadata.instance_id {
-                x.instance_id(v);
-            }
-            if let Some(v) = metadata.document_id.or(metadata.instance_id) {
-                x.document_id(v);
-            }
-            x.num_pages(self.pages)
-                .format("application/pdf")
-                .rendition_class(RenditionClass::Proof)
-                .pdf_version(&format!("{}.{}", self.version().0, self.version().1));
+        Ok(info)
+    }
+    pub(crate) fn xmp(&self, metadata: &Metadata<'_>) -> XmpWriter<'static> {
+        let mut x = XmpWriter::new();
+        let authors = (!metadata.authors.is_empty() && self.version().0 == 1)
+            .then(|| metadata.authors.join(", "));
+        let keywords = (!metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
+
+        if let Some(v) = metadata.title {
+            x.title([(None, v)]);
         }
-        let packet = if let Some(x) = xmp {
-            let xml = x.finish(None);
-            let data = self.writer.stream_data(xml.as_bytes())?;
-            let id = self.reserve()?;
-            self.object(id, |c| {
-                data.filters(&mut c.metadata(id, data.bytes()), None);
-            })?;
-            Some(id)
-        } else {
-            None
-        };
-        self.finish_with(info, |catalog| {
-            if let Some(id) = packet {
-                catalog.metadata(id);
-            }
-            if let Some(lang) = metadata.language {
-                catalog.lang(TextStr(lang));
-            }
-            extra(catalog);
-        })
+        if let Some(v) = metadata.description {
+            x.description([(None, v)]);
+        }
+        if let Some(v) = &keywords {
+            x.pdf_keywords(v);
+        }
+        if let Some(v) = &authors {
+            x.creator([v.as_str()]);
+        } else if !metadata.authors.is_empty() {
+            x.creator(metadata.authors.iter().map(String::as_str));
+        }
+        if let Some(v) = metadata.language {
+            x.language([LangId(v)]);
+        }
+        if let Some(v) = metadata.creator {
+            x.creator_tool(v);
+        }
+        if let Some(v) = metadata.producer {
+            x.producer(v);
+        }
+        if let Some(Timestamp(y, m, d, h, min, s)) = metadata.created {
+            let date = DateTime::new(y, m, d, h, min, s, Timezone::Utc);
+            x.create_date(date).modify_date(date);
+        }
+        if let Some(v) = metadata.instance_id {
+            x.instance_id(v);
+        }
+        if let Some(v) = metadata.document_id.or(metadata.instance_id) {
+            x.document_id(v);
+        }
+        x.num_pages(self.pages)
+            .format("application/pdf")
+            .rendition_class(RenditionClass::Proof)
+            .pdf_version(&format!("{}.{}", self.version().0, self.version().1));
+        x
     }
 }

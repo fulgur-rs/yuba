@@ -5,6 +5,8 @@ mod image;
 pub use ::image::Limits as ImageLimits;
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{ImageId, PixelFormat};
+mod labels;
+pub use labels::{NumberingStyle, PageLabel};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
@@ -53,6 +55,7 @@ pub struct Document<W: Write> {
     writer: Writer<W>,
     catalog: Ref,
     view: ViewerPreferences,
+    labels: labels::Labels,
     tree: Vec<page::Node>,
     open: bool,
     pages: u32,
@@ -76,6 +79,7 @@ impl<W: Write> Document<W> {
             writer,
             catalog,
             view: Default::default(),
+            labels: Default::default(),
             tree: Vec::new(),
             open: false,
             pages: 0,
@@ -159,10 +163,14 @@ impl<W: Write> Document<W> {
         for font in self.fonts {
             font.embed(&mut self.writer)?;
         }
+        let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
+            if let Some(id) = labels {
+                catalog.pair(pdf_writer::Name(b"PageLabels"), id);
+            }
             self.view.write(&mut catalog);
             extra(&mut catalog);
         })?;

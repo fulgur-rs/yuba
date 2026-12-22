@@ -103,6 +103,8 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 ## メタデータ
 
+`Document::start_label_range` は次のページから新しいページラベルを適用します。たとえば前付けの前に `doc.start_label_range(yuba::PageLabel { style: Some(yuba::NumberingStyle::LowerRoman), ..Default::default() })?;` を呼び、本文の前に `doc.start_label_range(Default::default())?;` を呼ぶと、本文は算用数字の 1 から始まります。ラベルの索引は 32 件ずつまとめて書き出します。
+
 `Document::set_viewer_preferences` でページ配置、初期パネル、見開きの進行方向、タイトル表示とウィンドウの設定を指定できます。見開き単位の表示とレイヤーパネルには PDF 1.5 以上、添付ファイルパネルには PDF 1.6 以上が必要です。
 
 `finish_with_metadata` は確定ページ数を使い、文書情報辞書と任意の XMP を末尾に直接書き込みます。PDF 2.0 のタイトルや著者は XMP にのみ出力します。日時の省略部分は年初・月初・午前 0 時で補い、UTC として扱います。

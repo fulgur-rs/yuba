@@ -1,0 +1,12 @@
+[package]
+name = "yuba"
+version = "0.1.0"
+edition = "2024"
+description = "Streaming PDF generation for Rust"
+publish = false
+
+[dependencies]
+pdf-writer = "0.14.0"
+
+[dev-dependencies]
+flpdf = "0.10"

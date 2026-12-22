@@ -1,0 +1,21 @@
+[tools]
+rust = "latest"
+
+[tasks.fmt]
+description = "Format Rust sources"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting and lint all targets"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --all-targets --all-features -- -D warnings",
+]
+
+[tasks.test]
+description = "Run tests and doctests"
+run = "cargo test --all-features"
+
+[tasks.check]
+description = "Run all development checks"
+depends = ["lint", "test"]

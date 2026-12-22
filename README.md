@@ -44,7 +44,11 @@ cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > 
 
 円錐グラデーションは `Gradient::Sweep([x, y, start_degrees])` で指定します。PDF 座標の正の X 軸から反時計回りに開始角を取り、1 周で全色を補間します。1 区間が最大 11.25 度のメッシュで近似し、塗るパスの範囲に合わせて拡大します。画像への変換は行いません。
 
-## タイリングパターン
+## パターンによる塗りと線
+
+`Page::gradient_pattern(gradient, transform)` はグラデーションをパターンに変換します。`Page::stroke_pattern` は線幅や破線を保ち、線の色にパターンを使います。`Page::fill_pattern` と同じく、タイルとグラデーションの両方を指定できます。パターンの行列は既定の PDF 座標系を基準にするため、描画中の局所座標に合わせる場合はその変換も含めます。円錐グラデーションの半径は変換前に 1 です。
+
+### タイリングパターン
 
 `Page::finish_as_pattern(x_step, y_step, transform)` は MediaBox をタイルの描画範囲とし、タイルの原点を指定した間隔で繰り返します。変換行列はタイルの座標を既定の PDF 座標に移します。タイル内で画像、フォント、透過、グラデーションを使えます。`Page::fill_pattern` に同じパターンを渡して複数のページを塗れます。タイルはページ数に含まれず、タイル内部では本文を分割できません。
 

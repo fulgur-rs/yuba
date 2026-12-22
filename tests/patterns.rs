@@ -134,3 +134,70 @@ fn failed_pattern_does_not_close_parent() -> std::io::Result<()> {
     assert!(doc.finish().is_err());
     Ok(())
 }
+
+fn gradient_line() -> std::io::Result<Vec<u8>> {
+    use yuba::{
+        Gradient,
+        paint::{Color, Stroke},
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_gradient(
+        Gradient::Linear([0., 0., 40., 0.]),
+        &[(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))],
+    )?;
+    let mut page = doc.start_page(120., 60.)?;
+    let mut line = PathBuilder::new();
+    line.move_to(10., 30.);
+    line.line_to(110., 30.);
+    let path = line.finish().unwrap();
+    let stroke = Stroke {
+        width: 12.,
+        ..Default::default()
+    };
+    assert!(
+        page.gradient_pattern(id, Transform::from_scale(0., 1.))
+            .is_err()
+    );
+    let t = Transform::from_row(2., 0., 0., 1., 20., 0.);
+    let pattern = page.gradient_pattern(id, t)?;
+    assert!(
+        page.stroke_pattern(
+            &pattern,
+            &path,
+            &Stroke {
+                width: -1.,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    let pattern = page.gradient_pattern(id, t)?;
+    page.stroke_pattern(&pattern, &path, &stroke)?;
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    page.finish()?;
+    doc.finish()
+}
+#[test]
+fn stroke_uses_one_shading_pattern() -> std::io::Result<()> {
+    let bytes = gradient_line()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/PatternType 2").count(), 1);
+    assert_eq!(pdf.matches(" SCN").count(), 1);
+    Ok(())
+}
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn gradient_stroke_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        gradient_line()?,
+        120,
+        60,
+        &[
+            (15, 30, [255, 0, 0]),
+            (60, 30, [127, 0, 128]),
+            (105, 30, [0, 0, 255]),
+            (60, 20, [255, 255, 255]),
+        ],
+        4,
+    )
+}

@@ -87,7 +87,7 @@ impl Default for Stroke {
     }
 }
 impl Stroke {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if !self.width.is_finite()
             || self.width < 0.
             || !self.miter_limit.is_finite()
@@ -101,8 +101,7 @@ impl Stroke {
         }
         Ok(())
     }
-    fn apply(&self, c: &mut Content) {
-        self.color.apply(c, true);
+    pub(crate) fn apply_style(&self, c: &mut Content) {
         c.set_line_width(self.width)
             .set_line_cap(match self.cap {
                 LineCap::Butt => LineCapStyle::ButtCap,
@@ -198,7 +197,8 @@ fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke
         f.color.apply(c, false);
     }
     if let Some(s) = stroke {
-        s.apply(c);
+        s.color.apply(c, true);
+        s.apply_style(c);
     }
     append(c, path);
     match (fill.map(|f| f.rule), stroke.is_some()) {

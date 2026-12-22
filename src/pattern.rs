@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-/// Reusable colored tiling pattern with its own resources.
+/// Reusable colored tiling or shading pattern.
 #[derive(Clone, Debug)]
 pub struct Pattern {
     owner: Arc<()>,
@@ -60,12 +60,77 @@ impl<W: Write> Page<'_, W> {
         )?;
         Ok(Pattern { owner, id })
     }
-    /// Fill a path with a pattern defined earlier in this document.
-    pub fn fill_pattern(&mut self, pattern: &Pattern, path: &Path, rule: FillRule) -> Result<()> {
+    /// Map a registered gradient into default user space for filling or stroking.
+    /// Include the current transformation in this matrix to follow a local path.
+    /// A sweep has unit radius around its center before the transform.
+    pub fn gradient_pattern(
+        &mut self,
+        gradient: crate::GradientId,
+        transform: Transform,
+    ) -> Result<Pattern> {
+        let shading = self
+            .doc
+            .gradients
+            .get(&gradient)
+            .ok_or_else(|| invalid("unregistered gradient"))?;
+        let transform = match shading.center {
+            Some([x, y]) => transform.pre_translate(x, y),
+            None => transform,
+        };
+        validate_matrix(transform)?;
+        let id = if let Some((_, id)) = shading.last_pattern.filter(|(t, _)| *t == transform) {
+            id
+        } else {
+            let shading_id = shading.id;
+            let id = self.doc.reserve()?;
+            self.doc.object(id, |chunk| {
+                chunk
+                    .shading_pattern(id)
+                    .shading_ref(shading_id)
+                    .matrix(paint::matrix(transform));
+            })?;
+            self.doc
+                .gradients
+                .get_mut(&gradient)
+                .expect("registered shading")
+                .last_pattern = Some((transform, id));
+            id
+        };
+        Ok(Pattern {
+            owner: self.doc.owner.clone(),
+            id,
+        })
+    }
+
+    /// Stroke with a tiling or shading pattern in place of the stroke color.
+    pub fn stroke_pattern(
+        &mut self,
+        pattern: &Pattern,
+        path: &Path,
+        stroke: &paint::Stroke,
+    ) -> Result<()> {
+        stroke.validate()?;
+        self.use_pattern(pattern)?;
+        let c = &mut self.drawing.content;
+        c.save_state()
+            .set_stroke_color_space(ColorSpaceOperand::Pattern)
+            .set_stroke_pattern([], Name(format!("P{}", pattern.id.get()).as_bytes()));
+        stroke.apply_style(c);
+        paint::append(c, path);
+        c.stroke().restore_state();
+        Ok(())
+    }
+
+    fn use_pattern(&mut self, pattern: &Pattern) -> Result<()> {
         if !Arc::ptr_eq(&self.doc.owner, &pattern.owner) {
             return Err(invalid("pattern belongs to another document"));
         }
         self.drawing.patterns.insert(pattern.id);
+        Ok(())
+    }
+    /// Fill a path with a pattern defined earlier in this document.
+    pub fn fill_pattern(&mut self, pattern: &Pattern, path: &Path, rule: FillRule) -> Result<()> {
+        self.use_pattern(pattern)?;
         self.drawing
             .content
             .save_state()
@@ -82,11 +147,14 @@ impl<W: Write> Page<'_, W> {
 }
 
 fn validate([x_step, y_step]: [f32; 2], transform: Transform) -> Result<()> {
-    if [x_step, y_step].iter().any(|v| !v.is_finite() || *v == 0.)
-        || !transform.is_finite()
-        || !transform.invert().is_some_and(|t| t.is_finite())
-    {
-        return Err(invalid("invalid pattern spacing or transform"));
+    if [x_step, y_step].iter().any(|v| !v.is_finite() || *v == 0.) {
+        return Err(invalid("invalid pattern spacing"));
+    }
+    validate_matrix(transform)
+}
+fn validate_matrix(transform: Transform) -> Result<()> {
+    if !transform.is_finite() || !transform.invert().is_some_and(|t| t.is_finite()) {
+        return Err(invalid("invalid pattern transform"));
     }
     Ok(())
 }

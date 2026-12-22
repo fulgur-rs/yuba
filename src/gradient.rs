@@ -23,8 +23,10 @@ pub enum Gradient {
 pub struct GradientId([u8; 32]);
 
 pub(crate) struct Shading {
-    id: pdf_writer::Ref,
-    center: Option<[f32; 2]>,
+    pub(crate) id: pdf_writer::Ref,
+    pub(crate) center: Option<[f32; 2]>,
+    // Keep one placement per shading, even for a long series of unique transforms.
+    pub(crate) last_pattern: Option<(crate::geom::Transform, pdf_writer::Ref)>,
 }
 
 fn samples(color: Color) -> ([u8; 4], usize) {
@@ -116,6 +118,7 @@ impl<W: Write> Document<W> {
                     Shading {
                         id,
                         center: Some([x, y]),
+                        last_pattern: None,
                     },
                 );
                 return Ok(key);
@@ -163,7 +166,14 @@ impl<W: Write> Document<W> {
                 _ => shading.color_space().device_cmyk(),
             }
         })?;
-        self.gradients.insert(key, Shading { id, center: None });
+        self.gradients.insert(
+            key,
+            Shading {
+                id,
+                center: None,
+                last_pattern: None,
+            },
+        );
         Ok(key)
     }
 }

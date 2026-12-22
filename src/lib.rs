@@ -1,5 +1,7 @@
 //! Streaming PDF generation for non-seekable output.
 mod font;
+mod metadata;
+pub use metadata::{Metadata, Timestamp};
 mod page;
 pub use font::{FontData, FontId, Glyph};
 mod writer;

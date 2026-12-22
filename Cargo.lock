@@ -605,6 +605,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmp-writer"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a9ad9395d31fa8d98f36d24dd4385da5ddf54e17dfa2a1a95e3cc5036e9b9a2"
+
+[[package]]
 name = "yuba"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +619,7 @@ dependencies = [
  "pdf-writer",
  "subsetter",
  "ttf-parser",
+ "xmp-writer",
 ]
 
 [[package]]

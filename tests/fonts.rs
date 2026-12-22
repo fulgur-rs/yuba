@@ -222,3 +222,55 @@ fn logical_text_spans_streams_without_overriding_later_cids() {
         "日本語縦日本"
     );
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP and pdftotext"]
+fn clustered_glyphs_replace_only_the_shared_slice() {
+    let data = Arc::new(
+        std::fs::read(
+            std::env::var("YUBA_TEST_FONT")
+                .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let id = doc.register_font(data.clone(), 0, &[]).unwrap();
+    let glyph = |c: char, x: f32, text: &'static str| Glyph {
+        id: face.glyph_index(c).unwrap().0,
+        x,
+        y: 300.,
+        text,
+    };
+    let mut page = doc.start_page(300., 400.).unwrap();
+    page.draw_clustered_glyphs(
+        id,
+        18.,
+        [
+            (0, glyph('日', 10., "日")),
+            (3, glyph('日', 28., "日本")),
+            (3, glyph('本', 46., "")),
+            (9, glyph('本', 64., "本")),
+        ],
+    )
+    .unwrap();
+    page.finish().unwrap();
+    let pdf = doc.finish().unwrap();
+    assert_eq!(pdf.windows(11).filter(|s| *s == b"/ActualText").count(), 1);
+    let mut child = Command::new("pdftotext")
+        .args(["-raw", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&pdf).unwrap();
+    let text = child.wait_with_output().unwrap();
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>(),
+        "日日本本"
+    );
+}

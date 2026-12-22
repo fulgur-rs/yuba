@@ -100,7 +100,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.draw_run(id, size, glyphs, None)
+        self.draw_run(id, size, glyphs.into_iter().map(|g| (None, g)), None)
     }
 
     /// Draw positioned glyphs in visual order with one logical replacement
@@ -116,17 +116,41 @@ impl<W: Write> Page<'_, W> {
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
         actual_text: &str,
     ) -> Result<()> {
-        self.draw_run(id, size, glyphs, Some(actual_text))
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|g| (None, g)),
+            Some(actual_text),
+        )
+    }
+
+    /// Draw a shaped run in visual order. Each pair contains a cluster key
+    /// (usually the source byte offset) and an absolute glyph position.
+    /// Adjacent glyphs with equal keys share the first glyph's text, emitted
+    /// once as ActualText. Their individual CIDs keep any existing mappings.
+    /// A single glyph, including a ligature, uses its ordinary ToUnicode map.
+    pub fn draw_clustered_glyphs<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
+    ) -> Result<()> {
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
+            None,
+        )
     }
 
     fn draw_run<'t>(
         &mut self,
         id: FontId,
         size: f32,
-        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        glyphs: impl Iterator<Item = (Option<usize>, Glyph<'t>)>,
         actual_text: Option<&str>,
     ) -> Result<()> {
-        let mut glyphs = glyphs.into_iter().peekable();
+        let mut glyphs = glyphs.peekable();
         let font = self
             .doc
             .fonts
@@ -153,7 +177,9 @@ impl<W: Write> Page<'_, W> {
             .content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
-        for g in glyphs {
+        let mut in_cluster = false;
+        while let Some((key, g)) = glyphs.next() {
+            let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
             if self.drawing.segment_glyphs == Some(1024) {
                 self.flush_content()?;
             }
@@ -169,10 +195,12 @@ impl<W: Write> Page<'_, W> {
             let cid = font.map.remap(g.id);
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
-            let alternate = !g.text.is_empty()
+            let alternate = !in_cluster
+                && !continues
+                && !g.text.is_empty()
                 && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text
                 && actual_text.is_none();
-            if alternate {
+            if alternate || (continues && !in_cluster) {
                 content
                     .begin_marked_content_with_properties(Name(b"Span"))
                     .properties()
@@ -181,9 +209,10 @@ impl<W: Write> Page<'_, W> {
             content
                 .set_text_matrix([1., 0., 0., 1., g.x, g.y])
                 .show(Str(&cid.to_be_bytes()));
-            if alternate {
+            if alternate || (in_cluster && !continues) {
                 content.end_marked_content();
             }
+            in_cluster = continues;
         }
         self.drawing.content.end_text();
         if actual_text.is_some() {
@@ -305,5 +334,20 @@ impl Font {
                 stream.pair(Name(b"Length1"), len);
             }
         })
+    }
+}
+
+#[cfg(feature = "text")]
+impl Font {
+    pub(crate) fn shaping_face(&self) -> Result<rustybuzz::Face<'_>> {
+        let mut face = rustybuzz::Face::from_slice(self.data.as_ref().as_ref(), self.index)
+            .ok_or_else(|| invalid("cannot shape this face"))?;
+        for (tag, value) in &self.axes {
+            face.set_variations(&[rustybuzz::Variation {
+                tag: Tag::from_bytes(tag),
+                value: *value,
+            }]);
+        }
+        Ok(face)
     }
 }

@@ -5,7 +5,12 @@ edition = "2024"
 description = "Streaming PDF generation for Rust"
 publish = false
 
+[features]
+default = ["text"]
+text = ["dep:rustybuzz"]
+
 [dependencies]
+rustybuzz = { version = "0.20", optional = true }
 pdf-writer = "0.14.0"
 xmp-writer = "0.3.2"
 flate2 = "1"
@@ -18,3 +23,7 @@ tiny-skia-path = "0.11.4"
 
 [dev-dependencies]
 flpdf = "0.10"
+
+[[example]]
+name = "text"
+required-features = ["text"]

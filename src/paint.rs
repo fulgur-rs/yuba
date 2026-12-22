@@ -16,6 +16,14 @@ pub enum Color {
     Cmyk(u8, u8, u8, u8),
 }
 
+pub(crate) fn samples(color: Color) -> ([u8; 4], usize) {
+    match color {
+        Color::Gray(g) => ([g, 0, 0, 0], 1),
+        Color::Rgb(r, g, b) => ([r, g, b, 0], 3),
+        Color::Cmyk(c, m, y, k) => ([c, m, y, k], 4),
+    }
+}
+
 impl Color {
     fn apply(self, c: &mut Content, stroke: bool) {
         let n = |v: u8| f32::from(v) / 255.;

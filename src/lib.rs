@@ -25,6 +25,8 @@ pub use pdf_writer::types::{BlendMode, MaskType};
 pub use transparency::{Group, GroupOptions, Transparency};
 mod viewer;
 pub use viewer::{PageLayout, PageMode, ReadingDirection, ViewerPreferences};
+mod spot;
+pub use spot::{Colorant, SpotColor};
 mod stream_data;
 mod writer;
 pub use page::{Page, PageSettings};
@@ -69,6 +71,7 @@ pub struct Document<W: Write> {
     profiles: color::Profiles,
     colors: color::Defaults,
     colors_locked: bool,
+    spots: std::collections::HashMap<String, (paint::Color, Ref)>,
     view: ViewerPreferences,
     labels: labels::Labels,
     tags: Option<Box<tagging::Structure>>,
@@ -107,6 +110,7 @@ impl<W: Write> Document<W> {
             profiles: Default::default(),
             colors: Default::default(),
             colors_locked: false,
+            spots: Default::default(),
             view: Default::default(),
             labels: Default::default(),
             tags: None,

@@ -42,11 +42,14 @@ pub(crate) struct Defaults {
 }
 
 impl Defaults {
-    pub fn resources(self, resources: &mut Resources<'_>) {
-        if self.gray.is_none() && self.rgb.is_none() && self.cmyk.is_none() {
+    pub fn resources(self, resources: &mut Resources<'_>, spots: std::collections::BTreeSet<Ref>) {
+        if spots.is_empty() && self.gray.is_none() && self.rgb.is_none() && self.cmyk.is_none() {
             return;
         }
         let mut spaces = resources.color_spaces();
+        for id in spots {
+            spaces.pair(Name(format!("Ink{}", id.get()).as_bytes()), id);
+        }
         for (key, profile) in [
             (Name(b"DefaultGray"), self.gray),
             (Name(b"DefaultRGB"), self.rgb),

@@ -103,6 +103,12 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 - 個別の画像には `ImageOptions { profile: Some(id), interpolate: true }` を `register_pixels_with_options` または `register_image_with_options` に渡します。プロファイルはアルファを除く画素の色成分に合わせてください。ピクセル値はそのまま使います。
 - 印刷や表示の対象となるプロファイルは `doc.set_output_intent(id, subtype, identifier, info)?` で指定します。出力インテントだけで PDF/A や PDF/X の適合宣言は行いません。
 
+## 特色
+
+`let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), yuba::paint::Color::Rgb(255, 0, 0))?;` で印刷用の色名と画面表示用の代替色を登録します。同じ色名には文書内で同じ代替色を使います。ICC を使う場合は先に既定のプロファイルを設定してください。
+
+`page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` で濃度 50% の塗りを指定できます。線には `stroke_spot`、文字などの現在色には `set_fill_spot` と `set_stroke_spot` を使います。濃度は 0 から 1 までです。`Colorant::All` は全版、`Colorant::None` はインクを載せない指定です。
+
 ## 画像
 
 `Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
@@ -165,4 +171,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。CMYK の検証には Ghostscript の `default_cmyk.icc` を使います。別のプロファイルは `YUBA_TEST_CMYK` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。CMYK の検証には Ghostscript の `default_cmyk.icc` を使います。別のプロファイルは `YUBA_TEST_CMYK` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。特色版の濃度検証には Ghostscript の tiffsep と ImageMagick を使います。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

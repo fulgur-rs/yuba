@@ -2,7 +2,7 @@ mod spread;
 use crate::{
     Document, Page,
     geom::Path,
-    paint::{self, Color, FillRule},
+    paint::{self, Color, FillRule, samples},
     writer::invalid,
 };
 use pdf_writer::{Name, types::FunctionShadingType};
@@ -31,13 +31,6 @@ pub(crate) struct Shading {
     pub(crate) last_pattern: Option<(crate::geom::Transform, pdf_writer::Ref)>,
 }
 
-fn samples(color: Color) -> ([u8; 4], usize) {
-    match color {
-        Color::Gray(g) => ([g, 0, 0, 0], 1),
-        Color::Rgb(r, g, b) => ([r, g, b, 0], 3),
-        Color::Cmyk(c, m, y, k) => ([c, m, y, k], 4),
-    }
-}
 fn components(color: Color) -> impl Iterator<Item = f32> {
     let (values, n) = samples(color);
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)

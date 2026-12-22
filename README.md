@@ -26,7 +26,7 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 既定の `text` feature では `page.draw_text(font, 18., [40., 530.], "日本語")?` で文字列を描けます。座標は PDF 座標系のペン位置で、描画後のペン位置が戻ります。`draw_text_with` は方向、言語、文字体系、OpenType 機能を指定できます。`Direction::TopToBottom` は縦書き用の置換と送りを使い、欧文も正立させます。1 回の呼び出しで同じフォント・方向・文字体系の文字列を扱います。段落の折り返し、双方向テキストの分割、代替フォントの選択は呼び出し側で行います。欠落字形はエラーになります。
 
-組版済みの字形は `draw_glyphs` や `draw_glyphs_iter` に直接渡せます。`draw_clustered_glyphs` は同じキーを持つ連続した字形に先頭の抽出用文字列を一度だけ割り当てます。範囲全体の抽出文字列を指定する場合は `draw_glyphs_with_actual_text` を使います。これらは `default-features = false` でも利用できます。
+組版済みの字形は `draw_glyphs` や `draw_glyphs_iter` に直接渡せます。`draw_clustered_glyphs` は同じキーを持つ連続した字形に先頭の抽出用文字列を一度だけ割り当てます。範囲全体の抽出文字列を指定する場合は `draw_glyphs_with_actual_text` を使います。改ページで同じ行を複数ページに描く場合は、文字抽出を担当するページ以外で `draw_glyph_outlines` を使うと、抽出文字列の重複を避けられます。これらは `default-features = false` でも利用できます。
 
 [縦書きと横書きのサンプル](examples/text.rs) は日本語フォントを引数に取ります。
 

@@ -308,3 +308,47 @@ fn foreign_font_handle_cannot_alias_another_documents_first_font() {
     assert_eq!(doc.stats().glyphs, 0);
     assert!(doc.finish().is_ok());
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftoppm and pdftotext"]
+fn outline_only_page_has_ink_without_text_or_font_resources() {
+    let data = Arc::new(
+        std::fs::read(
+            std::env::var("YUBA_TEST_FONT")
+                .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let glyph = Glyph {
+        id: face.glyph_index('日').unwrap().0,
+        x: 10.,
+        y: 25.,
+        text: "日",
+    };
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let font = doc.register_font(data.clone(), 0, &[]).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    page.draw_glyph_outlines(font, 64., [glyph]).unwrap();
+    page.finish().unwrap();
+    assert_eq!(doc.stats().glyphs, 0);
+    let pdf = doc.finish().unwrap();
+    assert!(!pdf.windows(5).any(|s| s == b"/Font"));
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("outlined.pdf");
+    std::fs::write(&path, pdf).unwrap();
+    let output = Command::new("pdftotext")
+        .arg(&path)
+        .arg("-")
+        .output()
+        .unwrap();
+    let raster = Command::new("pdftoppm")
+        .args(["-singlefile", "-r", "72"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(output.status.success() && raster.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().trim().is_empty());
+    let pixels = raster.stdout.strip_prefix(b"P6\n100 100\n255\n").unwrap();
+    assert!(pixels.iter().filter(|&&v| v == 0).count() > 500);
+}

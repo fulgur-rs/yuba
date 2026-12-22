@@ -1,4 +1,5 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
+mod outline;
 use crate::{
     Document, Page,
     writer::{Writer, invalid},
@@ -129,6 +130,20 @@ impl<W: Write> Page<'_, W> {
         self.drawing.segment_glyphs.get_or_insert(0);
     }
 
+    fn before_glyph(&mut self, g: &Glyph<'_>, count: u16) -> Result<()> {
+        if self.drawing.segment_glyphs == Some(1024) {
+            self.flush_content()?;
+        }
+        if let Some(count) = &mut self.drawing.segment_glyphs {
+            *count += 1;
+        }
+        if g.id >= count || !g.x.is_finite() || !g.y.is_finite() {
+            self.doc.writer.invalidate();
+            return Err(invalid("invalid positioned glyph"));
+        }
+        Ok(())
+    }
+
     pub fn draw_glyphs(&mut self, id: FontId, size: f32, glyphs: &[Glyph<'_>]) -> Result<()> {
         self.draw_glyphs_iter(id, size, glyphs.iter().copied())
     }
@@ -219,20 +234,12 @@ impl<W: Write> Page<'_, W> {
             .content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
+        let count = font.count;
         let mut in_cluster = false;
         while let Some((key, g)) = glyphs.next() {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
-            if self.drawing.segment_glyphs == Some(1024) {
-                self.flush_content()?;
-            }
-            if let Some(count) = &mut self.drawing.segment_glyphs {
-                *count += 1;
-            }
+            self.before_glyph(&g, count)?;
             let font = &mut self.doc.fonts[id.slot];
-            if g.id >= font.count || !g.x.is_finite() || !g.y.is_finite() {
-                self.doc.writer.invalidate();
-                return Err(invalid("invalid positioned glyph"));
-            }
             let content = &mut self.drawing.content;
             let cid = font.map.remap(g.id);
             // A single glyph can stand for several Unicode sequences. Keep

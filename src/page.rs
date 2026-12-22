@@ -164,6 +164,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) doc: &'a mut Document<W>,
     pub(crate) drawing: Drawing,
     pub(crate) parents: Vec<Drawing>,
+    pub(crate) nested: bool,
 }
 
 pub(crate) struct Drawing {
@@ -200,6 +201,7 @@ impl<'a, W: Write> Page<'a, W> {
             doc,
             drawing: Drawing::new(settings),
             parents: Vec::new(),
+            nested: false,
         }
     }
 
@@ -224,9 +226,9 @@ impl<'a, W: Write> Page<'a, W> {
             doc: self.doc,
             drawing,
             parents: Vec::new(),
+            nested: true,
         }
         .finish_as_group(options);
-        self.doc.open = true;
         group.inspect_err(|_| self.doc.writer.invalidate())
     }
 
@@ -264,8 +266,8 @@ impl<'a, W: Write> Page<'a, W> {
     /// state carries across streams, but Content's local depth counter resets.
     /// Once split, this page cannot be used as a Form XObject.
     pub fn flush_content(&mut self) -> Result<()> {
-        if !self.parents.is_empty() {
-            return Err(invalid("groups require one stream"));
+        if self.nested || !self.parents.is_empty() {
+            return Err(invalid("groups and patterns require one stream"));
         }
         let content = std::mem::replace(&mut self.drawing.content, Content::new());
         let mut bytes = self.doc.writer.finish_content(content)?;
@@ -413,7 +415,7 @@ impl<'a, W: Write> Page<'a, W> {
         if matches!(target, Target::Page) {
             doc.pages += 1;
         }
-        doc.open = false;
+        doc.open = self.nested;
         Ok(id)
     }
 }

@@ -88,3 +88,49 @@ fn tiled_image_pixels() -> Result<(), Box<dyn std::error::Error>> {
         1,
     )
 }
+
+#[test]
+fn nested_pattern_preserves_parent_page_and_resources() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_pixels(1, 1, PixelFormat::Gray, &[127])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let bounds = PageBox::new(0., 0., 10., 10.);
+    page.draw_image(id, bounds)?;
+    page.flush_content()?;
+    page.begin_group(bounds)?;
+    let tile = page.create_pattern(bounds, [10., 20.], Transform::identity(), |cell| {
+        assert!(cell.flush_content().is_err());
+        cell.draw_image(id, bounds)
+    })?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 10., 10.).unwrap());
+    page.fill_pattern(&tile, &path, FillRule::NonZero)?;
+    let group = page.end_group(Default::default())?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    assert_eq!(doc.stats().pages, 1);
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/PatternType 1").count(), 1);
+    assert_eq!(text.matches("/Subtype /Image").count(), 1);
+    assert!(text.contains("/Contents ["));
+    Ok(())
+}
+
+#[test]
+fn failed_pattern_does_not_close_parent() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(30., 30.)?;
+    let bounds = PageBox::new(0., 0., 10., 10.);
+    assert!(
+        page.create_pattern(bounds, [0., 1.], Transform::identity(), |_| panic!())
+            .is_err()
+    );
+    assert!(
+        page.create_pattern(bounds, [10., 10.], Transform::identity(), |cell| cell
+            .begin_group(bounds))
+            .is_err()
+    );
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}

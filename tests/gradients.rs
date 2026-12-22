@@ -348,7 +348,16 @@ fn periodic_sweep_is_independent_of_repeat_count() -> std::io::Result<()> {
         dense,
         doc.register_gradient(Gradient::Sweep([0.; 3]), &stops)?
     );
-    assert!(doc.stats().bytes_written < 4096);
+    let mut page = doc.start_page(100., 100.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 100.).unwrap());
+    page.fill_gradient(dense, &path, FillRule::NonZero)?;
+    page.finish()?;
+    let finished = doc.finish()?;
+    eprintln!(
+        "one million periods including xref: {} bytes",
+        finished.len()
+    );
+    assert!(finished.len() < 4096);
     Ok(())
 }
 

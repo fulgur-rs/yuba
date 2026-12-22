@@ -85,7 +85,7 @@ impl<W: Write> Page<'_, W> {
     /// Split large text pages between complete operators without closing
     /// the current text object. Do not enable for single-stream forms.
     pub fn stream_text(&mut self) {
-        self.segment_glyphs.get_or_insert(0);
+        self.drawing.segment_glyphs.get_or_insert(0);
     }
 
     pub fn draw_glyphs(&mut self, id: FontId, size: f32, glyphs: &[Glyph<'_>]) -> Result<()> {
@@ -115,15 +115,16 @@ impl<W: Write> Page<'_, W> {
         if font.reference.is_none() {
             font.reference = Some(self.doc.writer.reserve()?);
         }
-        self.fonts.insert(id, font.reference.unwrap());
-        self.content
+        self.drawing.fonts.insert(id, font.reference.unwrap());
+        self.drawing
+            .content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
         for g in glyphs {
-            if self.segment_glyphs == Some(1024) {
+            if self.drawing.segment_glyphs == Some(1024) {
                 self.flush_content()?;
             }
-            if let Some(count) = &mut self.segment_glyphs {
+            if let Some(count) = &mut self.drawing.segment_glyphs {
                 *count += 1;
             }
             let font = &mut self.doc.fonts[id.0];
@@ -131,7 +132,7 @@ impl<W: Write> Page<'_, W> {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid positioned glyph"));
             }
-            let content = &mut self.content;
+            let content = &mut self.drawing.content;
             let cid = font.map.remap(g.id);
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
@@ -150,7 +151,7 @@ impl<W: Write> Page<'_, W> {
                 content.end_marked_content();
             }
         }
-        self.content.end_text();
+        self.drawing.content.end_text();
         Ok(())
     }
 }

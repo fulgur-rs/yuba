@@ -139,7 +139,8 @@ impl<W: Write> Page<'_, W> {
         }
         let name = format!("Im{}", id.get());
         self.bind_xobject(&name, id)?;
-        self.content
+        self.drawing
+            .content
             .save_state()
             .transform([w, 0., 0., h, bounds.x1, bounds.y1])
             .x_object(Name(name.as_bytes()))

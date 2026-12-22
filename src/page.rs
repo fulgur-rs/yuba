@@ -162,6 +162,12 @@ pub(crate) enum Target {
 /// A single in-progress page. Coordinates use a bottom-left origin.
 pub struct Page<'a, W: Write> {
     pub(crate) doc: &'a mut Document<W>,
+    pub(crate) drawing: Drawing,
+    pub(crate) parents: Vec<Drawing>,
+}
+
+pub(crate) struct Drawing {
+    pub(crate) scopes: usize,
     settings: PageSettings,
     pub(crate) content: Content,
     streams: Vec<Ref>,
@@ -172,10 +178,10 @@ pub struct Page<'a, W: Write> {
     xobjects: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
-impl<'a, W: Write> Page<'a, W> {
-    pub(crate) fn new(doc: &'a mut Document<W>, settings: PageSettings) -> Self {
+impl Drawing {
+    fn new(settings: PageSettings) -> Self {
         Self {
-            doc,
+            scopes: 0,
             settings,
             content: Content::new(),
             fonts: Default::default(),
@@ -187,24 +193,68 @@ impl<'a, W: Write> Page<'a, W> {
             xobjects: Default::default(),
         }
     }
+}
+impl<'a, W: Write> Page<'a, W> {
+    pub(crate) fn new(doc: &'a mut Document<W>, settings: PageSettings) -> Self {
+        Self {
+            doc,
+            drawing: Drawing::new(settings),
+            parents: Vec::new(),
+        }
+    }
+
+    /// Begin a nested Form in local PDF coordinates, saving the parent drawing.
+    /// The group must be closed before the page can finish.
+    pub fn begin_group(&mut self, bounds: Rect) -> Result<()> {
+        let settings = PageSettings::new(bounds);
+        settings.validate()?;
+        self.parents
+            .push(std::mem::replace(&mut self.drawing, Drawing::new(settings)));
+        Ok(())
+    }
+
+    /// Write the nested form and restore the parent. Use draw_group to paint it.
+    pub fn end_group(&mut self, options: crate::GroupOptions) -> Result<crate::Group> {
+        if self.drawing.scopes != 0 {
+            return Err(invalid("active transparency scope"));
+        }
+        let parent = self.parents.pop().ok_or_else(|| invalid("no open group"))?;
+        let drawing = std::mem::replace(&mut self.drawing, parent);
+        let group = Page {
+            doc: self.doc,
+            drawing,
+            parents: Vec::new(),
+        }
+        .finish_as_group(options);
+        self.doc.open = true;
+        group.inspect_err(|_| self.doc.writer.invalidate())
+    }
+
     /// A scoped drawing surface with the origin at the media box top left.
     pub fn surface(&mut self) -> crate::paint::Surface<'_> {
-        crate::paint::Surface::new(&mut self.content, self.settings.media)
+        crate::paint::Surface::new(&mut self.drawing.content, self.drawing.settings.media)
     }
     pub fn content(&mut self) -> &mut Content {
-        &mut self.content
+        &mut self.drawing.content
     }
     pub(crate) fn bind_xobject(&mut self, name: &str, id: Ref) -> Result<()> {
-        if name.is_empty() || self.xobjects.get(name).is_some_and(|old| *old != id) {
+        if name.is_empty()
+            || self
+                .drawing
+                .xobjects
+                .get(name)
+                .is_some_and(|old| *old != id)
+        {
             return Err(invalid("invalid XObject name or conflicting definition"));
         }
-        self.xobjects.insert(name.to_owned(), id);
+        self.drawing.xobjects.insert(name.to_owned(), id);
         Ok(())
     }
     /// Paint a Form XObject. Its definition can follow this page.
     pub fn draw_form(&mut self, name: &str, id: Ref) -> Result<()> {
         self.bind_xobject(name, id)?;
-        self.content
+        self.drawing
+            .content
             .save_state()
             .x_object(Name(name.as_bytes()))
             .restore_state();
@@ -214,7 +264,10 @@ impl<'a, W: Write> Page<'a, W> {
     /// state carries across streams, but Content's local depth counter resets.
     /// Once split, this page cannot be used as a Form XObject.
     pub fn flush_content(&mut self) -> Result<()> {
-        let content = std::mem::replace(&mut self.content, Content::new());
+        if !self.parents.is_empty() {
+            return Err(invalid("groups require one stream"));
+        }
+        let content = std::mem::replace(&mut self.drawing.content, Content::new());
         let mut bytes = self.doc.writer.finish_content(content)?;
         if bytes.is_empty() {
             return Ok(());
@@ -223,8 +276,8 @@ impl<'a, W: Write> Page<'a, W> {
         bytes.push(b'\n');
         let id = write_stream(&mut self.doc.writer, bytes, self.doc.compress)?;
         self.doc.writer.drain()?;
-        self.streams.push(id);
-        if let Some(count) = &mut self.segment_glyphs {
+        self.drawing.streams.push(id);
+        if let Some(count) = &mut self.drawing.segment_glyphs {
             *count = 0;
         }
         Ok(())
@@ -248,40 +301,43 @@ impl<'a, W: Write> Page<'a, W> {
         target: Target,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
+        if !self.parents.is_empty() {
+            return Err(invalid("unclosed group"));
+        }
         let doc = self.doc;
         let w = &mut doc.writer;
-        if !matches!(target, Target::Page) && !self.streams.is_empty() {
+        if !matches!(target, Target::Page) && !self.drawing.streams.is_empty() {
             return Err(invalid("forms and patterns require one stream"));
         }
-        let bytes = w.finish_content(self.content)?;
+        let bytes = w.finish_content(self.drawing.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
-            if !self.patterns.is_empty() {
+            if !self.drawing.patterns.is_empty() {
                 let mut patterns = resources.patterns();
-                for id in self.patterns {
+                for id in self.drawing.patterns {
                     patterns.pair(Name(format!("P{}", id.get()).as_bytes()), id);
                 }
             }
-            if !self.shadings.is_empty() {
+            if !self.drawing.shadings.is_empty() {
                 let mut shadings = resources.shadings();
-                for id in self.shadings {
+                for id in self.drawing.shadings {
                     shadings.pair(Name(format!("Sh{}", id.get()).as_bytes()), id);
                 }
             }
-            if !self.states.is_empty() {
+            if !self.drawing.states.is_empty() {
                 let mut states = resources.ext_g_states();
-                for id in self.states {
+                for id in self.drawing.states {
                     states.pair(Name(format!("GS{}", id.get()).as_bytes()), id);
                 }
             }
-            if !self.fonts.is_empty() {
+            if !self.drawing.fonts.is_empty() {
                 let mut fonts = resources.fonts();
-                for (id, r) in self.fonts {
+                for (id, r) in self.drawing.fonts {
                     fonts.pair(Name(doc.fonts[id.0].key.as_bytes()), r);
                 }
             }
-            if !self.xobjects.is_empty() {
+            if !self.drawing.xobjects.is_empty() {
                 let mut objects = resources.x_objects();
-                for (name, id) in self.xobjects {
+                for (name, id) in self.drawing.xobjects {
                     objects.pair(Name(name.as_bytes()), id);
                 }
             }
@@ -294,7 +350,7 @@ impl<'a, W: Write> Page<'a, W> {
                     let mut tile = c.tiling_pattern(id, &bytes);
                     tile.paint_type(PaintType::Colored)
                         .tiling_type(TilingType::ConstantSpacing)
-                        .bbox(self.settings.media)
+                        .bbox(self.drawing.settings.media)
                         .x_step(step[0])
                         .y_step(step[1])
                         .matrix(matrix);
@@ -309,7 +365,7 @@ impl<'a, W: Write> Page<'a, W> {
                 let bytes = encode(bytes, doc.compress)?;
                 w.object(id, |c| {
                     let mut f = c.form_xobject(id, &bytes);
-                    f.bbox(self.settings.media);
+                    f.bbox(self.drawing.settings.media);
                     if let Some(options) = group {
                         let mut g = f.group();
                         g.transparency()
@@ -329,7 +385,7 @@ impl<'a, W: Write> Page<'a, W> {
             Target::Page => {
                 let id = w.reserve()?;
                 let parent = add(w, &mut doc.tree, 0, id, 1)?;
-                let mut streams = self.streams;
+                let mut streams = self.drawing.streams;
                 let single = if streams.is_empty() {
                     Some(write_stream(w, bytes, doc.compress)?)
                 } else {
@@ -341,7 +397,7 @@ impl<'a, W: Write> Page<'a, W> {
                 w.object(id, |c| {
                     let mut p = c.page(id);
                     p.parent(parent);
-                    self.settings.write(&mut p);
+                    self.drawing.settings.write(&mut p);
                     if let Some(stream) = single {
                         p.contents(stream);
                     } else {

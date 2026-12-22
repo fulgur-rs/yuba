@@ -129,12 +129,20 @@ impl<W: Write> Page<'_, W> {
             self.doc.states.insert(key, id);
             id
         };
-        self.states.insert(id);
-        self.content
+        self.drawing.states.insert(id);
+        self.drawing
+            .content
             .save_state()
             .set_parameters(Name(format!("GS{}", id.get()).as_bytes()));
+        let depth = self.parents.len();
+        self.drawing.scopes += 1;
         let result = draw(self);
-        self.content.restore_state();
+        if self.parents.len() != depth {
+            self.doc.writer.invalidate();
+            return Err(invalid("group left open in transparency scope"));
+        }
+        self.drawing.scopes -= 1;
+        self.drawing.content.restore_state();
         result
     }
 }

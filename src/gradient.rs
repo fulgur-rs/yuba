@@ -190,13 +190,14 @@ impl<W: Write> Page<'_, W> {
             }
             matrix = Some([scale, 0., 0., scale, x, y]);
         }
-        self.shadings.insert(id);
-        self.content.save_state();
-        paint::clip_path(&mut self.content, path, rule);
+        self.drawing.shadings.insert(id);
+        self.drawing.content.save_state();
+        paint::clip_path(&mut self.drawing.content, path, rule);
         if let Some(matrix) = matrix {
-            self.content.transform(matrix);
+            self.drawing.content.transform(matrix);
         }
-        self.content
+        self.drawing
+            .content
             .shading(Name(format!("Sh{}", id.get()).as_bytes()))
             .restore_state();
         Ok(())

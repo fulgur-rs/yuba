@@ -50,15 +50,16 @@ impl<W: Write> Page<'_, W> {
         if !Arc::ptr_eq(&self.doc.owner, &pattern.owner) {
             return Err(invalid("pattern belongs to another document"));
         }
-        self.patterns.insert(pattern.id);
-        self.content
+        self.drawing.patterns.insert(pattern.id);
+        self.drawing
+            .content
             .save_state()
             .set_fill_color_space(ColorSpaceOperand::Pattern)
             .set_fill_pattern([], Name(format!("P{}", pattern.id.get()).as_bytes()));
-        paint::append(&mut self.content, path);
+        paint::append(&mut self.drawing.content, path);
         match rule {
-            FillRule::EvenOdd => self.content.fill_even_odd(),
-            FillRule::NonZero => self.content.fill_nonzero(),
+            FillRule::EvenOdd => self.drawing.content.fill_even_odd(),
+            FillRule::NonZero => self.drawing.content.fill_nonzero(),
         }
         .restore_state();
         Ok(())

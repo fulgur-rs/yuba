@@ -40,6 +40,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 重なる図形を一度に半透明にするには、先に `finish_as_group` でまとめてからグループに不透明度を適用します。グループは文書のページ数に含まれず、複数ページで再利用できます。グループ内部では本文を分割できません。
 
+ページの途中でグループを作るには、現在の座標系で境界を指定して `page.begin_group(bounds)?` を呼び、描画後に `page.end_group(options)?` が返すグループを使います。入れ子にする場合は内側から順に閉じます。グループを閉じると親の描画状態と資源が復元されます。開いているグループの本文はメモリに残ります。
+
 ```rust
 fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<()> {
     let mut drawing = doc.start_page(200., 120.)?;

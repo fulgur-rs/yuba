@@ -164,3 +164,55 @@ fn composite_pixels() -> Result<(), Box<dyn std::error::Error>> {
         1,
     )
 }
+
+#[test]
+fn nested_groups_restore_streamed_parent_resources() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let image = doc.register_pixels(1, 1, yuba::PixelFormat::Gray, &[123])?;
+    let bounds = yuba::PageBox::new(-20., -30., 100., 120.);
+    let mut page = doc.start_page(100., 100.)?;
+    page.stream_text();
+    page.draw_image(image, bounds)?;
+    page.flush_content()?;
+    page.begin_group(bounds)?;
+    page.begin_group(bounds)?;
+    page.draw_image(image, bounds)?;
+    assert!(page.flush_content().is_err());
+    let inner = page.end_group(GroupOptions::default())?;
+    page.with_transparency(Transparency::opacity(0.5), |p| p.draw_group(&inner))?;
+    let outer = page.end_group(GroupOptions::default())?;
+    page.with_transparency(Transparency::opacity(0.5), |p| p.draw_group(&outer))?;
+    assert!(page.end_group(GroupOptions::default()).is_err());
+    page.finish()?;
+    assert_eq!(doc.stats().pages, 1);
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/Subtype /Form").count(), 2);
+    assert_eq!(pdf.matches("/BBox [-20 -30 100 120]").count(), 2);
+    assert_eq!(pdf.matches("/XObject <<").count(), 3);
+    assert!(pdf.contains("/Contents ["));
+    Ok(())
+}
+
+#[test]
+fn unclosed_group_prevents_document_finish() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_group(yuba::PageBox::new(0., 0., 100., 100.))?;
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn group_cannot_escape_a_transparency_scope() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let result = page.with_transparency(Transparency::opacity(0.5), |p| {
+        p.begin_group(yuba::PageBox::new(0., 0., 100., 100.))
+    });
+    assert!(result.is_err());
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}

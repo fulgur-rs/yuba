@@ -54,3 +54,48 @@ fn validate_before_allocating_or_painting() {
     p.finish().unwrap();
     assert!(!String::from_utf8_lossy(&doc.finish().unwrap()).contains("/SMask "));
 }
+
+#[test]
+fn encoded_rasters_and_limits() {
+    use image::{DynamicImage, ImageFormat};
+    use yuba::ImageLimits;
+    let source = DynamicImage::new_rgb8(5, 7);
+    for format in [
+        ImageFormat::Png,
+        ImageFormat::Gif,
+        ImageFormat::WebP,
+        ImageFormat::Jpeg,
+    ] {
+        let mut input = std::io::Cursor::new(Vec::new());
+        source.write_to(&mut input, format).unwrap();
+        let bytes = input.into_inner();
+        let mut doc = Document::new(Vec::new()).unwrap();
+        let n = doc.stats().objects;
+        let mut limits = ImageLimits::default();
+        limits.max_image_width = Some(4);
+        assert!(doc.register_image(&bytes, limits).is_err());
+        assert!(
+            doc.register_image(&bytes[..6], ImageLimits::default())
+                .is_err()
+        );
+        assert_eq!(doc.stats().objects, n);
+        let id = doc.register_image(&bytes, ImageLimits::default()).unwrap();
+        assert_eq!(
+            id,
+            doc.register_image(&bytes, ImageLimits::default()).unwrap()
+        );
+        let mut page = doc.start_page(30., 30.).unwrap();
+        page.draw_image(id, PageBox::new(0., 0., 30., 30.)).unwrap();
+        page.finish().unwrap();
+        let pdf = doc.finish().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&pdf)
+                .matches("/Subtype /Image")
+                .count(),
+            1
+        );
+        if format == ImageFormat::Jpeg {
+            assert!(pdf.windows(bytes.len()).any(|window| window == bytes));
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! Streaming PDF generation for non-seekable output.
 mod font;
 mod image;
+pub use ::image::Limits as ImageLimits;
 pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};

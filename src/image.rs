@@ -131,3 +131,68 @@ impl<W: Write> Page<'_, W> {
         Ok(())
     }
 }
+
+impl<W: Write> Document<W> {
+    /// Embed a JPEG, PNG, GIF or WebP. Animated images use the first frame.
+    /// Width and height limits are strict. Decoder allocation limits are best effort.
+    /// Direct JPEG embedding checks headers and the end marker, not the entropy data.
+    pub fn register_image(&mut self, data: &[u8], limits: crate::ImageLimits) -> Result<ImageId> {
+        use ::image::{DynamicImage, ImageFormat, ImageReader};
+        use zune_jpeg::{
+            JpegDecoder,
+            zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
+        };
+        let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mut reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+        match reader.format() {
+            Some(ImageFormat::Jpeg) => {
+                if !data.ends_with(&[0xff, 0xd9]) {
+                    return Err(invalid("missing JPEG end marker"));
+                }
+                let mut jpeg = JpegDecoder::new(ZCursor::new(data));
+                jpeg.decode_headers()
+                    .map_err(|_| invalid("invalid JPEG header"))?;
+                let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
+                let (w, h) = (u32::from(info.width), u32::from(info.height));
+                limits.check_dimensions(w, h).map_err(error)?;
+                if matches!(
+                    jpeg.input_colorspace(),
+                    Some(ColorSpace::Luma | ColorSpace::YCbCr)
+                ) && info.pixel_density == 8
+                    && matches!(info.components, 1 | 3)
+                {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update(b"JPEG").update(data);
+                    let key = ImageId(hash.finalize().into());
+                    if !self.images.contains_key(&key) {
+                        let id = self.reserve()?;
+                        self.object(id, |chunk| {
+                            let mut image = chunk.image_xobject(id, data);
+                            image.width(w as i32).height(h as i32).bits_per_component(8);
+                            if info.components == 1 {
+                                image.color_space().device_gray()
+                            } else {
+                                image.color_space().device_rgb()
+                            }
+                            image.filter(Filter::DctDecode);
+                        })?;
+                        self.images.insert(key, id);
+                    }
+                    return Ok(key);
+                }
+            }
+            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
+            _ => return Err(invalid("unsupported image format")),
+        }
+        reader.limits(limits);
+        let image = reader.decode().map_err(error)?;
+        let format = match &image {
+            DynamicImage::ImageLuma8(_) => PixelFormat::Gray,
+            DynamicImage::ImageLumaA8(_) => PixelFormat::GrayAlpha,
+            DynamicImage::ImageRgb8(_) => PixelFormat::Rgb,
+            DynamicImage::ImageRgba8(_) => PixelFormat::Rgba,
+            _ => return Err(invalid("expected 8-bit image samples")),
+        };
+        self.register_pixels(image.width(), image.height(), format, image.as_bytes())
+    }
+}

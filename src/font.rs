@@ -439,7 +439,26 @@ impl Font {
             *t += (n % 26) as u8;
             n /= 26;
         }
-        let label = format!("{}+Yuba{}", std::str::from_utf8(&tag).unwrap(), self.key);
+        // Read the original face because the subset may omit the name table.
+        // Leave room for the six-letter tag and '+' in a 127-byte PDF name.
+        let original = Face::parse(self.data.as_ref().as_ref(), self.index)
+            .map_err(|_| invalid("invalid font face"))?;
+        let postscript = original
+            .names()
+            .into_iter()
+            .filter(|n| {
+                n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                    && n.name.len() <= 240
+                    && n.name.len().is_multiple_of(2)
+            })
+            .filter_map(|n| n.to_string())
+            .find(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
+            })
+            .unwrap_or_else(|| format!("Yuba{}", self.key));
+        let label = format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap());
         let name = Name(label.as_bytes());
         let info = SystemInfo {
             registry: Str(b"Adobe"),

@@ -53,6 +53,19 @@ fn japanese() {
     let stats = doc.stats();
     assert_eq!((stats.pages, stats.fonts, stats.glyphs), (3, 1, 4));
     let pdf = doc.finish().unwrap();
+    let postscript = face
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+        .find_map(|n| n.to_string())
+        .unwrap();
+    let suffix = format!("+{postscript}");
+    assert_eq!(
+        pdf.windows(suffix.len())
+            .filter(|s| *s == suffix.as_bytes())
+            .count(),
+        3
+    );
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("japanese.pdf");
     std::fs::write(&path, &pdf).unwrap();
     let result = Command::new("qpdf")

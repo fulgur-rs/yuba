@@ -180,6 +180,16 @@ pub fn fill_path(content: &mut Content, path: &Path, fill: Fill) {
     content.restore_state();
 }
 
+/// Stroke a path in the current coordinates without changing the caller's
+/// graphics state. Invalid stroke parameters leave the stream untouched.
+pub fn stroke_path(content: &mut Content, path: &Path, stroke: &Stroke) -> Result<()> {
+    stroke.validate()?;
+    content.save_state();
+    draw(content, path, None, Some(stroke));
+    content.restore_state();
+    Ok(())
+}
+
 fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke>) {
     if fill.is_none() && stroke.is_none() {
         return;

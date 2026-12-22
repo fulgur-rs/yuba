@@ -143,3 +143,32 @@ fn clip_in_current_coordinates() {
     let bytes = content.finish().into_vec();
     assert!(String::from_utf8(bytes).unwrap().contains("W\nn\nQ"));
 }
+
+#[test]
+fn stroke_in_current_coordinates_is_atomic_and_scoped() {
+    use yuba::{
+        geom::PathBuilder,
+        paint::{LineCap, Stroke, stroke_path},
+    };
+    let mut path = PathBuilder::new();
+    path.move_to(5., 2.);
+    path.line_to(17., 2.);
+    let path = path.finish().unwrap();
+    let mut content = pdf_writer::Content::new();
+    let mut stroke = Stroke {
+        width: 2.,
+        cap: LineCap::Round,
+        dash: vec![0., 0.],
+        ..Default::default()
+    };
+    assert!(stroke_path(&mut content, &path, &stroke).is_err());
+    stroke.dash[1] = 4.;
+    stroke_path(&mut content, &path, &stroke).unwrap();
+    assert_eq!(content.state_nesting_depth(), 0);
+    let ops = String::from_utf8(content.finish().into_vec()).unwrap();
+    assert_eq!(ops.lines().filter(|s| *s == "q").count(), 1);
+    for op in ["2 w", "1 J", "[0 4] 0 d", "5 2 m\n17 2 l\nS\nQ"] {
+        assert!(ops.contains(op), "{ops}");
+    }
+    assert!(!ops.contains(" cm"));
+}

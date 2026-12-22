@@ -47,6 +47,7 @@ fn check_limits(version: (u8, u8), limits: &pdf_writer::Limits) -> Result<()> {
 /// Zero denotes an outstanding reservation (the header occupies byte zero).
 pub(crate) struct Writer<W> {
     out: W,
+    pub(crate) ascii: bool,
     pub(crate) version: (u8, u8),
     pos: u64,
     offsets: Vec<u64>,
@@ -68,6 +69,7 @@ impl<W: Write> Writer<W> {
         out.write_all(&header)?;
         Ok(Self {
             out,
+            ascii: false,
             version,
             pos: header.len() as u64,
             offsets: vec![0],
@@ -137,6 +139,10 @@ impl<W: Write> Writer<W> {
         }
         if self.count != 0 {
             self.failed = true;
+            // Check the complete batch once, including low-level callbacks.
+            if self.ascii && !self.chunk.as_bytes().is_ascii() {
+                return Err(invalid("binary object in ASCII PDF"));
+            }
             self.out.write_all(self.chunk.as_bytes())?;
             self.pos += self.chunk.len() as u64;
             self.chunk = Chunk::with_capacity(16 * 1024);

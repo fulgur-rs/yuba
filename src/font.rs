@@ -521,8 +521,10 @@ impl Font {
         w.object(unicode, |c| {
             c.stream(unicode, &cmap.finish());
         })?;
+        let encoded = w.stream_data(bytes)?;
         w.object(data, |c| {
-            let mut stream = c.stream(data, bytes);
+            let mut stream = c.stream(data, encoded.bytes());
+            encoded.filters(&mut stream, None);
             if cff.is_some() {
                 stream.pair(Name(b"Subtype"), Name(b"CIDFontType0C"));
             } else {

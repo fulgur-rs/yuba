@@ -1,6 +1,6 @@
 use crate::{Document, Page, PageBox, writer::invalid};
 use flate2::{Compression, write::ZlibEncoder};
-use pdf_writer::{Filter, Name, Ref};
+use pdf_writer::{Name, Ref};
 use std::io::{Result, Write};
 
 /// Eight-bit interleaved samples in top-to-bottom order. Alpha is unassociated.
@@ -104,16 +104,17 @@ impl<W: Write> Document<W> {
         mask: Option<Ref>,
         interpolate: bool,
     ) -> Result<Ref> {
+        let data = self.writer.stream_data(bytes)?;
         let id = self.reserve()?;
         self.object(id, |chunk| {
-            let mut image = chunk.image_xobject(id, bytes);
+            let mut image = chunk.image_xobject(id, data.bytes());
             image.width(w as i32).height(h as i32).bits_per_component(8);
             match colors {
                 1 => image.color_space().device_gray(),
                 3 => image.color_space().device_rgb(),
                 _ => image.color_space().device_cmyk(),
             }
-            image.filter(Filter::FlateDecode);
+            data.filters(&mut image, Some(Name(b"FlateDecode")));
             if interpolate {
                 image.interpolate(true);
             }
@@ -182,16 +183,17 @@ impl<W: Write> Document<W> {
                     hash.update(b"JPEG").update(data);
                     let key = ImageId(hash.finalize().into());
                     if !self.images.contains_key(&key) {
+                        let data = self.writer.stream_data(data)?;
                         let id = self.reserve()?;
                         self.object(id, |chunk| {
-                            let mut image = chunk.image_xobject(id, data);
+                            let mut image = chunk.image_xobject(id, data.bytes());
                             image.width(w as i32).height(h as i32).bits_per_component(8);
                             if info.components == 1 {
                                 image.color_space().device_gray()
                             } else {
                                 image.color_space().device_rgb()
                             }
-                            image.filter(Filter::DctDecode);
+                            data.filters(&mut image, Some(Name(b"DCTDecode")));
                         })?;
                         self.images.insert(key, id);
                     }

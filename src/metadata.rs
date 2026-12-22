@@ -183,11 +183,11 @@ impl<W: Write> Document<W> {
                 .pdf_version(&format!("{}.{}", self.version().0, self.version().1));
         }
         let packet = if let Some(x) = xmp {
-            let id = self.reserve()?;
             let xml = x.finish(None);
-            i32::try_from(xml.len()).map_err(|_| invalid("metadata stream too long"))?;
+            let data = self.writer.stream_data(xml.as_bytes())?;
+            let id = self.reserve()?;
             self.object(id, |c| {
-                c.metadata(id, xml.as_bytes());
+                data.filters(&mut c.metadata(id, data.bytes()), None);
             })?;
             Some(id)
         } else {

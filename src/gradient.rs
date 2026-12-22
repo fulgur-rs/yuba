@@ -157,10 +157,12 @@ impl<W: Write> Document<W> {
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
             Gradient::Sweep([x, y, start]) => {
-                let data = sweep_mesh(start, stops);
+                let mesh_bytes = sweep_mesh(start, stops);
+                let data = self.writer.stream_data(&mesh_bytes)?;
                 let id = self.reserve()?;
                 self.object(id, |chunk| {
-                    let mut mesh = chunk.stream_shading(id, &data);
+                    let mut mesh = chunk.stream_shading(id, data.bytes());
+                    data.filters(&mut mesh, None);
                     mesh.shading_type(pdf_writer::writers::StreamShadingType::CoonsPatch)
                         .bits_per_coordinate(16)
                         .bits_per_component(8)

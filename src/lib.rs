@@ -23,6 +23,7 @@ pub use pdf_writer::types::{BlendMode, MaskType};
 pub use transparency::{Group, GroupOptions, Transparency};
 mod viewer;
 pub use viewer::{PageLayout, PageMode, ReadingDirection, ViewerPreferences};
+mod stream_data;
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
@@ -79,6 +80,16 @@ pub struct Document<W: Write> {
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
         Self::with_header(out, (1, 7), false)
+    }
+    /// Produce a seven-bit ASCII PDF on a non-seekable output.
+    ///
+    /// Binary streams use ASCII85 after any compression. Low-level objects
+    /// supplied with [Self::object] must already use ASCII syntax. Supplying
+    /// binary bytes there fails the document before the object is delivered.
+    pub fn new_ascii(out: W, version: (u8, u8)) -> Result<Self> {
+        let mut doc = Self::with_header(out, version, true)?;
+        doc.writer.ascii = true;
+        Ok(doc)
     }
     /// Choose the PDF version and whether the header marker must be ASCII.
     /// The caller is responsible for matching imported resources to this version.

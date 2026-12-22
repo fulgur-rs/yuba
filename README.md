@@ -20,6 +20,12 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `Page::finish` はそのページの本文を出力先に渡します。呼び出し側のバッファを明示的に送り出すには `Document::flush` を使います。PDF としての完成には `Document::finish` が必要です。書き込みに失敗した場合は出力を破棄してください。生成途中の閲覧を保証する Linearized PDF には対応していません。
 
+## ASCII 出力
+
+7 ビットの出力先には `Document::new_ascii(out, (1, 7))?` を使います。画像やフォント、圧縮本文、XMP のバイナリ部分はストリーム単位で ASCII85 符号化されます。日本語も描画、抽出できます。文書全体の再符号化は行いません。
+
+低水準 API で本文を書くときは `doc.write_content_stream(content)?` の戻り値をページの `Contents` に指定します。圧縮と ASCII の設定が適用されます。`doc.object` に直接渡すオブジェクトは呼び出し側で ASCII にしてください。バイナリが含まれると、該当するバッファを書き出す前にエラーになります。`with_header` の第 3 引数はヘッダーのマーカーだけを変更します。
+
 ## 文字を描く
 
 `Document::register_font` に OpenType 原本の `Arc`、フェイス番号、可変軸を渡します。同じフォントを複数ページで共有でき、文書の最終化時に使用した字形をサブセット化します。
@@ -49,6 +55,8 @@ cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > 
 `Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定します。両端を除いて同じ位置に複数の色を指定すると、その位置で最初の色から最後の色に切り替わります。色はすべての色を同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。
 
 線形・放射グラデーションを繰り返すには `Document::register_gradient_with_spread(shape, stops, spread, bounds)` を使います。`GradientSpread::Repeat` は同じ向きに繰り返し、`Reflect` は 1 周期ごとに向きを反転します。`bounds` には線幅を含む描画範囲をグラデーションの座標系で指定します。放射の場合は終円が始円を内包し、両円が接しないことが条件です。PDF の計算関数で各周期の色を求めるため、繰り返し回数分の色定義を保持しません。
+
+指定した区間を繰り返す場合は `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` を使います。この例は線形の軸、放射の半径変化、または円錐の 1 周を 4 周期に分けます。PDF の関数に 1 周期分だけ記録します。
 
 円錐グラデーションは `Gradient::Sweep([x, y, start_degrees])` で指定します。PDF 座標の正の X 軸から反時計回りに開始角を取り、1 周で全色を補間します。1 区間が最大 11.25 度のメッシュで近似し、塗るパスの範囲に合わせて拡大します。画像への変換は行いません。
 
@@ -136,7 +144,7 @@ pdfinfo -struct-text target/tagged.pdf
 - PDF 1.4 では pdf-writer が追跡する実数、配列、辞書の上限超過を `LimitError` として入出力エラーに格納します。符号化済みのストリーム内部は検査しません。
 - ページツリーは分岐数 32 で、未確定の枝だけを保持します。xref の位置はオブジェクトごとに 8 バイト使います。従来形式の xref の上限である 10 桁を超えるオフセットはエラーになります。
 - 描画と低水準のオブジェクト作成は pdf-writer 0.14 の型を公開しています。外部から追加する辞書項目や参照の妥当性は呼び出し側が管理します。
-- この段階では新規文書の生成が対象です。Tagged PDF、PDF/UA、編集、差分更新は対象外です。
+- 新規文書の生成に対応します。PDF/UA の適合性検証、既存文書の編集、差分更新は未対応です。
 
 ## 開発と検証
 
@@ -147,4 +155,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

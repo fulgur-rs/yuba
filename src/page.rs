@@ -362,17 +362,16 @@ impl<'a, W: Write> Page<'a, W> {
             Target::Tile { id, step, matrix } => {
                 use pdf_writer::types::{PaintType, TilingType};
                 let bytes = encode(bytes, doc.compress)?;
+                let data = w.stream_data(&bytes)?;
                 w.object(id, |c| {
-                    let mut tile = c.tiling_pattern(id, &bytes);
+                    let mut tile = c.tiling_pattern(id, data.bytes());
                     tile.paint_type(PaintType::Colored)
                         .tiling_type(TilingType::ConstantSpacing)
                         .bbox(self.drawing.settings.media)
                         .x_step(step[0])
                         .y_step(step[1])
                         .matrix(matrix);
-                    if doc.compress {
-                        tile.filter(pdf_writer::Filter::FlateDecode);
-                    }
+                    data.filters(&mut tile, doc.compress.then_some(Name(b"FlateDecode")));
                     resources(tile.resources());
                 })?;
                 id
@@ -384,8 +383,9 @@ impl<'a, W: Write> Page<'a, W> {
                     None
                 };
                 let bytes = encode(bytes, doc.compress)?;
+                let data = w.stream_data(&bytes)?;
                 w.object(id, |c| {
-                    let mut f = c.form_xobject(id, &bytes);
+                    let mut f = c.form_xobject(id, data.bytes());
                     f.bbox(self.drawing.settings.media);
                     if let Some(key) = key {
                         f.struct_parents(key);
@@ -399,9 +399,7 @@ impl<'a, W: Write> Page<'a, W> {
                             g.color_space().device_rgb();
                         }
                     }
-                    if doc.compress {
-                        f.filter(pdf_writer::Filter::FlateDecode);
-                    }
+                    data.filters(&mut f, doc.compress.then_some(Name(b"FlateDecode")));
                     resources(f.resources());
                 })?;
                 id
@@ -444,6 +442,15 @@ impl<'a, W: Write> Page<'a, W> {
 }
 
 impl<W: Write> Document<W> {
+    /// Write a standalone page content stream using this document's filters.
+    /// A trailing newline separates operators when concatenating streams.
+    /// Attach the result to a page and supply its resource dictionary.
+    pub fn write_content_stream(&mut self, content: Content) -> Result<Ref> {
+        let mut bytes = self.writer.finish_content(content)?;
+        bytes.push(b'\n');
+        write_stream(&mut self.writer, bytes, self.compress)
+    }
+
     /// Add a page with externally supplied resources and content streams.
     /// The callback supplies all dictionary fields except Type and Parent.
     pub fn write_page(
@@ -496,18 +503,16 @@ fn encode(bytes: Vec<u8>, compress: bool) -> Result<Vec<u8>> {
     } else {
         bytes
     };
-    i32::try_from(bytes.len()).map_err(|_| invalid("content stream too long"))?;
     Ok(bytes)
 }
 
 fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> Result<Ref> {
-    let id = w.reserve()?;
     let bytes = encode(bytes, compress)?;
+    let data = w.stream_data(&bytes)?;
+    let id = w.reserve()?;
     w.object(id, |c| {
-        let mut s = c.stream(id, &bytes);
-        if compress {
-            s.filter(pdf_writer::Filter::FlateDecode);
-        }
+        let mut s = c.stream(id, data.bytes());
+        data.filters(&mut s, compress.then_some(Name(b"FlateDecode")));
     })?;
     Ok(id)
 }

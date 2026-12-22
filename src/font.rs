@@ -16,6 +16,45 @@ use std::{
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId, Tag};
 
+/// Stroke paint for glyph outlines.
+#[derive(Clone, Copy, Debug)]
+pub enum GlyphStroke<'a> {
+    /// Use the line's solid color. Passing a borrowed stroke selects this variant.
+    Solid(&'a crate::paint::Stroke),
+    /// Use the line geometry with a tiling or shading pattern instead of a solid color.
+    Pattern(&'a crate::paint::Stroke, &'a crate::Pattern),
+}
+impl<'a> From<&'a crate::paint::Stroke> for GlyphStroke<'a> {
+    fn from(style: &'a crate::paint::Stroke) -> Self {
+        Self::Solid(style)
+    }
+}
+impl GlyphStroke<'_> {
+    fn prepare(self, page: &mut Page<'_, impl Write>) -> Result<()> {
+        match self {
+            Self::Solid(line) => line.validate(),
+            Self::Pattern(line, pattern) => {
+                line.validate()?;
+                page.use_pattern(pattern)
+            }
+        }
+    }
+    fn apply(self, content: &mut pdf_writer::Content) {
+        match self {
+            Self::Solid(line) => line.apply(content),
+            Self::Pattern(line, pattern) => {
+                pattern.apply_stroke(content);
+                line.apply_style(content);
+            }
+        }
+    }
+}
+
+enum RunMode<'a> {
+    Stroke(&'a crate::paint::Stroke, bool),
+    Invisible,
+}
+
 /// Shared, immutable OpenType bytes. Cloning the handle does not copy a collection.
 pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 /// A handle local to the document that registered it.
@@ -217,7 +256,24 @@ impl<W: Write> Page<'_, W> {
             size,
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
-            Some((stroke, fill)),
+            Some(RunMode::Stroke(stroke, fill)),
+        )
+    }
+
+    /// Add selectable glyphs in invisible text mode over a visual representation
+    /// such as patterned outlines. Cluster mappings match draw_clustered_glyphs.
+    pub fn draw_invisible_clustered_glyphs<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
+    ) -> Result<()> {
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
+            None,
+            Some(RunMode::Invisible),
         )
     }
 
@@ -227,7 +283,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl Iterator<Item = (Option<usize>, Glyph<'t>)>,
         actual_text: Option<&str>,
-        stroke: Option<(&crate::paint::Stroke, bool)>,
+        mode: Option<RunMode<'_>>,
     ) -> Result<()> {
         let mut glyphs = glyphs.peekable();
         let font = self
@@ -253,19 +309,22 @@ impl<W: Write> Page<'_, W> {
                 .properties()
                 .actual_text(pdf_writer::TextStr(text));
         }
-        if let Some((style, _)) = stroke {
-            style.apply(self.drawing.content.save_state());
+        if mode.is_some() {
+            self.drawing.content.save_state();
+            if let Some(RunMode::Stroke(style, _)) = mode {
+                style.apply(&mut self.drawing.content);
+            }
         }
         self.drawing
             .content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
-        if let Some((_, fill)) = stroke {
+        if let Some(mode) = mode.as_ref() {
             use pdf_writer::types::TextRenderingMode;
-            self.drawing.content.set_text_rendering_mode(if fill {
-                TextRenderingMode::FillStroke
-            } else {
-                TextRenderingMode::Stroke
+            self.drawing.content.set_text_rendering_mode(match mode {
+                RunMode::Invisible => TextRenderingMode::Invisible,
+                RunMode::Stroke(_, true) => TextRenderingMode::FillStroke,
+                RunMode::Stroke(_, false) => TextRenderingMode::Stroke,
             });
         }
         let count = font.count;
@@ -298,7 +357,7 @@ impl<W: Write> Page<'_, W> {
             in_cluster = continues;
         }
         self.drawing.content.end_text();
-        if stroke.is_some() {
+        if mode.is_some() {
             self.drawing.content.restore_state();
         }
         if actual_text.is_some() {

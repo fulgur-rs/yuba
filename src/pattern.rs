@@ -112,30 +112,32 @@ impl<W: Write> Page<'_, W> {
         stroke.validate()?;
         self.use_pattern(pattern)?;
         let c = &mut self.drawing.content;
-        c.save_state()
-            .set_stroke_color_space(ColorSpaceOperand::Pattern)
-            .set_stroke_pattern([], Name(format!("P{}", pattern.id.get()).as_bytes()));
+        pattern.apply_stroke(c.save_state());
         stroke.apply_style(c);
         paint::append(c, path);
         c.stroke().restore_state();
         Ok(())
     }
 
-    fn use_pattern(&mut self, pattern: &Pattern) -> Result<()> {
+    pub(crate) fn use_pattern(&mut self, pattern: &Pattern) -> Result<()> {
         if !Arc::ptr_eq(&self.doc.owner, &pattern.owner) {
             return Err(invalid("pattern belongs to another document"));
         }
         self.drawing.patterns.insert(pattern.id);
         Ok(())
     }
+    /// Select a pattern as the current nonstroking paint, including for text.
+    /// Use save_state and restore_state to scope this change.
+    pub fn set_fill_pattern(&mut self, pattern: &Pattern) -> Result<()> {
+        self.use_pattern(pattern)?;
+        pattern.apply_fill(&mut self.drawing.content);
+        Ok(())
+    }
+
     /// Fill a path with a pattern defined earlier in this document.
     pub fn fill_pattern(&mut self, pattern: &Pattern, path: &Path, rule: FillRule) -> Result<()> {
         self.use_pattern(pattern)?;
-        self.drawing
-            .content
-            .save_state()
-            .set_fill_color_space(ColorSpaceOperand::Pattern)
-            .set_fill_pattern([], Name(format!("P{}", pattern.id.get()).as_bytes()));
+        pattern.apply_fill(self.drawing.content.save_state());
         paint::append(&mut self.drawing.content, path);
         match rule {
             FillRule::EvenOdd => self.drawing.content.fill_even_odd(),
@@ -157,4 +159,17 @@ fn validate_matrix(transform: Transform) -> Result<()> {
         return Err(invalid("invalid pattern transform"));
     }
     Ok(())
+}
+
+impl Pattern {
+    fn apply_fill(&self, content: &mut pdf_writer::Content) {
+        content
+            .set_fill_color_space(ColorSpaceOperand::Pattern)
+            .set_fill_pattern([], Name(format!("P{}", self.id.get()).as_bytes()));
+    }
+    pub(crate) fn apply_stroke(&self, content: &mut pdf_writer::Content) {
+        content
+            .set_stroke_color_space(ColorSpaceOperand::Pattern)
+            .set_stroke_pattern([], Name(format!("P{}", self.id.get()).as_bytes()));
+    }
 }

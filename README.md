@@ -30,6 +30,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `stroke_clustered_glyphs` は抽出可能な文字に線を引きます。最後の引数を `true` にすると、現在の塗り色で字形を塗ってから線を描きます。線を先に描く場合は `stroke_glyph_outlines` に続けて `draw_clustered_glyphs` を使います。線だけを輪郭で描くため、文字列は一度だけ抽出されます。
 
+文字の塗りにグラデーションやタイルを使うには、`Page::set_fill_pattern` を呼んでから文字を描きます。変更を局所化するには `page.content().save_state()` と `restore_state()` で囲みます。パターンで縁を描く場合は `stroke_glyph_outlines` に `GlyphStroke::Pattern(&stroke, &pattern)` を渡します。縁だけを表示する場合も、同じ位置に `draw_invisible_clustered_glyphs` で透明な文字を一度置くと文字を選択・抽出できます。
+
 [縦書きと横書きのサンプル](examples/text.rs) は日本語フォントを引数に取ります。
 
 ```sh

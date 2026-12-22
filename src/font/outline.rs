@@ -38,14 +38,15 @@ impl<W: Write> Page<'_, W> {
     }
 
     /// Stroke only the outlines, leaving extraction to a subsequent text pass.
-    pub fn stroke_glyph_outlines<'t>(
+    pub fn stroke_glyph_outlines<'t, 's>(
         &mut self,
         id: FontId,
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
-        stroke: &crate::paint::Stroke,
+        stroke: impl Into<GlyphStroke<'s>>,
     ) -> Result<()> {
-        stroke.validate()?;
+        let stroke = stroke.into();
+        stroke.prepare(self)?;
         self.outlines(id, size, glyphs, Some(stroke))
     }
 
@@ -54,7 +55,7 @@ impl<W: Write> Page<'_, W> {
         id: FontId,
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
-        stroke: Option<&crate::paint::Stroke>,
+        stroke: Option<GlyphStroke<'_>>,
     ) -> Result<()> {
         let font = self
             .doc

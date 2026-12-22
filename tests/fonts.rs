@@ -404,3 +404,85 @@ fn stroke_text_is_scoped_and_extractable_once() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftotext and pdftoppm"]
+fn patterned_glyphs_share_resources_and_keep_text() -> std::io::Result<()> {
+    use yuba::{
+        GlyphStroke, Gradient,
+        geom::Transform,
+        paint::{Color, Stroke},
+    };
+    let data = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data.clone(), 0, &[])?;
+    let shading = doc.register_gradient(
+        Gradient::Linear([30., 0., 130., 0.]),
+        &[(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))],
+    )?;
+    let mut page = doc.start_page(180., 100.)?;
+    let pattern = page.gradient_pattern(shading, Transform::identity())?;
+    let stroke = Stroke {
+        width: 2.,
+        ..Default::default()
+    };
+    let ink = GlyphStroke::Pattern(&stroke, &pattern);
+    let glyph = Glyph {
+        id: face.glyph_index('日').unwrap().0,
+        x: 0.,
+        y: 25.,
+        text: "日",
+    };
+    page.content().save_state();
+    page.set_fill_pattern(&pattern)?;
+    page.draw_glyphs(font, 60., &[glyph])?;
+    page.content().restore_state();
+    page.stroke_glyph_outlines(font, 60., [Glyph { x: 60., ..glyph }], ink)?;
+    let last = Glyph { x: 120., ..glyph };
+    page.stroke_glyph_outlines(font, 60., [last], ink)?;
+    page.draw_invisible_clustered_glyphs(font, 60., [(0, last)])?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("/PatternType 2").count(), 1);
+    let render = |cmd: &str, args: &[&str]| -> std::io::Result<Vec<u8>> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(&pdf)?;
+        let result = child.wait_with_output()?;
+        assert!(result.status.success());
+        Ok(result.stdout)
+    };
+    let text = String::from_utf8(render("pdftotext", &["-", "-"])?).unwrap();
+    assert_eq!(text.split_whitespace().collect::<String>(), "日日");
+    let ppm = render("pdftoppm", &["-singlefile", "-r", "72", "-"])?;
+    let pixels = ppm
+        .strip_prefix(b"P6\n180 100\n255\n")
+        .unwrap()
+        .as_chunks::<3>()
+        .0;
+    for column in 0..3 {
+        let samples = pixels
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| i % 180 / 60 == column && p[1] < 16);
+        assert!(
+            samples
+                .filter(|(_, p)| match column {
+                    0 => p[0] > 190,
+                    1 => p[0] > 50 && p[2] > 50,
+                    _ => p[2] > 190,
+                })
+                .count()
+                > 50
+        );
+    }
+    Ok(())
+}

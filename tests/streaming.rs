@@ -148,3 +148,18 @@ fn deferred_objects_and_custom_pages() {
     assert_eq!(pages[0].number, first.get() as u32);
     assert_eq!(pages.len(), 2);
 }
+
+#[test]
+fn forward_form() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let form = doc.reserve().unwrap();
+    let mut page = doc.start_page(240., 300.).unwrap();
+    page.draw_form("Footer", form).unwrap();
+    page.content().rect(0., 0., 1., 1.).stroke();
+    page.finish().unwrap();
+    let mut footer = doc.start_page(240., 300.).unwrap();
+    footer.content().rect(0., 0., 20., 10.).stroke();
+    footer.finish_as_form(form).unwrap();
+    let mut reader = strict(doc.finish().unwrap()).unwrap();
+    assert_eq!(flpdf::pages::page_refs(&mut reader).unwrap().len(), 1);
+}

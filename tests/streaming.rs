@@ -288,3 +288,58 @@ fn pdf14_array_and_dictionary_bounds() {
         }
     }
 }
+
+#[cfg(feature = "text")]
+#[test]
+#[ignore = "requires Noto Sans CJK JP and Poppler"]
+fn tagged_text_arrives_before_structure_and_late_characters() {
+    use yuba::{ArtifactType, Role, Tag};
+    let pipe = Pipe::default();
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe).unwrap();
+    let path = std::env::var("YUBA_TEST_FONT")
+        .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into());
+    let font = doc
+        .register_font(std::sync::Arc::new(std::fs::read(path).unwrap()), 0, &[])
+        .unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let p = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    for line in ["日の出", "鶴の群れ"] {
+        let mut page = doc.start_page(200., 100.).unwrap();
+        page.begin_tag(&p).unwrap();
+        page.draw_text(font, 15., [20., 60.], line).unwrap();
+        page.end_mark().unwrap();
+        page.begin_artifact(ArtifactType::Pagination).unwrap();
+        page.draw_text(font, 10., [20., 20.], "装飾").unwrap();
+        page.end_mark().unwrap();
+        page.finish().unwrap();
+        let bytes = data.borrow();
+        let prefix = String::from_utf8_lossy(&bytes);
+        assert!(prefix.contains("/MCID 0") && prefix.contains(" Tj"));
+        assert!(!prefix.contains("/StructTreeRoot") && !prefix.contains("%%EOF"));
+    }
+    drop(doc.finish().unwrap());
+    let bytes = Rc::try_unwrap(data).unwrap().into_inner();
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tagged-japanese.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+    let out = std::process::Command::new("pdfinfo")
+        .arg("-struct-text")
+        .arg(&path)
+        .output();
+    std::fs::remove_file(path).unwrap();
+    let out = out.unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("日の出") && text.contains("鶴の群れ") && !text.contains("装飾"),
+        "{text}"
+    );
+    assert_eq!(text.matches("P (block)").count(), 1);
+    let mut pdf = strict(bytes).unwrap();
+    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
+    assert!(!pdf.any_warnings());
+}

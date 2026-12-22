@@ -4,7 +4,7 @@ use crate::{
     number_tree::NumberTree,
     writer::{Writer, invalid},
 };
-pub use pdf_writer::types::{ArtifactType, StructRole as Role};
+pub use pdf_writer::types::{ArtifactType, ListNumbering, StructRole as Role, TableHeaderScope};
 use pdf_writer::{
     Name, Ref, TextStr,
     types::TabOrder,
@@ -27,12 +27,20 @@ pub struct TagId {
 #[derive(Debug, Clone)]
 pub struct Tag {
     pub role: Role,
-    /// Local role name. Written as Yuba.<name> and mapped to the standard role.
+    /// Local role name. Written as `Yuba.<name>` and mapped to the standard role.
     pub custom: Option<String>,
     pub language: Option<String>,
     pub title: Option<String>,
     pub alt: Option<String>,
     pub actual_text: Option<String>,
+    /// Numbering style for an L element.
+    pub numbering: Option<ListNumbering>,
+    /// Association of a TH cell with its row, column or both.
+    pub scope: Option<TableHeaderScope>,
+    /// Number of rows covered by a TH or TD. Defaults to one.
+    pub row_span: i32,
+    /// Number of columns covered by a TH or TD. Defaults to one.
+    pub col_span: i32,
 }
 impl Tag {
     pub fn new(role: Role) -> Self {
@@ -43,7 +51,37 @@ impl Tag {
             title: None,
             alt: None,
             actual_text: None,
+            numbering: None,
+            scope: None,
+            row_span: 1,
+            col_span: 1,
         }
+    }
+    fn validate(&self, version: (u8, u8)) -> Result<()> {
+        if let Some(numbering) = self.numbering {
+            if self.role != Role::L {
+                return Err(invalid("list numbering requires a list"));
+            }
+            if version < (2, 0)
+                && matches!(
+                    numbering,
+                    ListNumbering::Ordered | ListNumbering::Unordered | ListNumbering::Description
+                )
+            {
+                return Err(invalid("list numbering style requires PDF 2.0"));
+            }
+        }
+        if self.scope.is_some() && self.role != Role::TH {
+            return Err(invalid("scope requires a table header"));
+        }
+        if self.row_span <= 0
+            || self.col_span <= 0
+            || ((self.row_span != 1 || self.col_span != 1)
+                && !matches!(self.role, Role::TH | Role::TD))
+        {
+            return Err(invalid("invalid table cell span"));
+        }
+        Ok(())
     }
     fn name(&self) -> Name<'_> {
         self.custom
@@ -78,6 +116,22 @@ impl Element {
             }
             if let Some(s) = &self.tag.actual_text {
                 node.actual_text(TextStr(s));
+            }
+            if let Some(numbering) = self.tag.numbering {
+                node.attributes().push().list().list_numbering(numbering);
+            }
+            if self.tag.scope.is_some() || self.tag.col_span != 1 || self.tag.row_span != 1 {
+                let mut attrs = node.attributes();
+                let mut cell = attrs.push().table();
+                if let Some(scope) = self.tag.scope {
+                    cell.scope(scope);
+                }
+                if self.tag.col_span != 1 {
+                    cell.col_span(self.tag.col_span);
+                }
+                if self.tag.row_span != 1 {
+                    cell.row_span(self.tag.row_span);
+                }
             }
             if !self.children.is_empty() {
                 let mut kids = node.children();
@@ -159,6 +213,7 @@ impl<W: Write> Document<W> {
     /// Child elements and marked sequences are appended in call order. Create
     /// children in reading order even when their paint order differs.
     pub fn tag(&mut self, parent: Option<&TagId>, mut tag: Tag) -> Result<TagId> {
+        tag.validate(self.version())?;
         if let Some(name) = tag.custom.as_mut() {
             if name.is_empty() || name.contains('\0') {
                 return Err(invalid("invalid role name"));

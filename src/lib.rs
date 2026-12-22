@@ -9,7 +9,7 @@ mod labels;
 mod number_tree;
 mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
-pub use tagging::{ArtifactType, Role, Tag, TagId};
+pub use tagging::{ArtifactType, ListNumbering, Role, TableHeaderScope, Tag, TagId};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;

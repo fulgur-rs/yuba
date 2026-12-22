@@ -101,6 +101,21 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 `doc.stats()` で確定ページ数、予約済みオブジェクト数、出力済みバイト数、送信待ちバイト数、索引容量、フォント数、使用字形数を取得できます。出力先のバッファと未確定の描画命令は含みません。
 
+## Tagged PDF
+
+`Document::tag(None, Tag::new(Role::Document))` で文書のルートを作成します。子要素は `doc.tag(Some(&parent), tag)` で読み順に追加します。描画時には `page.begin_tag(&id)?` と `page.end_mark()?` で一続きの本文を囲みます。段落が複数ページにまたがる場合は、各ページで同じ ID を使います。ページ番号や装飾は `begin_artifact` と `end_mark` で囲みます。
+
+`Tag` には言語、代替説明、置換テキスト、リストの番号形式、表の見出し範囲やセルの結合数を指定できます。`page.tagged_annotation` はリンクなどの注釈を構造要素と関連付けます。独自のロール名には `Yuba.` が付き、指定した標準ロールへの対応が RoleMap に記録されます。
+
+`page.tag` で描画の途中にも子要素を追加できます。子要素と本文の順序は追加順です。`close_tag` は要素の属性と子への参照を書き出し、メモリを解放します。開いている親には子への参照が残り、未確定の要素数は `doc.stats().open_tags` で確認できます。ParentTree はページや注釈の確定に合わせて分割して出力します。
+
+次の例では日本語の段落を 2 ページに分けて出力します。構造ツリーには見出しと段落が入り、ページ番号は除外されます。本文のマーク付けと読み順は呼び出し側が管理します。PDF/UA の適合性検証と適合宣言は行いません。
+
+```sh
+cargo run --example tagged -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > target/tagged.pdf
+pdfinfo -struct-text target/tagged.pdf
+```
+
 ## メタデータ
 
 `Document::start_label_range` は次のページから新しいページラベルを適用します。たとえば前付けの前に `doc.start_label_range(yuba::PageLabel { style: Some(yuba::NumberingStyle::LowerRoman), ..Default::default() })?;` を呼び、本文の前に `doc.start_label_range(Default::default())?;` を呼ぶと、本文は算用数字の 1 から始まります。ラベルの索引は 32 件ずつまとめて書き出します。

@@ -216,3 +216,74 @@ fn incremental_structure_release() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!pdf.any_warnings());
     Ok(())
 }
+
+#[test]
+fn table_and_list_attributes() {
+    use yuba::{ListNumbering, TableHeaderScope};
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut list = Tag::new(Role::L);
+    list.numbering = Some(ListNumbering::Ordered);
+    assert!(doc.tag(Some(&root), list.clone()).is_err());
+    list.numbering = Some(ListNumbering::Decimal);
+    let l = doc.tag(Some(&root), list).unwrap();
+    let item = doc.tag(Some(&l), Tag::new(Role::LI)).unwrap();
+    let label = doc.tag(Some(&item), Tag::new(Role::Lbl)).unwrap();
+    let body = doc.tag(Some(&item), Tag::new(Role::LBody)).unwrap();
+    let table = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+    let row = doc.tag(Some(&table), Tag::new(Role::TR)).unwrap();
+    let mut cell = Tag::new(Role::TD);
+    cell.scope = Some(TableHeaderScope::Column);
+    assert!(doc.tag(Some(&row), cell.clone()).is_err());
+    cell.role = Role::TH;
+    cell.col_span = 0;
+    assert!(doc.tag(Some(&row), cell.clone()).is_err());
+    cell.col_span = 2;
+    let th = doc.tag(Some(&row), cell).unwrap();
+    let mut page = doc.start_page(120., 120.).unwrap();
+    for (i, id) in [label, body, th].iter().enumerate() {
+        page.begin_tag(id).unwrap();
+        page.content()
+            .rect(10., 90. - 20. * i as f32, 40., 8.)
+            .stroke();
+        page.end_mark().unwrap();
+    }
+    page.finish().unwrap();
+    let pdf = doc.finish().unwrap();
+    let s = String::from_utf8_lossy(&pdf);
+    for key in [
+        "/O /List",
+        "/ListNumbering /Decimal",
+        "/O /Table",
+        "/Scope /Column",
+        "/ColSpan 2",
+    ] {
+        assert!(s.contains(key), "{key}");
+    }
+}
+
+#[test]
+fn conflicting_custom_role_and_artifact_versions() {
+    for version in [(1, 4), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false).unwrap();
+        let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+        let mut custom = Tag::new(Role::Span);
+        custom.custom = Some("Emphasis".into());
+        doc.tag(Some(&root), custom.clone()).unwrap();
+        custom.role = Role::Figure;
+        assert!(doc.tag(Some(&root), custom).is_err());
+        let mut page = doc.start_page(40., 40.).unwrap();
+        for (kind, min) in [
+            (ArtifactType::Background, (1, 7)),
+            (ArtifactType::Inline, (2, 0)),
+        ] {
+            let result = page.begin_artifact(kind);
+            assert_eq!(result.is_ok(), version >= min);
+            if result.is_ok() {
+                page.end_mark().unwrap();
+            }
+        }
+        page.finish().unwrap();
+        doc.finish().unwrap();
+    }
+}

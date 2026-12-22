@@ -27,3 +27,7 @@ flpdf = "0.10"
 [[example]]
 name = "text"
 required-features = ["text"]
+
+[[example]]
+name = "tagged"
+required-features = ["text"]

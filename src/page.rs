@@ -233,7 +233,11 @@ impl<'a, W: Write> Page<'a, W> {
             nested: true,
         }
         .finish_as_group(options);
-        group.inspect_err(|_| self.doc.writer.invalidate())
+        let group = group.inspect_err(|_| self.doc.writer.invalidate())?;
+        if group.tagged {
+            self.drawing.marks.pending_groups.insert(group.id);
+        }
+        Ok(group)
     }
 
     /// A scoped drawing surface with the origin at the media box top left.
@@ -312,7 +316,7 @@ impl<'a, W: Write> Page<'a, W> {
         }
         self.drawing
             .marks
-            .validate(matches!(target, Target::Page))?;
+            .validate(matches!(target, Target::Page), self.nested)?;
         let doc = self.doc;
         let w = &mut doc.writer;
         if !matches!(target, Target::Page) && !self.drawing.streams.is_empty() {
@@ -374,10 +378,18 @@ impl<'a, W: Write> Page<'a, W> {
                 id
             }
             Target::Form(id, group) => {
+                let key = if self.drawing.marks.stream.is_some() {
+                    self.drawing.marks.finish(w, doc.tags.as_deref_mut())?.1.key
+                } else {
+                    None
+                };
                 let bytes = encode(bytes, doc.compress)?;
                 w.object(id, |c| {
                     let mut f = c.form_xobject(id, &bytes);
                     f.bbox(self.drawing.settings.media);
+                    if let Some(key) = key {
+                        f.struct_parents(key);
+                    }
                     if let Some(options) = group {
                         let mut g = f.group();
                         g.transparency()

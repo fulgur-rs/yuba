@@ -30,6 +30,7 @@ pub struct TagId {
 pub struct ContentId {
     owner: Arc<()>,
     page: Ref,
+    stream: Option<Ref>,
     mcid: i32,
 }
 
@@ -119,8 +120,15 @@ impl Tag {
 
 enum Child {
     Element(Ref),
-    Content { page: Ref, mcid: i32 },
-    Object { page: Ref, object: Ref },
+    Content {
+        page: Ref,
+        stream: Option<Ref>,
+        mcid: i32,
+    },
+    Object {
+        page: Ref,
+        object: Ref,
+    },
 }
 struct Element {
     parent: Ref,
@@ -167,8 +175,12 @@ impl Element {
                         Child::Element(id) => {
                             kids.struct_element(id);
                         }
-                        Child::Content { page, mcid } => {
-                            kids.marked_content_ref().page(page).marked_content_id(mcid);
+                        Child::Content { page, stream, mcid } => {
+                            let mut mcr = kids.marked_content_ref();
+                            mcr.page(page).marked_content_id(mcid);
+                            if let Some(id) = stream {
+                                mcr.stream(id);
+                            }
                         }
                         Child::Object { page, object } => {
                             kids.object_ref().page(page).object(object);
@@ -186,7 +198,8 @@ pub(crate) struct Structure {
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
     parents: NumberTree,
-    pending: BTreeMap<Ref, PendingPage>,
+    pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
+    pending_pages: usize,
     next: i32,
 }
 impl Structure {
@@ -194,7 +207,13 @@ impl Structure {
         self.open.len()
     }
     pub(crate) fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.pending_pages
+    }
+    fn pending_on(&self, page: Ref) -> bool {
+        self.pending
+            .range((page, None)..)
+            .next()
+            .is_some_and(|(&(id, _), _)| id == page)
     }
     fn index(&mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<i32> {
         let key = self.next;
@@ -285,6 +304,7 @@ impl<W: Write> Document<W> {
                 roles: Default::default(),
                 parents: Default::default(),
                 pending: Default::default(),
+                pending_pages: 0,
                 next: 0,
             }));
             (document, root)
@@ -317,9 +337,10 @@ impl<W: Write> Document<W> {
         let tree = self.tags.as_mut().unwrap();
         let page = content.page;
         let mcid = content.mcid;
+        let stream = content.stream;
         let pending = tree
             .pending
-            .get_mut(&page)
+            .get_mut(&(page, stream))
             .ok_or_else(|| invalid("no pending marks for page"))?;
         let parent = &mut pending.parents[mcid as usize];
         if parent.is_some() {
@@ -331,12 +352,15 @@ impl<W: Write> Document<W> {
             .get_mut(&tag.id)
             .unwrap()
             .children
-            .push(Child::Content { page, mcid });
+            .push(Child::Content { page, stream, mcid });
         if pending.remaining == 0 {
             tree.pending
-                .remove(&page)
+                .remove(&(page, stream))
                 .unwrap()
                 .write(&mut self.writer)?;
+            if !tree.pending_on(page) {
+                tree.pending_pages -= 1;
+            }
         }
         Ok(())
     }
@@ -358,13 +382,16 @@ impl<W: Write> Document<W> {
 pub(crate) struct Marks {
     active: bool,
     page: Option<Ref>,
+    pub(crate) stream: Option<Ref>,
+    pub(crate) pending_groups: std::collections::BTreeSet<Ref>,
+    pub(crate) tagged_child: bool,
     parents: Vec<Option<Ref>>,
     remaining: usize,
     annotations: Vec<Ref>,
     deferred: Option<Ref>,
 }
 pub(crate) struct PageEntries {
-    key: Option<i32>,
+    pub(crate) key: Option<i32>,
     annotations: Vec<Ref>,
     deferred: Option<Ref>,
     tabs: bool,
@@ -393,11 +420,14 @@ impl Marks {
         self.page = Some(id);
         Ok(id)
     }
-    pub(crate) fn validate(&self, page: bool) -> Result<()> {
+    pub(crate) fn validate(&self, page: bool, nested: bool) -> Result<()> {
         if self.active {
             return Err(invalid("unclosed marked content"));
         }
-        if !page && self.page.is_some() {
+        if !self.pending_groups.is_empty() {
+            return Err(invalid("tagged group must be painted once"));
+        }
+        if !page && !nested && self.page.is_some() {
             return Err(invalid("tagged content requires a page"));
         }
         Ok(())
@@ -422,7 +452,10 @@ impl Marks {
             if pending.remaining == 0 {
                 pending.write(w)?;
             } else {
-                tree.pending.insert(page, pending);
+                if !tree.pending_on(page) {
+                    tree.pending_pages += 1;
+                }
+                tree.pending.insert((page, self.stream), pending);
             }
             Some(tree.index(w, id)?)
         };
@@ -455,13 +488,29 @@ impl<W: Write> Page<'_, W> {
         }
         Ok(())
     }
-    /// Start one page-local marked sequence. Reuse the same tag across pages.
-    pub fn begin_tag(&mut self, tag: &TagId) -> Result<()> {
-        self.check_mark()?;
-        self.doc.check_tag(tag)?;
+    pub(crate) fn check_sequence(&self) -> Result<()> {
+        if self.drawing.marks.active || self.parents.iter().any(|p| p.marks.active) {
+            return Err(invalid("overlapping marked content"));
+        }
+        Ok(())
+    }
+    fn mark_location(&mut self) -> Result<(Ref, Option<Ref>, i32)> {
         let marks = &mut self.drawing.marks;
         let mcid = i32::try_from(marks.parents.len()).map_err(|_| invalid("MCID overflow"))?;
-        let page = marks.page(&mut self.doc.writer)?;
+        if let Some(root) = self.parents.first_mut() {
+            marks.page = Some(root.marks.page(&mut self.doc.writer)?);
+            if marks.stream.is_none() {
+                marks.stream = Some(self.doc.writer.reserve()?);
+            }
+        }
+        Ok((marks.page(&mut self.doc.writer)?, marks.stream, mcid))
+    }
+    /// Start one page-local marked sequence. Reuse the same tag across pages.
+    pub fn begin_tag(&mut self, tag: &TagId) -> Result<()> {
+        self.check_sequence()?;
+        self.doc.check_tag(tag)?;
+        let (page, stream, mcid) = self.mark_location()?;
+        let marks = &mut self.drawing.marks;
         let node = self
             .doc
             .tags
@@ -470,7 +519,7 @@ impl<W: Write> Page<'_, W> {
             .open
             .get_mut(&tag.id)
             .unwrap();
-        node.children.push(Child::Content { page, mcid });
+        node.children.push(Child::Content { page, stream, mcid });
         marks.parents.push(Some(tag.id));
         self.drawing
             .content
@@ -484,13 +533,12 @@ impl<W: Write> Page<'_, W> {
     /// root first. End this sequence with end_mark, then use Document::attach_tag
     /// after page completion. Only the per-page parent references are deferred.
     pub fn begin_deferred_tag(&mut self) -> Result<ContentId> {
-        self.check_mark()?;
+        self.check_sequence()?;
         if self.doc.tags.is_none() {
             return Err(invalid("missing structure root"));
         }
+        let (page, stream, mcid) = self.mark_location()?;
         let marks = &mut self.drawing.marks;
-        let mcid = i32::try_from(marks.parents.len()).map_err(|_| invalid("MCID overflow"))?;
-        let page = marks.page(&mut self.doc.writer)?;
         marks.parents.push(None);
         marks.remaining += 1;
         self.drawing
@@ -502,12 +550,13 @@ impl<W: Write> Page<'_, W> {
         Ok(ContentId {
             owner: self.doc.owner.clone(),
             page,
+            stream,
             mcid,
         })
     }
     /// Mark a decoration or repeated item without allocating a structure entry.
     pub fn begin_artifact(&mut self, kind: ArtifactType) -> Result<()> {
-        self.check_mark()?;
+        self.check_sequence()?;
         if (kind == ArtifactType::Background && self.doc.version() < (1, 7))
             || (kind == ArtifactType::Inline && self.doc.version() < (2, 0))
         {

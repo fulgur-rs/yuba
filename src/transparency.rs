@@ -5,11 +5,13 @@ use std::{
     sync::Arc,
 };
 
-/// A reusable transparency group in its source page's PDF coordinates.
+/// A transparency group in its source page's PDF coordinates. Groups
+/// without tagged content may be reused throughout the document.
 #[derive(Debug, Clone)]
 pub struct Group {
     owner: Arc<()>,
-    id: Ref,
+    pub(crate) id: Ref,
+    pub(crate) tagged: bool,
     isolated: bool,
 }
 
@@ -59,8 +61,12 @@ impl<W: Write> Page<'_, W> {
     /// Emit the current drawing as a Form XObject outside the page tree.
     /// Like other forms, groups cannot contain segmented content.
     pub fn finish_as_group(self, options: GroupOptions) -> Result<Group> {
-        let id = self.doc.reserve()?;
+        let id = match self.drawing.marks.stream {
+            Some(id) => id,
+            None => self.doc.reserve()?,
+        };
         let group = Group {
+            tagged: self.drawing.marks.stream.is_some() || self.drawing.marks.tagged_child,
             owner: self.doc.owner.clone(),
             id,
             isolated: options.isolated,
@@ -74,10 +80,22 @@ impl<W: Write> Page<'_, W> {
         }
         Ok(group.id)
     }
-    /// Draw a reusable group using the current transformation matrix.
+    /// Draw a group using the current transformation matrix. Groups containing
+    /// tagged content must be painted exactly once in their immediate parent.
     pub fn draw_group(&mut self, group: &Group) -> Result<()> {
         let id = self.group_ref(group)?;
-        self.draw_form(&format!("G{}", id.get()), id)
+        if group.tagged {
+            self.check_sequence()?;
+            if !self.drawing.marks.pending_groups.contains(&id) {
+                return Err(invalid("tagged group must be drawn once in its parent"));
+            }
+        }
+        self.draw_form(&format!("G{}", id.get()), id)?;
+        if group.tagged {
+            self.drawing.marks.pending_groups.remove(&id);
+            self.drawing.marks.tagged_child = true;
+        }
+        Ok(())
     }
     /// Apply graphics parameters for the duration of the callback. The callback
     /// may flush content. Returning an error restores state but keeps emitted marks.
@@ -92,6 +110,9 @@ impl<W: Write> Page<'_, W> {
             }
         }
         let mask = if let Some((group, kind)) = style.mask {
+            if group.tagged {
+                return Err(invalid("tagged content cannot be used as a mask"));
+            }
             if kind == MaskType::Luminosity && !group.isolated {
                 return Err(invalid(
                     "luminosity mask requires an explicit group color space",

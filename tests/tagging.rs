@@ -455,3 +455,91 @@ fn unfinished_annotation_arrays_are_not_silently_dropped() {
     p.finish().unwrap();
     assert!(doc.finish().is_err());
 }
+
+#[test]
+fn tagged_nested_forms_have_distinct_parent_arrays() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(120., 120.)?;
+    let bounds = Rect::new(0., 0., 120., 120.);
+    page.begin_tag(&paragraph)?;
+    page.content().rect(10., 10., 20., 30.).stroke();
+    page.end_mark()?;
+    page.begin_group(bounds)?;
+    page.begin_group(bounds)?;
+    let late = page.begin_deferred_tag()?;
+    page.content().rect(20., 30., 20., 30.).stroke();
+    page.end_mark()?;
+    let inner = page.end_group(Default::default())?;
+    page.draw_group(&inner)?;
+    assert!(page.draw_group(&inner).is_err());
+    let outer = page.end_group(Default::default())?;
+    page.begin_artifact(ArtifactType::Layout)?;
+    assert!(page.draw_group(&outer).is_err());
+    page.end_mark()?;
+    page.draw_group(&outer)?;
+    assert!(page.draw_group(&outer).is_err());
+    let last = page.begin_deferred_tag()?;
+    page.content().rect(10., 90., 30., 10.).stroke();
+    page.end_mark()?;
+    page.finish()?;
+    assert_eq!(doc.stats().pending_tag_pages, 1);
+    doc.attach_tag(&paragraph, &late)?;
+    assert_eq!(doc.stats().pending_tag_pages, 1);
+    doc.attach_tag(&paragraph, &last)?;
+    assert_eq!(doc.stats().pending_tag_pages, 0);
+    let mut page = doc.start_page(120., 120.)?;
+    assert!(page.draw_group(&outer).is_err());
+    page.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let para = tree
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?;
+    let items = para.try_get_key(b"/K")?;
+    let first = items.try_get_array_item(0)?;
+    let middle = items.try_get_array_item(1)?;
+    assert!(
+        first
+            .try_get_key(b"/Pg")?
+            .is_same_object_as(&middle.try_get_key(b"/Pg")?)
+    );
+    assert_eq!(
+        first
+            .try_get_key(b"/Pg")?
+            .try_get_key(b"/StructParents")?
+            .try_get_int_value()?,
+        1
+    );
+    assert_eq!(
+        middle
+            .try_get_key(b"/Stm")?
+            .try_get_stream_dict()?
+            .try_get_key(b"/StructParents")?
+            .try_get_int_value()?,
+        0
+    );
+    assert_eq!(middle.try_get_key(b"/MCID")?.try_get_int_value()?, 0);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn unplaced_tagged_group_fails() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut page = doc.start_page(50., 50.).unwrap();
+    page.begin_group(Rect::new(0., 0., 50., 50.)).unwrap();
+    page.begin_tag(&root).unwrap();
+    page.end_mark().unwrap();
+    let _unused = page.end_group(Default::default()).unwrap();
+    assert!(page.finish().is_err());
+}

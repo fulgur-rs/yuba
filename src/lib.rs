@@ -1,4 +1,6 @@
 //! Streaming PDF generation for non-seekable output.
+mod attachment;
+pub use attachment::{AssociationKind, Attachment};
 mod color;
 pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;
@@ -75,6 +77,7 @@ pub struct Document<W: Write> {
     spots: std::collections::HashMap<String, (paint::Color, Ref)>,
     view: ViewerPreferences,
     labels: labels::Labels,
+    files: attachment::Files,
     tags: Option<Box<tagging::Structure>>,
     tree: Vec<page::Node>,
     open: bool,
@@ -114,6 +117,7 @@ impl<W: Write> Document<W> {
             spots: Default::default(),
             view: Default::default(),
             labels: Default::default(),
+            files: Default::default(),
             tags: None,
             tree: Vec::new(),
             open: false,
@@ -213,9 +217,11 @@ impl<W: Write> Document<W> {
             .transpose()?;
         let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
+        let files = self.files.finish(&mut self.writer)?;
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
+            files.write(&mut catalog);
             if let Some(id) = self.profiles.intent {
                 catalog
                     .insert(pdf_writer::Name(b"OutputIntents"))

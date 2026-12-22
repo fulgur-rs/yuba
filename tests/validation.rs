@@ -128,35 +128,15 @@ mod external {
                 language: Some("ja"),
                 ..Default::default()
             };
-            use pdf_writer::{Name, Str, TextStr, types::AssociationKind};
-            let attached = if archive == A4f {
-                let file = doc.reserve()?;
-                let spec = doc.reserve()?;
-                doc.object(file, |c| {
-                    c.embedded_file(file, b"crane").subtype(Name(b"text/plain"));
-                })?;
-                doc.object(spec, |c| {
-                    c.file_spec(spec)
-                        .path(Str(b"bird.txt"))
-                        .unic_file(TextStr("bird.txt"))
-                        .description(TextStr("Species"))
-                        .association_kind(AssociationKind::Data)
-                        .embedded_file_with_unicode(file);
-                })?;
-                Some(spec)
-            } else {
-                None
-            };
-            let (bytes, errors) = doc.finish_checked(&meta, Mode::Report, |catalog| {
-                if let Some(spec) = attached {
-                    catalog
-                        .names()
-                        .embedded_files()
-                        .names()
-                        .insert(Str(b"bird.txt"), spec);
-                    catalog.insert(Name(b"AF")).array().item(spec);
-                }
-            })?;
+            if matches!(archive, A3a | A3b | A3u | A4f) {
+                let mut file = yuba::Attachment::new("bird.txt");
+                file.description = Some("Species");
+                file.mime_type = Some("text/plain");
+                file.relationship = Some(yuba::AssociationKind::Data);
+                file.modified = meta.created;
+                doc.attach(file, b"crane")?;
+            }
+            let (bytes, errors) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
             failures.extend(errors);
             let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("validated.pdf");
             std::fs::write(&path, &bytes)?;

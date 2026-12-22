@@ -154,6 +154,10 @@ pdfinfo -struct-text target/tagged.pdf
 
 `finish_with_metadata` は確定ページ数を使い、文書情報辞書と任意の XMP を末尾に直接書き込みます。PDF 2.0 のタイトルや著者は XMP にのみ出力します。日時の省略部分は年初・月初・午前 0 時で補い、UTC として扱います。
 
+## 添付ファイル
+
+`doc.attach(yuba::Attachment::new("data.csv"), csv_bytes)?` はバイト列を借用して、その場でファイルを埋め込みます。ファイル名は重複やパス区切りを含まない名前を指定します。日本語名には PDF 1.7 以上を使用してください。圧縮、MIME タイプ、説明、更新日時を指定でき、`relationship` を設定すると文書の関連ファイルにも登録します。PDF 1.7 で関連ファイルを使う場合は PDF/A-3 を対象としてください。添付を使う場合はカタログの `Names` と `AF` を手動で追加しないでください。
+
 ## PDF/A と PDF/UA の検証付き出力
 
 `Document::new_checked` に `validation::Targets` と信頼できる `Verifier` を渡し、`finish_checked` で完了します。PDF/A-1a・1b、2a・2b・2u、3a・3b・3u、4・4e・4f と PDF/UA-1 を指定できます。PDF/A-2・3 は PDF/UA-1 と組み合わせられます。本文は随時出力し、全プロファイルの検証に合格した場合に限って末尾の XMP に適合宣言を含めます。読み順や代替テキストの内容は人による確認が必要です。

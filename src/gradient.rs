@@ -72,6 +72,33 @@ impl<W: Write> Document<W> {
         self.register_shading(periods.shape, stops, Some(periods))
     }
 
+    /// Repeat the stops over a subinterval of the gradient's parameter space.
+    ///
+    /// The full axis, radius change or sweep turn spans `0..1`. For example,
+    /// `-0.125..0.375` starts one eighth before the origin and repeats twice.
+    /// The geometry stays fixed, with endpoint colors extended beyond its
+    /// bounds. The PDF calculator function stores only one period.
+    pub fn register_repeating_gradient(
+        &mut self,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        let start = f64::from(interval.start);
+        let period = f64::from(interval.end) - start;
+        let span = period.recip() as f32;
+        if !period.is_finite() || !span.is_finite() || span <= 0. {
+            return Err(invalid("invalid gradient interval"));
+        }
+        let periods = spread::Periods {
+            shape,
+            start: (-start / period).rem_euclid(1.) as f32,
+            span,
+            reflect: false,
+        };
+        self.register_shading(shape, stops, Some(periods))
+    }
+
     fn register_shading(
         &mut self,
         shape: Gradient,
@@ -128,6 +155,7 @@ impl<W: Write> Document<W> {
         let kind = match shape {
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
+            Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
             Gradient::Sweep([x, y, start]) => {
                 let data = sweep_mesh(start, stops);
                 let id = self.reserve()?;
@@ -159,14 +187,22 @@ impl<W: Write> Document<W> {
                 return Ok(key);
             }
         };
+        let center = match shape {
+            Gradient::Sweep([x, y, _]) => Some([x, y]),
+            _ => None,
+        };
+        const SQUARE: [f32; 4] = [-1., 1., -1., 1.];
         let function = if let Some(p) = periods {
             let code = p.function(stops)?;
             let id = self.reserve()?;
             self.object(id, |chunk| {
-                chunk
-                    .post_script_function(id, &code)
-                    .domain([0., 1.])
-                    .range((0..count).flat_map(|_| [0., 1.]));
+                let mut f = chunk.post_script_function(id, &code);
+                if center.is_some() {
+                    f.domain(SQUARE);
+                } else {
+                    f.domain([0., 1.]);
+                }
+                f.range((0..count).flat_map(|_| [0., 1.]));
             })?;
             id
         } else {
@@ -202,11 +238,12 @@ impl<W: Write> Document<W> {
         let id = self.reserve()?;
         self.object(id, |chunk| {
             let mut shading = chunk.function_shading(id);
-            shading
-                .shading_type(kind)
-                .coords(coords.iter().copied())
-                .function(function)
-                .extend([true, true]);
+            shading.shading_type(kind).function(function);
+            if center.is_some() {
+                shading.domain(SQUARE);
+            } else {
+                shading.coords(coords.iter().copied()).extend([true, true]);
+            }
             match count {
                 1 => shading.color_space().device_gray(),
                 3 => shading.color_space().device_rgb(),
@@ -217,7 +254,7 @@ impl<W: Write> Document<W> {
             key,
             Shading {
                 id,
-                center: None,
+                center,
                 last_pattern: None,
             },
         );

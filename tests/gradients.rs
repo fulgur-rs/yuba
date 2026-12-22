@@ -302,3 +302,101 @@ fn invalid_periods_do_not_allocate_objects() -> std::io::Result<()> {
     assert_eq!(doc.stats().objects, before);
     Ok(())
 }
+
+fn periodic_sweep_pdf() -> std::io::Result<Vec<u8>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))];
+    let shape = Gradient::Sweep([100., 100., -270.]);
+    let objects = doc.stats().objects;
+    for range in [
+        0.5..0.5,
+        1.0..0.0,
+        0.0..f32::INFINITY,
+        0.0..f32::from_bits(1),
+    ] {
+        assert!(
+            doc.register_repeating_gradient(shape, range, &stops)
+                .is_err()
+        );
+    }
+    assert_eq!(doc.stats().objects, objects);
+    let id = doc.register_repeating_gradient(shape, 0.125..0.625, &stops)?;
+    assert_eq!(
+        id,
+        doc.register_repeating_gradient(shape, 0.125..0.625, &stops)?
+    );
+    let mut page = doc.start_page(200., 200.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 200., 200.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn periodic_sweep_is_independent_of_repeat_count() -> std::io::Result<()> {
+    let bytes = periodic_sweep_pdf()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/ShadingType 1")
+            .count(),
+        1
+    );
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let dense = doc.register_repeating_gradient(Gradient::Sweep([0.; 3]), 0.0..0.000001, &stops)?;
+    assert_ne!(
+        dense,
+        doc.register_gradient(Gradient::Sweep([0.; 3]), &stops)?
+    );
+    assert!(doc.stats().bytes_written < 4096);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn periodic_sweep_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        periodic_sweep_pdf()?,
+        200,
+        200,
+        &[
+            (180, 100, [191, 0, 64]),
+            (100, 20, [64, 0, 191]),
+            (20, 100, [191, 0, 64]),
+            (100, 180, [64, 0, 191]),
+        ],
+        10,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn periodic_interval_preserves_negative_phase() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))];
+    let mut ids = Vec::new();
+    for shape in [
+        Gradient::Linear([0., 0., 200., 0.]),
+        Gradient::Radial([100., 50., 0., 100., 50., 200.]),
+    ] {
+        ids.push(doc.register_repeating_gradient(shape, -0.125..0.375, &stops)?);
+    }
+    let mut page = doc.start_page(200., 200.)?;
+    for (y, id) in [100., 0.].into_iter().zip(ids) {
+        let path = PathBuilder::from_rect(Rect::from_xywh(0., y, 200., 100.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        200,
+        &[
+            (25, 50, [128, 0, 128]),
+            (125, 50, [128, 0, 128]),
+            (100, 150, [191, 0, 64]),
+            (150, 150, [64, 0, 191]),
+        ],
+        8,
+    )
+}

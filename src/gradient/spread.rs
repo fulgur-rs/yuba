@@ -91,7 +91,17 @@ impl Periods {
 
     pub fn function(&self, stops: &[(f32, Color)]) -> Result<Vec<u8>> {
         let mut code = Vec::new();
-        write!(code, "{{ {} mul {} add ", self.span, self.start)?;
+        code.extend_from_slice(b"{ ");
+        if let Gradient::Sweep([_, _, angle]) = self.shape {
+            // Convert (x, y) to turns. atan consumes y before x and is
+            // undefined at the origin, where we choose the starting ray.
+            let angle = angle.rem_euclid(360.);
+            write!(
+                code,
+                "2 copy abs exch abs add 0 eq {{ pop pop 0 }} {{ exch atan {angle} sub dup 0 lt {{ 360 add }} if 360 div }} ifelse "
+            )?;
+        }
+        write!(code, "{} mul {} add ", self.span, self.start)?;
         if self.reflect {
             // Triangle wave, including negative coordinates. No conversion
             // to an integer or modulo operation with a signed remainder.

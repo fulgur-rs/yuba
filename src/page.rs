@@ -438,21 +438,41 @@ impl<W: Write> Document<W> {
         &mut self,
         build: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
+        self.write_page_inner(false, build).map(|(id, _)| id)
+    }
+    /// Write an externally drawn page with a deferred annotation array.
+    /// Omit Annots from the callback and call finish_annotations later.
+    pub fn write_page_deferred(
+        &mut self,
+        build: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
+    ) -> Result<(Ref, crate::DeferredAnnotations)> {
+        let (id, annotations) = self.write_page_inner(true, build)?;
+        Ok((id, annotations.unwrap()))
+    }
+    fn write_page_inner(
+        &mut self,
+        defer: bool,
+        build: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
+    ) -> Result<(Ref, Option<crate::DeferredAnnotations>)> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
         self.open = true;
         let id = self.writer.reserve()?;
+        let annotations = defer.then(|| self.annotation_list(id)).transpose()?;
         let parent = add(&mut self.writer, &mut self.tree, 0, id, 1)?;
         self.writer.object(id, |c| {
             let mut page = c.page(id);
             page.parent(parent);
+            if let Some(list) = &annotations {
+                page.pair(Name(b"Annots"), list.array);
+            }
             build(&mut page);
         })?;
         self.writer.drain()?;
         self.pages += 1;
         self.open = false;
-        Ok(id)
+        Ok((id, annotations))
     }
 }
 

@@ -361,10 +361,12 @@ pub(crate) struct Marks {
     parents: Vec<Option<Ref>>,
     remaining: usize,
     annotations: Vec<Ref>,
+    deferred: Option<Ref>,
 }
 pub(crate) struct PageEntries {
     key: Option<i32>,
     annotations: Vec<Ref>,
+    deferred: Option<Ref>,
     tabs: bool,
 }
 impl PageEntries {
@@ -377,6 +379,8 @@ impl PageEntries {
         }
         if !self.annotations.is_empty() {
             page.annotations(self.annotations);
+        } else if let Some(id) = self.deferred {
+            page.pair(Name(b"Annots"), id);
         }
     }
 }
@@ -427,6 +431,7 @@ impl Marks {
             PageEntries {
                 key,
                 annotations: self.annotations,
+                deferred: self.deferred,
                 tabs,
             },
         ))
@@ -535,24 +540,111 @@ impl<W: Write> Page<'_, W> {
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
         self.check_mark()?;
-        self.doc.check_tag(tag)?;
         let marks = &mut self.drawing.marks;
-        let w = &mut self.doc.writer;
-        let page = marks.page(w)?;
-        let tree = self.doc.tags.as_mut().unwrap();
-        let key = tree.index(w, tag.id)?;
-        let object = w.reserve()?;
-        w.object(object, |c| {
+        if marks.deferred.is_some() {
+            return Err(invalid("annotations already deferred"));
+        }
+        let page = marks.page(&mut self.doc.writer)?;
+        let object = self.doc.emit_annotation(page, Some(tag), write)?;
+        marks.annotations.push(object);
+        Ok(object)
+    }
+
+    /// Reserve the page's annotation array. Resolve links and their optional
+    /// structural parents after the page has been emitted. This cannot be mixed
+    /// with tagged_annotation or an Annots entry in the page callback.
+    pub fn defer_annotations(&mut self) -> Result<DeferredAnnotations> {
+        self.check_mark()?;
+        let marks = &mut self.drawing.marks;
+        if marks.deferred.is_some() || !marks.annotations.is_empty() {
+            return Err(invalid("annotations already present"));
+        }
+        let page = marks.page(&mut self.doc.writer)?;
+        let list = self.doc.annotation_list(page)?;
+        marks.deferred = Some(list.array);
+        Ok(list)
+    }
+}
+
+/// An unfinished annotation array for one page. Each annotation is emitted
+/// immediately when added. Only the object references wait for the array.
+#[must_use = "call Document::finish_annotations even if there are no resolved links"]
+pub struct DeferredAnnotations {
+    owner: Arc<()>,
+    page: Ref,
+    pub(crate) array: Ref,
+    objects: Vec<Ref>,
+}
+
+impl<W: Write> Document<W> {
+    pub(crate) fn annotation_list(&mut self, page: Ref) -> Result<DeferredAnnotations> {
+        Ok(DeferredAnnotations {
+            owner: self.owner.clone(),
+            page,
+            array: self.writer.reserve()?,
+            objects: Vec::new(),
+        })
+    }
+    fn emit_annotation(
+        &mut self,
+        page: Ref,
+        tag: Option<&TagId>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        let parent = if let Some(tag) = tag {
+            self.check_tag(tag)?;
+            Some(
+                self.tags
+                    .as_mut()
+                    .unwrap()
+                    .index(&mut self.writer, tag.id)?,
+            )
+        } else {
+            None
+        };
+        let object = self.writer.reserve()?;
+        self.writer.object(object, |c| {
             let mut a = c.annotation(object);
-            a.page(page).struct_parent(key);
+            a.page(page);
+            if let Some(key) = parent {
+                a.struct_parent(key);
+            }
             write(&mut a);
         })?;
-        marks.annotations.push(object);
-        tree.open
-            .get_mut(&tag.id)
-            .unwrap()
-            .children
-            .push(Child::Object { page, object });
+        if let Some(tag) = tag {
+            self.tags
+                .as_mut()
+                .unwrap()
+                .open
+                .get_mut(&tag.id)
+                .unwrap()
+                .children
+                .push(Child::Object { page, object });
+        }
         Ok(object)
+    }
+    /// Append an annotation after page delivery. The callback writes the
+    /// subtype and bounds and any other entries except Type, P and StructParent.
+    pub fn add_annotation(
+        &mut self,
+        list: &mut DeferredAnnotations,
+        tag: Option<&TagId>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &list.owner) {
+            return Err(invalid("foreign annotation array"));
+        }
+        let object = self.emit_annotation(list.page, tag, write)?;
+        list.objects.push(object);
+        Ok(object)
+    }
+    /// Write the array even if no destinations resolved.
+    pub fn finish_annotations(&mut self, list: DeferredAnnotations) -> Result<()> {
+        if !Arc::ptr_eq(&self.owner, &list.owner) {
+            return Err(invalid("foreign annotation array"));
+        }
+        self.writer.object(list.array, |c| {
+            c.indirect(list.array).array().items(list.objects);
+        })
     }
 }

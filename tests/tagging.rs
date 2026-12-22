@@ -377,3 +377,81 @@ fn unresolved_and_foreign_marks_fail() {
     a.finish().unwrap();
     assert!(b.finish().is_err());
 }
+
+#[test]
+fn annotation_destination_and_structure_can_follow_the_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let mut links = page.defer_annotations()?;
+    assert!(page.defer_annotations().is_err());
+    let text = page.begin_deferred_tag()?;
+    page.content().rect(10., 20., 30., 10.).stroke();
+    page.end_mark()?;
+    page.finish()?;
+    let (target, empty) = doc.write_page_deferred(|p| {
+        p.media_box(Rect::new(0., 0., 100., 100.));
+        p.resources();
+    })?;
+    doc.finish_annotations(empty)?;
+    let link = doc.tag(Some(&root), Tag::new(Role::Link))?;
+    doc.attach_tag(&link, &text)?;
+    let mut other = Document::new(Vec::new())?;
+    assert!(
+        other
+            .add_annotation(&mut links, None, |_| panic!())
+            .is_err()
+    );
+    doc.add_annotation(&mut links, Some(&link), |a| {
+        a.subtype(AnnotationType::Link)
+            .rect(Rect::new(10., 20., 40., 30.));
+        a.action()
+            .action_type(pdf_writer::types::ActionType::GoTo)
+            .destination()
+            .page(target)
+            .fit();
+    })?;
+    doc.finish_annotations(links)?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let catalog = pdf.root_handle()?;
+    let pages = catalog.try_get_key(b"/Pages")?.try_get_key(b"/Kids")?;
+    let first = pages.try_get_array_item(0)?;
+    let second = pages.try_get_array_item(1)?;
+    let annotation = first.try_get_key(b"/Annots")?.try_get_array_item(0)?;
+    assert!(annotation.try_get_key(b"/P")?.is_same_object_as(&first));
+    assert!(
+        annotation
+            .try_get_key(b"/A")?
+            .try_get_key(b"/D")?
+            .try_get_array_item(0)?
+            .is_same_object_as(&second)
+    );
+    let link = catalog
+        .try_get_key(b"/StructTreeRoot")?
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?;
+    let object = link
+        .try_get_key(b"/K")?
+        .try_get_array_item(1)?
+        .try_get_key(b"/Obj")?;
+    assert!(object.is_same_object_as(&annotation));
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn unfinished_annotation_arrays_are_not_silently_dropped() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let mut p = doc.start_page(60., 60.).unwrap();
+    let _pending = p.defer_annotations().unwrap();
+    p.finish().unwrap();
+    assert!(doc.finish().is_err());
+}

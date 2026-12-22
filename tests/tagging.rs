@@ -287,3 +287,93 @@ fn conflicting_custom_role_and_artifact_versions() {
         doc.finish().unwrap();
     }
 }
+
+#[test]
+fn deferred_marks_preserve_reading_order_and_release_page_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut spans = Vec::new();
+    for _ in 0..34 {
+        let mut page = doc.start_page(120., 120.)?;
+        let end = page.begin_deferred_tag()?;
+        page.content().rect(20., 30., 60., 5.).stroke();
+        page.end_mark()?;
+        page.begin_tag(&root)?;
+        page.content().rect(20., 50., 60., 5.).stroke();
+        page.end_mark()?;
+        let start = page.begin_deferred_tag()?;
+        page.content().rect(20., 90., 60., 5.).stroke();
+        page.end_mark()?;
+        page.finish()?;
+        spans.push((start, end));
+    }
+    assert_eq!(doc.stats().pending_tag_pages, 34);
+    let p = doc.tag(Some(&root), Tag::new(Role::P))?;
+    for (i, (start, end)) in spans.into_iter().rev().enumerate() {
+        doc.attach_tag(&p, &start)?;
+        assert!(doc.attach_tag(&p, &start).is_err());
+        assert_eq!(doc.stats().pending_tag_pages, 34 - i);
+        doc.attach_tag(&p, &end)?;
+        assert!(doc.attach_tag(&p, &end).is_err());
+        assert_eq!(doc.stats().pending_tag_pages, 33 - i);
+    }
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let root = tree.try_get_key(b"/K")?;
+    let para = root.try_get_key(b"/K")?.try_get_array_item(34)?;
+    let items = para.try_get_key(b"/K")?;
+    for i in 0..68 {
+        let mcr = items.try_get_array_item(i)?;
+        assert_eq!(
+            mcr.try_get_key(b"/MCID")?.try_get_int_value()?,
+            if i % 2 == 0 { 2 } else { 0 }
+        );
+        assert_eq!(
+            mcr.try_get_key(b"/Pg")?
+                .try_get_key(b"/StructParents")?
+                .try_get_int_value()?,
+            33 - i / 2
+        );
+    }
+    let parents = tree
+        .try_get_key(b"/ParentTree")?
+        .try_get_key(b"/Kids")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/Nums")?
+        .try_get_array_item(1)?;
+    for (i, element) in [&para, &root, &para].iter().enumerate() {
+        assert!(
+            parents
+                .try_get_array_item(i as i64)?
+                .is_same_object_as(element)
+        );
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn unresolved_and_foreign_marks_fail() {
+    let make = || {
+        let mut doc = Document::new(Vec::new()).unwrap();
+        let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+        let mut page = doc.start_page(20., 20.).unwrap();
+        let mark = page.begin_deferred_tag().unwrap();
+        page.end_mark().unwrap();
+        page.finish().unwrap();
+        (doc, root, mark)
+    };
+    let (mut a, root, mark) = make();
+    let (b, _, foreign) = make();
+    assert!(a.attach_tag(&root, &foreign).is_err());
+    a.attach_tag(&root, &mark).unwrap();
+    a.finish().unwrap();
+    assert!(b.finish().is_err());
+}

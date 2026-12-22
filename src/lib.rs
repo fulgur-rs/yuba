@@ -9,7 +9,7 @@ mod labels;
 mod number_tree;
 mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
-pub use tagging::{ArtifactType, ListNumbering, Role, TableHeaderScope, Tag, TagId};
+pub use tagging::{ArtifactType, ContentId, ListNumbering, Role, TableHeaderScope, Tag, TagId};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
@@ -53,6 +53,8 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
+    /// Completed pages awaiting logical ownership of one or more marked sequences.
+    pub pending_tag_pages: usize,
 }
 
 /// A forward-only PDF. Call finish explicitly to emit the index and trailer.
@@ -148,6 +150,10 @@ impl<W: Write> Document<W> {
             index_bytes: self.index_bytes(),
             fonts: self.fonts.len(),
             images: self.images.len(),
+            pending_tag_pages: self
+                .tags
+                .as_deref()
+                .map_or(0, tagging::Structure::pending_count),
             open_tags: self
                 .tags
                 .as_deref()

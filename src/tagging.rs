@@ -23,6 +23,33 @@ pub struct TagId {
     id: Ref,
 }
 
+/// A marked sequence whose position in reading order is still unknown.
+/// Attach once after finishing the page, before finishing the document.
+#[derive(Debug, Clone)]
+#[must_use = "deferred content must be attached to a structure element"]
+pub struct ContentId {
+    owner: Arc<()>,
+    page: Ref,
+    mcid: i32,
+}
+
+struct PendingPage {
+    array: Ref,
+    parents: Vec<Option<Ref>>,
+    remaining: usize,
+}
+impl PendingPage {
+    fn write(self, w: &mut Writer<impl Write>) -> Result<()> {
+        w.object(self.array, |c| {
+            c.indirect(self.array).array().items(
+                self.parents
+                    .into_iter()
+                    .map(|id| id.expect("all parents assigned")),
+            );
+        })
+    }
+}
+
 /// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
 #[derive(Debug, Clone)]
 pub struct Tag {
@@ -159,11 +186,15 @@ pub(crate) struct Structure {
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
     parents: NumberTree,
+    pending: BTreeMap<Ref, PendingPage>,
     next: i32,
 }
 impl Structure {
     pub(crate) fn open_count(&self) -> usize {
         self.open.len()
+    }
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
     }
     fn index(&mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<i32> {
         let key = self.next;
@@ -175,6 +206,9 @@ impl Structure {
         Ok(key)
     }
     pub(crate) fn finish(self, w: &mut Writer<impl Write>) -> Result<Ref> {
+        if !self.pending.is_empty() {
+            return Err(invalid("unattached marked content"));
+        }
         for (id, element) in self.open {
             element.write(w, id)?;
         }
@@ -250,6 +284,7 @@ impl<W: Write> Document<W> {
                 open: Default::default(),
                 roles: Default::default(),
                 parents: Default::default(),
+                pending: Default::default(),
                 next: 0,
             }));
             (document, root)
@@ -271,6 +306,40 @@ impl<W: Write> Document<W> {
             id,
         })
     }
+    /// Insert previously emitted content at this position in the logical
+    /// element. Once all assignments on a page are known, its reverse index
+    /// is emitted immediately, even if earlier pages are still unresolved.
+    pub fn attach_tag(&mut self, tag: &TagId, content: &ContentId) -> Result<()> {
+        self.check_tag(tag)?;
+        if !Arc::ptr_eq(&self.owner, &content.owner) {
+            return Err(invalid("foreign marked content"));
+        }
+        let tree = self.tags.as_mut().unwrap();
+        let page = content.page;
+        let mcid = content.mcid;
+        let pending = tree
+            .pending
+            .get_mut(&page)
+            .ok_or_else(|| invalid("no pending marks for page"))?;
+        let parent = &mut pending.parents[mcid as usize];
+        if parent.is_some() {
+            return Err(invalid("marked content already attached"));
+        }
+        *parent = Some(tag.id);
+        pending.remaining -= 1;
+        tree.open
+            .get_mut(&tag.id)
+            .unwrap()
+            .children
+            .push(Child::Content { page, mcid });
+        if pending.remaining == 0 {
+            tree.pending
+                .remove(&page)
+                .unwrap()
+                .write(&mut self.writer)?;
+        }
+        Ok(())
+    }
     /// Emit this element now and release its metadata. Existing children may
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
@@ -289,7 +358,8 @@ impl<W: Write> Document<W> {
 pub(crate) struct Marks {
     active: bool,
     page: Option<Ref>,
-    parents: Vec<Ref>,
+    parents: Vec<Option<Ref>>,
+    remaining: usize,
     annotations: Vec<Ref>,
 }
 pub(crate) struct PageEntries {
@@ -339,10 +409,18 @@ impl Marks {
             None
         } else {
             let id = w.reserve()?;
-            w.object(id, |c| {
-                c.indirect(id).array().items(self.parents);
-            })?;
-            Some(tree.unwrap().index(w, id)?)
+            let tree = tree.unwrap();
+            let pending = PendingPage {
+                array: id,
+                parents: self.parents,
+                remaining: self.remaining,
+            };
+            if pending.remaining == 0 {
+                pending.write(w)?;
+            } else {
+                tree.pending.insert(page, pending);
+            }
+            Some(tree.index(w, id)?)
         };
         Ok((
             page,
@@ -388,7 +466,7 @@ impl<W: Write> Page<'_, W> {
             .get_mut(&tag.id)
             .unwrap();
         node.children.push(Child::Content { page, mcid });
-        marks.parents.push(tag.id);
+        marks.parents.push(Some(tag.id));
         self.drawing
             .content
             .begin_marked_content_with_properties(node.tag.name())
@@ -396,6 +474,31 @@ impl<W: Write> Page<'_, W> {
             .identify(mcid);
         marks.active = true;
         Ok(())
+    }
+    /// Begin a Span before its logical parent is known. Create the document
+    /// root first. End this sequence with end_mark, then use Document::attach_tag
+    /// after page completion. Only the per-page parent references are deferred.
+    pub fn begin_deferred_tag(&mut self) -> Result<ContentId> {
+        self.check_mark()?;
+        if self.doc.tags.is_none() {
+            return Err(invalid("missing structure root"));
+        }
+        let marks = &mut self.drawing.marks;
+        let mcid = i32::try_from(marks.parents.len()).map_err(|_| invalid("MCID overflow"))?;
+        let page = marks.page(&mut self.doc.writer)?;
+        marks.parents.push(None);
+        marks.remaining += 1;
+        self.drawing
+            .content
+            .begin_marked_content_with_properties(Name(b"Span"))
+            .properties()
+            .identify(mcid);
+        marks.active = true;
+        Ok(ContentId {
+            owner: self.doc.owner.clone(),
+            page,
+            mcid,
+        })
     }
     /// Mark a decoration or repeated item without allocating a structure entry.
     pub fn begin_artifact(&mut self, kind: ArtifactType) -> Result<()> {

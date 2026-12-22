@@ -303,10 +303,10 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
         .register_font(std::sync::Arc::new(std::fs::read(path).unwrap()), 0, &[])
         .unwrap();
     let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
-    let p = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    let mut marks = Vec::new();
     for line in ["日の出", "鶴の群れ"] {
         let mut page = doc.start_page(200., 100.).unwrap();
-        page.begin_tag(&p).unwrap();
+        marks.push(page.begin_deferred_tag().unwrap());
         page.draw_text(font, 15., [20., 60.], line).unwrap();
         page.end_mark().unwrap();
         page.begin_artifact(ArtifactType::Pagination).unwrap();
@@ -317,6 +317,10 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
         let prefix = String::from_utf8_lossy(&bytes);
         assert!(prefix.contains("/MCID 0") && prefix.contains(" Tj"));
         assert!(!prefix.contains("/StructTreeRoot") && !prefix.contains("%%EOF"));
+    }
+    let p = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    for mark in marks.iter().rev() {
+        doc.attach_tag(&p, mark).unwrap();
     }
     drop(doc.finish().unwrap());
     let bytes = Rc::try_unwrap(data).unwrap().into_inner();
@@ -336,6 +340,10 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         text.contains("日の出") && text.contains("鶴の群れ") && !text.contains("装飾"),
+        "{text}"
+    );
+    assert!(
+        text.find("鶴の群れ").unwrap() < text.find("日の出").unwrap(),
         "{text}"
     );
     assert_eq!(text.matches("P (block)").count(), 1);

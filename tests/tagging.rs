@@ -1,0 +1,218 @@
+use pdf_writer::{Rect, TextStr, types::AnnotationType};
+use yuba::{ArtifactType, Document, Role, Tag};
+
+fn sample() -> Vec<u8> {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let head = doc.tag(Some(&root), Tag::new(Role::H1)).unwrap();
+    let mut section = Tag::new(Role::P);
+    section.language = Some("ja".into());
+    section.custom = Some("Intro".into());
+    section.actual_text = Some("序文".into());
+    let para = doc.tag(Some(&root), section).unwrap();
+    let mut figure = Tag::new(Role::Figure);
+    figure.alt = Some("blue sky".into());
+    let fig = doc.tag(Some(&root), figure).unwrap();
+    let mut page = doc.start_page(120., 120.).unwrap();
+    page.begin_artifact(ArtifactType::Layout).unwrap();
+    page.content().rect(0., 0., 120., 120.).stroke();
+    page.end_mark().unwrap();
+    page.begin_tag(&para).unwrap();
+    page.content().rect(10., 50., 30., 8.).fill_nonzero();
+    page.flush_content().unwrap();
+    page.end_mark().unwrap();
+    page.begin_tag(&head).unwrap();
+    page.content().rect(10., 90., 90., 14.).fill_nonzero();
+    page.end_mark().unwrap();
+    page.finish().unwrap();
+    doc.close_tag(&head).unwrap();
+    let mut page = doc.start_page(120., 120.).unwrap();
+    page.begin_tag(&para).unwrap();
+    page.content().rect(10., 90., 90., 8.).fill_nonzero();
+    page.end_mark().unwrap();
+    let link = page.tag(&para, Tag::new(Role::Link)).unwrap();
+    page.begin_tag(&link).unwrap();
+    page.content().rect(10., 70., 70., 4.).fill_nonzero();
+    page.end_mark().unwrap();
+    page.tagged_annotation(&link, |a| {
+        a.subtype(AnnotationType::Link)
+            .rect(Rect::new(10., 70., 80., 74.))
+            .contents(TextStr("More"));
+        a.action()
+            .action_type(pdf_writer::types::ActionType::Uri)
+            .uri(pdf_writer::Str(b"https://example.org"));
+    })
+    .unwrap();
+    page.begin_tag(&fig).unwrap();
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(10., 10., 100., 50.)
+        .fill_nonzero();
+    page.end_mark().unwrap();
+    page.finish().unwrap();
+    doc.finish().unwrap()
+}
+
+#[test]
+fn structure_and_reverse_links() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = sample();
+    let s = String::from_utf8_lossy(&bytes);
+    assert!(s.contains("/Artifact") && s.contains("/Layout"));
+    assert_eq!(s.matches("/MCID 0").count(), 4);
+    assert!(s.contains("/Alt (blue sky)") && s.contains("/ActualText"));
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let root = pdf.root_handle()?;
+    let tree = root.try_get_key(b"/StructTreeRoot")?;
+    let kids = tree.try_get_key(b"/K")?.try_get_key(b"/K")?;
+    let head = kids.try_get_array_item(0)?;
+    let para = kids.try_get_array_item(1)?;
+    assert_eq!(head.try_get_key(b"/S")?.try_get_name()?, b"/H1");
+    assert_eq!(para.try_get_key(b"/S")?.try_get_name()?, b"/Yuba.Intro");
+    assert_eq!(
+        tree.try_get_key(b"/RoleMap")?
+            .try_get_key(b"/Yuba.Intro")?
+            .try_get_name()?,
+        b"/P"
+    );
+    let items = para.try_get_key(b"/K")?;
+    let link = items.try_get_array_item(2)?;
+    let nums = tree.try_get_key(b"/ParentTree")?.try_get_key(b"/Nums")?;
+    for (i, key) in [(0, 0), (1, 2)] {
+        let mcr = items.try_get_array_item(i)?;
+        let page = mcr.try_get_key(b"/Pg")?;
+        assert_eq!(
+            page.try_get_key(b"/StructParents")?.try_get_int_value()?,
+            key
+        );
+        assert_eq!(mcr.try_get_key(b"/MCID")?.try_get_int_value()?, 0);
+        assert!(
+            nums.try_get_array_item(key * 2 + 1)?
+                .try_get_array_item(0)?
+                .is_same_object_as(&para)
+        );
+    }
+    assert!(
+        nums.try_get_array_item(1)?
+            .try_get_array_item(1)?
+            .is_same_object_as(&head)
+    );
+    assert!(nums.try_get_array_item(3)?.is_same_object_as(&link));
+    let objr = link.try_get_key(b"/K")?.try_get_array_item(1)?;
+    let annotation = objr.try_get_key(b"/Obj")?;
+    assert_eq!(
+        annotation
+            .try_get_key(b"/StructParent")?
+            .try_get_int_value()?,
+        1
+    );
+    assert!(
+        objr.try_get_key(b"/Pg")?
+            .try_get_key(b"/Annots")?
+            .try_get_array_item(0)?
+            .is_same_object_as(&annotation)
+    );
+    assert_eq!(
+        tree.try_get_key(b"/ParentTreeNextKey")?
+            .try_get_int_value()?,
+        3
+    );
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qpdf and Poppler"]
+fn external_structure() {
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("structure.pdf");
+    std::fs::write(&path, sample()).unwrap();
+    let q = std::process::Command::new("qpdf")
+        .args(["--suppress-recovery", "--check"])
+        .arg(&path)
+        .output();
+    let p = std::process::Command::new("pdfinfo")
+        .arg("-struct")
+        .arg(&path)
+        .output();
+    std::fs::remove_file(path).unwrap();
+    let q = q.unwrap();
+    let p = p.unwrap();
+    assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    assert!(
+        p.status.success() && p.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&p.stderr)
+    );
+    let s = String::from_utf8_lossy(&p.stdout);
+    assert!(
+        s.contains("Document") && s.contains("H1") && s.contains("Link") && s.contains("Figure"),
+        "{s}"
+    );
+}
+
+#[test]
+fn reject_invalid_handles_and_scopes() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let mut other = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let foreign = other.tag(None, Tag::new(Role::Document)).unwrap();
+    assert!(doc.tag(Some(&foreign), Tag::new(Role::P)).is_err());
+    let closed = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    doc.close_tag(&closed).unwrap();
+    let mut page = doc.start_page(20., 20.).unwrap();
+    assert!(page.begin_tag(&foreign).is_err());
+    assert!(page.begin_tag(&closed).is_err());
+    assert!(page.end_mark().is_err());
+    page.begin_tag(&root).unwrap();
+    assert!(page.begin_artifact(ArtifactType::Layout).is_err());
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+}
+
+#[test]
+fn incremental_structure_release() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    for _ in 0..1025 {
+        let mut p = doc.start_page(40., 40.)?;
+        let span = p.tag(&root, Tag::new(Role::P))?;
+        p.begin_tag(&span)?;
+        p.content().rect(5., 5., 20., 20.).stroke();
+        p.end_mark()?;
+        p.close_tag(&span)?;
+        p.finish()?;
+        assert_eq!(doc.stats().open_tags, 1);
+    }
+    doc.close_tag(&root)?;
+    assert_eq!(doc.stats().open_tags, 0);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let kids = tree.try_get_key(b"/K")?.try_get_key(b"/K")?;
+    for i in [0, 31, 32, 1023, 1024] {
+        let element = kids.try_get_array_item(i)?;
+        let node = tree
+            .try_get_key(b"/ParentTree")?
+            .try_get_key(b"/Kids")?
+            .try_get_array_item(i / 1024)?
+            .try_get_key(b"/Kids")?
+            .try_get_array_item(i % 1024 / 32)?;
+        let parent = node
+            .try_get_key(b"/Nums")?
+            .try_get_array_item(2 * (i % 32) + 1)?
+            .try_get_array_item(0)?;
+        assert!(parent.is_same_object_as(&element));
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}

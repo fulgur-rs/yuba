@@ -1,0 +1,400 @@
+//! Logical structure independent of the order in which pages are painted.
+use crate::{
+    Document, Page,
+    number_tree::NumberTree,
+    writer::{Writer, invalid},
+};
+pub use pdf_writer::types::{ArtifactType, StructRole as Role};
+use pdf_writer::{
+    Name, Ref, TextStr,
+    types::TabOrder,
+    writers::{Annotation, StructTreeRoot},
+};
+use std::{
+    collections::BTreeMap,
+    io::{Result, Write},
+    sync::Arc,
+};
+
+/// Document-local handle. Clones become unusable when the element is closed.
+#[derive(Clone, Debug)]
+pub struct TagId {
+    owner: Arc<()>,
+    id: Ref,
+}
+
+/// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
+#[derive(Debug, Clone)]
+pub struct Tag {
+    pub role: Role,
+    /// Local role name. Written as Yuba.<name> and mapped to the standard role.
+    pub custom: Option<String>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub alt: Option<String>,
+    pub actual_text: Option<String>,
+}
+impl Tag {
+    pub fn new(role: Role) -> Self {
+        Self {
+            role,
+            custom: None,
+            language: None,
+            title: None,
+            alt: None,
+            actual_text: None,
+        }
+    }
+    fn name(&self) -> Name<'_> {
+        self.custom
+            .as_ref()
+            .map_or_else(|| self.role.to_name(), |s| Name(s.as_bytes()))
+    }
+}
+
+enum Child {
+    Element(Ref),
+    Content { page: Ref, mcid: i32 },
+    Object { page: Ref, object: Ref },
+}
+struct Element {
+    parent: Ref,
+    tag: Tag,
+    children: Vec<Child>,
+}
+impl Element {
+    fn write(self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
+        w.object(id, |c| {
+            let mut node = c.struct_element(id);
+            node.parent(self.parent).custom_kind(self.tag.name());
+            if let Some(s) = &self.tag.language {
+                node.lang(TextStr(s));
+            }
+            if let Some(s) = &self.tag.title {
+                node.title(TextStr(s));
+            }
+            if let Some(s) = &self.tag.alt {
+                node.alt(TextStr(s));
+            }
+            if let Some(s) = &self.tag.actual_text {
+                node.actual_text(TextStr(s));
+            }
+            if !self.children.is_empty() {
+                let mut kids = node.children();
+                for child in self.children {
+                    match child {
+                        Child::Element(id) => {
+                            kids.struct_element(id);
+                        }
+                        Child::Content { page, mcid } => {
+                            kids.marked_content_ref().page(page).marked_content_id(mcid);
+                        }
+                        Child::Object { page, object } => {
+                            kids.object_ref().page(page).object(object);
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub(crate) struct Structure {
+    root: Ref,
+    document: Ref,
+    open: BTreeMap<Ref, Element>,
+    roles: BTreeMap<String, Role>,
+    parents: NumberTree,
+    next: i32,
+}
+impl Structure {
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.len()
+    }
+    fn index(&mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<i32> {
+        let key = self.next;
+        let next = key
+            .checked_add(1)
+            .ok_or_else(|| invalid("structure key overflow"))?;
+        self.parents.insert(w, key, id)?;
+        self.next = next;
+        Ok(key)
+    }
+    pub(crate) fn finish(self, w: &mut Writer<impl Write>) -> Result<Ref> {
+        for (id, element) in self.open {
+            element.write(w, id)?;
+        }
+        let parents = self.parents.finish(w)?;
+        w.object(self.root, |c| {
+            let mut tree = c.indirect(self.root).start::<StructTreeRoot>();
+            tree.child(self.document);
+            if let Some(id) = parents {
+                tree.pair(Name(b"ParentTree"), id);
+                tree.parent_tree_next_key(self.next);
+            }
+            if !self.roles.is_empty() {
+                let mut map = tree.role_map();
+                for (name, role) in self.roles {
+                    map.insert(Name(name.as_bytes()), role);
+                }
+            }
+        })?;
+        Ok(self.root)
+    }
+}
+
+impl<W: Write> Document<W> {
+    fn check_tag(&self, id: &TagId) -> Result<()> {
+        if !Arc::ptr_eq(&self.owner, &id.owner)
+            || !self
+                .tags
+                .as_ref()
+                .is_some_and(|s| s.open.contains_key(&id.id))
+        {
+            return Err(invalid("foreign or closed structure element"));
+        }
+        Ok(())
+    }
+    /// Create the single Document root with no parent, then add its descendants.
+    /// Child elements and marked sequences are appended in call order. Create
+    /// children in reading order even when their paint order differs.
+    pub fn tag(&mut self, parent: Option<&TagId>, mut tag: Tag) -> Result<TagId> {
+        if let Some(name) = tag.custom.as_mut() {
+            if name.is_empty() || name.contains('\0') {
+                return Err(invalid("invalid role name"));
+            }
+            name.insert_str(0, "Yuba.");
+            if self
+                .tags
+                .as_ref()
+                .and_then(|s| s.roles.get(name))
+                .is_some_and(|role| *role != tag.role)
+            {
+                return Err(invalid("conflicting role mapping"));
+            }
+        }
+        let (id, parent) = if let Some(parent) = parent {
+            self.check_tag(parent)?;
+            let id = self.writer.reserve()?;
+            let tree = self.tags.as_mut().unwrap();
+            tree.open
+                .get_mut(&parent.id)
+                .unwrap()
+                .children
+                .push(Child::Element(id));
+            (id, parent.id)
+        } else {
+            if tag.role != Role::Document || self.tags.is_some() {
+                return Err(invalid("expected one Document root"));
+            }
+            let root = self.writer.reserve()?;
+            let document = self.writer.reserve()?;
+            self.tags = Some(Box::new(Structure {
+                root,
+                document,
+                open: Default::default(),
+                roles: Default::default(),
+                parents: Default::default(),
+                next: 0,
+            }));
+            (document, root)
+        };
+        let tree = self.tags.as_mut().unwrap();
+        if let Some(name) = &tag.custom {
+            tree.roles.insert(name.clone(), tag.role);
+        }
+        tree.open.insert(
+            id,
+            Element {
+                parent,
+                tag,
+                children: Vec::new(),
+            },
+        );
+        Ok(TagId {
+            owner: self.owner.clone(),
+            id,
+        })
+    }
+    /// Emit this element now and release its metadata. Existing children may
+    /// still receive content. Document finalization closes all remaining tags.
+    pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
+        self.check_tag(tag)?;
+        self.tags
+            .as_mut()
+            .unwrap()
+            .open
+            .remove(&tag.id)
+            .unwrap()
+            .write(&mut self.writer, tag.id)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Marks {
+    active: bool,
+    page: Option<Ref>,
+    parents: Vec<Ref>,
+    annotations: Vec<Ref>,
+}
+pub(crate) struct PageEntries {
+    key: Option<i32>,
+    annotations: Vec<Ref>,
+    tabs: bool,
+}
+impl PageEntries {
+    pub(crate) fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
+        if let Some(key) = self.key {
+            page.struct_parents(key);
+        }
+        if self.tabs {
+            page.tab_order(TabOrder::StructureOrder);
+        }
+        if !self.annotations.is_empty() {
+            page.annotations(self.annotations);
+        }
+    }
+}
+impl Marks {
+    fn page(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
+        if let Some(id) = self.page {
+            return Ok(id);
+        }
+        let id = w.reserve()?;
+        self.page = Some(id);
+        Ok(id)
+    }
+    pub(crate) fn validate(&self, page: bool) -> Result<()> {
+        if self.active {
+            return Err(invalid("unclosed marked content"));
+        }
+        if !page && self.page.is_some() {
+            return Err(invalid("tagged content requires a page"));
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(
+        mut self,
+        w: &mut Writer<impl Write>,
+        tree: Option<&mut Structure>,
+    ) -> Result<(Ref, PageEntries)> {
+        let page = self.page(w)?;
+        let tabs = tree.is_some() && w.version >= (1, 5);
+        let key = if self.parents.is_empty() {
+            None
+        } else {
+            let id = w.reserve()?;
+            w.object(id, |c| {
+                c.indirect(id).array().items(self.parents);
+            })?;
+            Some(tree.unwrap().index(w, id)?)
+        };
+        Ok((
+            page,
+            PageEntries {
+                key,
+                annotations: self.annotations,
+                tabs,
+            },
+        ))
+    }
+}
+
+impl<W: Write> Page<'_, W> {
+    /// Append a logical child between marked sequences on a page.
+    pub fn tag(&mut self, parent: &TagId, tag: Tag) -> Result<TagId> {
+        self.check_mark()?;
+        self.doc.tag(Some(parent), tag)
+    }
+    /// Flush a completed element while the page is still open.
+    pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
+        self.check_mark()?;
+        self.doc.close_tag(tag)
+    }
+    fn check_mark(&self) -> Result<()> {
+        if self.nested || !self.parents.is_empty() || self.drawing.marks.active {
+            return Err(invalid("marked content requires a top-level page sequence"));
+        }
+        Ok(())
+    }
+    /// Start one page-local marked sequence. Reuse the same tag across pages.
+    pub fn begin_tag(&mut self, tag: &TagId) -> Result<()> {
+        self.check_mark()?;
+        self.doc.check_tag(tag)?;
+        let marks = &mut self.drawing.marks;
+        let mcid = i32::try_from(marks.parents.len()).map_err(|_| invalid("MCID overflow"))?;
+        let page = marks.page(&mut self.doc.writer)?;
+        let node = self
+            .doc
+            .tags
+            .as_mut()
+            .unwrap()
+            .open
+            .get_mut(&tag.id)
+            .unwrap();
+        node.children.push(Child::Content { page, mcid });
+        marks.parents.push(tag.id);
+        self.drawing
+            .content
+            .begin_marked_content_with_properties(node.tag.name())
+            .properties()
+            .identify(mcid);
+        marks.active = true;
+        Ok(())
+    }
+    /// Mark a decoration or repeated item without allocating a structure entry.
+    pub fn begin_artifact(&mut self, kind: ArtifactType) -> Result<()> {
+        self.check_mark()?;
+        if (kind == ArtifactType::Background && self.doc.version() < (1, 7))
+            || (kind == ArtifactType::Inline && self.doc.version() < (2, 0))
+        {
+            return Err(invalid("artifact type unavailable for this PDF version"));
+        }
+        self.drawing
+            .content
+            .begin_marked_content_with_properties(Name(b"Artifact"))
+            .properties()
+            .artifact()
+            .kind(kind);
+        self.drawing.marks.active = true;
+        Ok(())
+    }
+    /// End the current tagged sequence or artifact before finishing the page.
+    pub fn end_mark(&mut self) -> Result<()> {
+        if !self.drawing.marks.active {
+            return Err(invalid("no open marked content"));
+        }
+        self.drawing.content.end_marked_content();
+        self.drawing.marks.active = false;
+        Ok(())
+    }
+    /// Add an annotation with a reverse link to its element. The callback
+    /// supplies all entries except Type, P and StructParent. This method owns
+    /// the page Annots array, so do not repeat it in the page callback.
+    pub fn tagged_annotation(
+        &mut self,
+        tag: &TagId,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        self.check_mark()?;
+        self.doc.check_tag(tag)?;
+        let marks = &mut self.drawing.marks;
+        let w = &mut self.doc.writer;
+        let page = marks.page(w)?;
+        let tree = self.doc.tags.as_mut().unwrap();
+        let key = tree.index(w, tag.id)?;
+        let object = w.reserve()?;
+        w.object(object, |c| {
+            let mut a = c.annotation(object);
+            a.page(page).struct_parent(key);
+            write(&mut a);
+        })?;
+        marks.annotations.push(object);
+        tree.open
+            .get_mut(&tag.id)
+            .unwrap()
+            .children
+            .push(Child::Object { page, object });
+        Ok(object)
+    }
+}

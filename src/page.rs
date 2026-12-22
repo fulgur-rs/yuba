@@ -169,6 +169,7 @@ pub struct Page<'a, W: Write> {
 
 pub(crate) struct Drawing {
     pub(crate) scopes: usize,
+    pub(crate) marks: crate::tagging::Marks,
     settings: PageSettings,
     pub(crate) content: Content,
     streams: Vec<Ref>,
@@ -184,6 +185,7 @@ impl Drawing {
     fn new(settings: PageSettings) -> Self {
         Self {
             scopes: 0,
+            marks: Default::default(),
             settings,
             content: Content::new(),
             bitmap_fonts: Default::default(),
@@ -308,6 +310,9 @@ impl<'a, W: Write> Page<'a, W> {
         if !self.parents.is_empty() {
             return Err(invalid("unclosed group"));
         }
+        self.drawing
+            .marks
+            .validate(matches!(target, Target::Page))?;
         let doc = self.doc;
         let w = &mut doc.writer;
         if !matches!(target, Target::Page) && !self.drawing.streams.is_empty() {
@@ -390,7 +395,7 @@ impl<'a, W: Write> Page<'a, W> {
                 id
             }
             Target::Page => {
-                let id = w.reserve()?;
+                let (id, marks) = self.drawing.marks.finish(w, doc.tags.as_deref_mut())?;
                 let parent = add(w, &mut doc.tree, 0, id, 1)?;
                 let mut streams = self.drawing.streams;
                 let single = if streams.is_empty() {
@@ -404,6 +409,7 @@ impl<'a, W: Write> Page<'a, W> {
                 w.object(id, |c| {
                     let mut p = c.page(id);
                     p.parent(parent);
+                    marks.write(&mut p);
                     self.drawing.settings.write(&mut p);
                     if let Some(stream) = single {
                         p.contents(stream);

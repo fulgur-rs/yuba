@@ -6,7 +6,10 @@ pub use ::image::Limits as ImageLimits;
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{ImageId, PixelFormat};
 mod labels;
+mod number_tree;
+mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
+pub use tagging::{ArtifactType, Role, Tag, TagId};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
@@ -48,6 +51,8 @@ pub struct DocumentStats {
     pub images: usize,
     /// Distinct glyphs per registered face, excluding the implicit .notdef.
     pub glyphs: u64,
+    /// Logical elements whose attributes and child references are still live.
+    pub open_tags: usize,
 }
 
 /// A forward-only PDF. Call finish explicitly to emit the index and trailer.
@@ -56,6 +61,7 @@ pub struct Document<W: Write> {
     catalog: Ref,
     view: ViewerPreferences,
     labels: labels::Labels,
+    tags: Option<Box<tagging::Structure>>,
     tree: Vec<page::Node>,
     open: bool,
     pages: u32,
@@ -80,6 +86,7 @@ impl<W: Write> Document<W> {
             catalog,
             view: Default::default(),
             labels: Default::default(),
+            tags: None,
             tree: Vec::new(),
             open: false,
             pages: 0,
@@ -141,6 +148,10 @@ impl<W: Write> Document<W> {
             index_bytes: self.index_bytes(),
             fonts: self.fonts.len(),
             images: self.images.len(),
+            open_tags: self
+                .tags
+                .as_deref()
+                .map_or(0, tagging::Structure::open_count),
             glyphs: self.fonts.iter().map(font::Font::used_glyphs).sum(),
         }
     }
@@ -163,11 +174,19 @@ impl<W: Write> Document<W> {
         for font in self.fonts {
             font.embed(&mut self.writer)?;
         }
+        let structure = self
+            .tags
+            .map(|tags| tags.finish(&mut self.writer))
+            .transpose()?;
         let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
+            if let Some(id) = structure {
+                catalog.pair(pdf_writer::Name(b"StructTreeRoot"), id);
+                catalog.mark_info().marked(true);
+            }
             if let Some(id) = labels {
                 catalog.pair(pdf_writer::Name(b"PageLabels"), id);
             }

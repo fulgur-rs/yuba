@@ -1,5 +1,7 @@
 //! Streaming PDF generation for non-seekable output.
+mod font;
 mod page;
+pub use font::{FontData, FontId, Glyph};
 mod writer;
 pub use page::Page;
 use pdf_writer::{Ref, writers::Catalog};
@@ -12,6 +14,7 @@ pub struct Document<W: Write> {
     catalog: Ref,
     tree: Vec<page::Node>,
     open: bool,
+    fonts: Vec<font::Font>,
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
@@ -22,6 +25,7 @@ impl<W: Write> Document<W> {
             catalog,
             tree: Vec::new(),
             open: false,
+            fonts: Vec::new(),
         })
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.
@@ -38,6 +42,9 @@ impl<W: Write> Document<W> {
     pub fn finish(mut self) -> Result<W> {
         if self.open {
             return Err(invalid("unfinished page"));
+        }
+        for font in self.fonts {
+            font.embed(&mut self.writer)?;
         }
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
         self.writer.object(self.catalog, |c| {

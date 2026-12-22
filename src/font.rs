@@ -1,0 +1,233 @@
+//! The CID for a glyph is frozen at first use, before subsetting the font.
+use crate::{
+    Document, Page,
+    writer::{Writer, invalid},
+};
+use pdf_writer::{
+    Name, Rect, Ref, Str,
+    types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap},
+};
+use std::{
+    collections::BTreeMap,
+    io::{Result, Write},
+    sync::Arc,
+};
+use subsetter::GlyphRemapper;
+use ttf_parser::{Face, GlyphId, Tag};
+
+/// Shared, immutable OpenType bytes. Cloning the handle does not copy a collection.
+pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
+/// A handle local to the document that registered it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct FontId(pub(crate) usize);
+/// A shaped glyph positioned at an absolute baseline in PDF points.
+pub struct Glyph<'a> {
+    pub id: u16,
+    pub x: f32,
+    pub y: f32,
+    pub text: &'a str,
+}
+pub(crate) struct Font {
+    data: FontData,
+    index: u32,
+    axes: Vec<([u8; 4], f32)>,
+    count: u16,
+    pub key: String,
+    reference: Option<Ref>,
+    map: GlyphRemapper,
+    text: BTreeMap<u16, String>,
+}
+impl<W: Write> Document<W> {
+    pub fn register_font(
+        &mut self,
+        data: FontData,
+        index: u32,
+        axes: &[([u8; 4], f32)],
+    ) -> Result<FontId> {
+        if let Some(id) = self
+            .fonts
+            .iter()
+            .position(|f| Arc::ptr_eq(&f.data, &data) && f.index == index && f.axes == axes)
+        {
+            return Ok(FontId(id));
+        }
+        let face =
+            Face::parse(data.as_ref().as_ref(), index).map_err(|_| invalid("invalid font face"))?;
+        if face.permissions() == Some(ttf_parser::Permissions::Restricted)
+            || !face.is_subsetting_allowed()
+            || !face.is_outline_embedding_allowed()
+        {
+            return Err(invalid("font disallows outline subsetting"));
+        }
+        if axes.iter().any(|(_, v)| !v.is_finite()) {
+            return Err(invalid("invalid variation coordinate"));
+        }
+        let id = self.fonts.len();
+        let count = face.number_of_glyphs();
+        self.fonts.push(Font {
+            data,
+            index,
+            axes: axes.to_vec(),
+            count,
+            key: format!("F{id}"),
+            reference: None,
+            map: GlyphRemapper::new(),
+            text: BTreeMap::new(),
+        });
+        Ok(FontId(id))
+    }
+    pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {
+        Some(self.fonts.get(font.0)?.data.as_ref().as_ref())
+    }
+}
+impl<W: Write> Page<'_, W> {
+    pub fn draw_glyphs(&mut self, id: FontId, size: f32, glyphs: &[Glyph<'_>]) -> Result<()> {
+        let font = self
+            .doc
+            .fonts
+            .get_mut(id.0)
+            .ok_or_else(|| invalid("unknown font"))?;
+        if size <= 0.
+            || !size.is_finite()
+            || glyphs
+                .iter()
+                .any(|g| g.id >= font.count || !g.x.is_finite() || !g.y.is_finite())
+        {
+            return Err(invalid("invalid positioned glyph"));
+        }
+        if glyphs.is_empty() {
+            return Ok(());
+        }
+        if font.reference.is_none() {
+            font.reference = Some(self.doc.writer.reserve()?);
+        }
+        self.fonts.insert(id, font.reference.unwrap());
+        let content = &mut self.content;
+        content
+            .begin_text()
+            .set_font(Name(font.key.as_bytes()), size);
+        for g in glyphs {
+            let cid = font.map.remap(g.id);
+            if !g.text.is_empty() {
+                font.text.entry(cid).or_insert_with(|| g.text.into());
+            }
+            content
+                .set_text_matrix([1., 0., 0., 1., g.x, g.y])
+                .show(Str(&cid.to_be_bytes()));
+        }
+        content.end_text();
+        Ok(())
+    }
+}
+impl Font {
+    pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
+        let Some(root) = self.reference else {
+            return Ok(());
+        };
+        let axes: Vec<_> = self
+            .axes
+            .iter()
+            .map(|(tag, v)| (subsetter::Tag::new(tag), *v))
+            .collect();
+        let subset = subsetter::subset_with_variations(
+            self.data.as_ref().as_ref(),
+            self.index,
+            &axes,
+            &self.map,
+        )
+        .map_err(|_| invalid("font subsetting failed"))?;
+        let face = Face::parse(&subset, 0).map_err(|_| invalid("invalid subset"))?;
+        let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
+        let bytes = cff.unwrap_or(&subset);
+        let len = i32::try_from(bytes.len()).map_err(|_| invalid("font too large"))?;
+        let scale = 1000. / face.units_per_em() as f32;
+        let b = face.global_bounding_box();
+        let bbox = Rect::new(
+            b.x_min as f32 * scale,
+            b.y_min as f32 * scale,
+            b.x_max as f32 * scale,
+            b.y_max as f32 * scale,
+        );
+        let cid = w.reserve()?;
+        let descriptor = w.reserve()?;
+        let data = w.reserve()?;
+        let unicode = w.reserve()?;
+        let mut tag = [b'A'; 6];
+        let mut n = root.get();
+        for t in tag.iter_mut().rev() {
+            *t += (n % 26) as u8;
+            n /= 26;
+        }
+        let label = format!("{}+Yuba{}", std::str::from_utf8(&tag).unwrap(), self.key);
+        let name = Name(label.as_bytes());
+        let info = SystemInfo {
+            registry: Str(b"Adobe"),
+            ordering: Str(b"Identity"),
+            supplement: 0,
+        };
+        w.object(root, |c| {
+            c.type0_font(root)
+                .base_font(name)
+                .encoding_predefined(Name(b"Identity-H"))
+                .descendant_font(cid)
+                .to_unicode(unicode);
+        })?;
+        w.object(cid, |c| {
+            let mut f = c.cid_font(cid);
+            f.subtype(if cff.is_some() {
+                CidFontType::Type0
+            } else {
+                CidFontType::Type2
+            })
+            .base_font(name)
+            .system_info(info)
+            .font_descriptor(descriptor);
+            if cff.is_none() {
+                f.cid_to_gid_map_predefined(Name(b"Identity"));
+            }
+            f.widths().consecutive(
+                0,
+                (0..self.map.num_gids()).map(|id| {
+                    face.glyph_hor_advance(GlyphId(id)).unwrap_or_default() as f32 * scale
+                }),
+            );
+        })?;
+        w.object(descriptor, |c| {
+            let mut d = c.font_descriptor(descriptor);
+            d.name(name)
+                .flags(FontFlags::SYMBOLIC)
+                .bbox(bbox)
+                .italic_angle(face.italic_angle())
+                .ascent(face.ascender() as f32 * scale)
+                .descent(face.descender() as f32 * scale)
+                .cap_height(face.capital_height().unwrap_or(face.ascender()) as f32 * scale)
+                .stem_v(80.);
+            if cff.is_some() {
+                d.font_file3(data);
+            } else {
+                d.font_file2(data);
+            }
+        })?;
+        let mut cmap = UnicodeCmap::<u16>::new(
+            Name(b"Yuba-UTF16"),
+            SystemInfo {
+                ordering: Str(b"UCS"),
+                ..info
+            },
+        );
+        for (id, text) in self.text {
+            cmap.pair_with_multiple(id, text.chars());
+        }
+        w.object(unicode, |c| {
+            c.stream(unicode, &cmap.finish());
+        })?;
+        w.object(data, |c| {
+            let mut stream = c.stream(data, bytes);
+            if cff.is_some() {
+                stream.pair(Name(b"Subtype"), Name(b"CIDFontType0C"));
+            } else {
+                stream.pair(Name(b"Length1"), len);
+            }
+        })
+    }
+}

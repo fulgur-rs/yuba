@@ -74,9 +74,10 @@ pub(crate) fn finish_tree<W: Write>(w: &mut Writer<W>, tree: &mut Vec<Node>) -> 
 
 /// A single in-progress page. Coordinates use a bottom-left origin.
 pub struct Page<'a, W: Write> {
-    doc: &'a mut Document<W>,
+    pub(crate) doc: &'a mut Document<W>,
     bounds: Rect,
-    content: Content,
+    pub(crate) content: Content,
+    pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
 impl<'a, W: Write> Page<'a, W> {
     pub(crate) fn new(doc: &'a mut Document<W>, width: f32, height: f32) -> Self {
@@ -84,6 +85,7 @@ impl<'a, W: Write> Page<'a, W> {
             doc,
             bounds: Rect::new(0., 0., width, height),
             content: Content::new(),
+            fonts: Default::default(),
         }
     }
     pub fn content(&mut self) -> &mut Content {
@@ -103,11 +105,15 @@ impl<'a, W: Write> Page<'a, W> {
             c.stream(stream, &bytes);
         })?;
         w.object(id, |c| {
-            c.page(id)
-                .parent(parent)
-                .media_box(self.bounds)
-                .contents(stream)
-                .resources();
+            let mut page = c.page(id);
+            page.parent(parent).media_box(self.bounds).contents(stream);
+            let mut resources = page.resources();
+            if !self.fonts.is_empty() {
+                let mut fonts = resources.fonts();
+                for (id, r) in self.fonts {
+                    fonts.pair(pdf_writer::Name(doc.fonts[id.0].key.as_bytes()), r);
+                }
+            }
         })?;
         w.drain()?;
         doc.open = false;

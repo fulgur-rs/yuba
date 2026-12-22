@@ -39,6 +39,9 @@ impl<W: Write> Writer<W> {
             failed: false,
         })
     }
+    pub fn pending_bytes(&self) -> usize {
+        self.chunk.len()
+    }
     pub fn index_bytes(&self) -> usize {
         self.offsets.capacity() * 8
     }

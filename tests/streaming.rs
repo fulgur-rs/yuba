@@ -163,3 +163,17 @@ fn forward_form() {
     let mut reader = strict(doc.finish().unwrap()).unwrap();
     assert_eq!(flpdf::pages::page_refs(&mut reader).unwrap().len(), 1);
 }
+
+#[test]
+fn pages_release_staged_bytes() {
+    let mut doc = Document::new(io::sink()).unwrap();
+    for _ in 0..100 {
+        let mut page = doc.start_page(300., 500.).unwrap();
+        for i in 0..1000 {
+            page.content().rect(10., 10., i as f32, 20.).stroke();
+        }
+        page.finish().unwrap();
+        assert_eq!(doc.pending_bytes(), 0);
+    }
+    doc.finish().unwrap();
+}

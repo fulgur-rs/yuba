@@ -62,6 +62,10 @@ impl<W: Write> Document<W> {
     pub fn flush(&mut self) -> Result<()> {
         self.writer.flush()
     }
+    /// Serialized bytes awaiting delivery to Write. Excludes the caller's buffers.
+    pub fn pending_bytes(&self) -> usize {
+        self.writer.pending_bytes()
+    }
     /// Index storage in bytes, excluding the bounded right edge of the page tree.
     pub fn index_bytes(&self) -> usize {
         self.writer.index_bytes()

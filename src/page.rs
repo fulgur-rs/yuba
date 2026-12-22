@@ -177,6 +177,7 @@ pub(crate) struct Drawing {
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, Ref>,
+    pub(crate) bitmap_fonts: std::collections::BTreeSet<Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
 impl Drawing {
@@ -185,6 +186,7 @@ impl Drawing {
             scopes: 0,
             settings,
             content: Content::new(),
+            bitmap_fonts: Default::default(),
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
@@ -331,8 +333,11 @@ impl<'a, W: Write> Page<'a, W> {
                     states.pair(Name(format!("GS{}", id.get()).as_bytes()), id);
                 }
             }
-            if !self.drawing.fonts.is_empty() {
+            if !self.drawing.fonts.is_empty() || !self.drawing.bitmap_fonts.is_empty() {
                 let mut fonts = resources.fonts();
+                for r in self.drawing.bitmap_fonts {
+                    fonts.pair(Name(format!("B{}", r.get()).as_bytes()), r);
+                }
                 for (id, r) in self.drawing.fonts {
                     fonts.pair(Name(doc.fonts[id.slot].key.as_bytes()), r);
                 }

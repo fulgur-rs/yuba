@@ -1,4 +1,5 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
+mod bitmap;
 mod outline;
 use crate::{
     Document, Page,
@@ -107,6 +108,7 @@ pub(crate) struct Font {
     count: u16,
     pub key: String,
     reference: Option<Ref>,
+    bitmap: Option<Vec<bitmap::Bank>>,
     map: GlyphRemapper,
     text: BTreeMap<u16, String>,
 }
@@ -138,7 +140,9 @@ impl<W: Write> Document<W> {
         let slot = self.fonts.len();
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
+        let bitmap = bitmap::supported(&face).then(Vec::new);
         self.fonts.push(Font {
+            bitmap,
             id,
             data,
             index,
@@ -298,10 +302,16 @@ impl<W: Write> Page<'_, W> {
         if glyphs.peek().is_none() {
             return Ok(());
         }
-        if font.reference.is_none() {
-            font.reference = Some(self.doc.writer.reserve()?);
+        let bitmap = font.bitmap.is_some();
+        if bitmap && mode.is_some() {
+            return Err(invalid("bitmap fonts require filled text"));
         }
-        self.drawing.fonts.insert(id, font.reference.unwrap());
+        if !bitmap {
+            if font.reference.is_none() {
+                font.reference = Some(self.doc.writer.reserve()?);
+            }
+            self.drawing.fonts.insert(id, font.reference.unwrap());
+        }
         if let Some(text) = actual_text {
             self.drawing
                 .content
@@ -315,10 +325,13 @@ impl<W: Write> Page<'_, W> {
                 style.apply(&mut self.drawing.content);
             }
         }
-        self.drawing
-            .content
-            .begin_text()
-            .set_font(Name(font.key.as_bytes()), size);
+        self.drawing.content.begin_text();
+        if !bitmap {
+            self.drawing
+                .content
+                .set_font(Name(font.key.as_bytes()), size);
+        }
+        let mut active_bank = None;
         if let Some(mode) = mode.as_ref() {
             use pdf_writer::types::TextRenderingMode;
             self.drawing.content.set_text_rendering_mode(match mode {
@@ -332,9 +345,24 @@ impl<W: Write> Page<'_, W> {
         while let Some((key, g)) = glyphs.next() {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
             self.before_glyph(&g, count)?;
+            let cid = self.doc.fonts[id.slot].map.remap(g.id);
+            let mut code = cid.to_be_bytes();
+            if bitmap {
+                let (bank, byte) = self
+                    .doc
+                    .bitmap_glyph(id, g.id, cid)
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                code[1] = byte;
+                if active_bank != Some(bank) {
+                    self.drawing.bitmap_fonts.insert(bank);
+                    self.drawing
+                        .content
+                        .set_font(Name(format!("B{}", bank.get()).as_bytes()), size);
+                    active_bank = Some(bank);
+                }
+            }
             let font = &mut self.doc.fonts[id.slot];
             let content = &mut self.drawing.content;
-            let cid = font.map.remap(g.id);
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
             let alternate = !in_cluster
@@ -350,7 +378,7 @@ impl<W: Write> Page<'_, W> {
             }
             content
                 .set_text_matrix([1., 0., 0., 1., g.x, g.y])
-                .show(Str(&cid.to_be_bytes()));
+                .show(Str(&code[usize::from(bitmap)..]));
             if alternate || (in_cluster && !continues) {
                 content.end_marked_content();
             }
@@ -371,6 +399,9 @@ impl Font {
         u64::from(self.map.num_gids().saturating_sub(1))
     }
     pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
+        if let Some(banks) = self.bitmap {
+            return bitmap::embed(banks, self.text, w);
+        }
         let Some(root) = self.reference else {
             return Ok(());
         };

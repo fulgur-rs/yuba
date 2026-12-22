@@ -27,7 +27,8 @@ impl<W: Write> Page<'_, W> {
     /// Fill scalable outlines with the current nonstroking color. No text
     /// operators, font resources or Unicode mappings are added. Useful for a
     /// second clipped view of the same line on another page. Glyphs without
-    /// an outline (including spaces) leave no mark. Color layers are ignored.
+    /// an outline (including spaces) leave no mark in scalable fonts.
+    /// For bitmap-only CBDT fonts this paints the image directly.
     pub fn draw_glyph_outlines<'t>(
         &mut self,
         id: FontId,
@@ -65,6 +66,12 @@ impl<W: Write> Page<'_, W> {
             .ok_or_else(|| invalid("unknown font"))?;
         if size <= 0. || !size.is_finite() {
             return Err(invalid("invalid font size"));
+        }
+        if font.bitmap.is_some() {
+            if stroke.is_some() {
+                return Err(invalid("cannot stroke bitmap glyphs"));
+            }
+            return self.bitmap_copy(id, size, glyphs);
         }
         // Borrow the original bytes independently of page flushing.
         let data = font.data.clone();

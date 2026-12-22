@@ -24,6 +24,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `Document::register_font` に OpenType 原本の `Arc`、フェイス番号、可変軸を渡します。同じフォントを複数ページで共有でき、文書の最終化時に使用した字形をサブセット化します。
 
+輪郭のない CBDT フォント（Noto Color Emoji など）は PNG 字形に対応します。初出時に画像を出力し、再利用する字形は同じ画像を参照します。抽出用の文字列は 255 字形ごとに分けた Type 3 フォントに記録します。`draw_glyph_outlines` では画像だけを描きます。ビットマップの縁取りと不可視テキストは未対応です。検証用のフォントは `YUBA_EMOJI_FONT` で指定できます。
+
 既定の `text` feature では `page.draw_text(font, 18., [40., 530.], "日本語")?` で文字列を描けます。座標は PDF 座標系のペン位置で、描画後のペン位置が戻ります。`draw_text_with` は方向、言語、文字体系、OpenType 機能を指定できます。`Direction::TopToBottom` は縦書き用の置換と送りを使い、欧文も正立させます。1 回の呼び出しで同じフォント・方向・文字体系の文字列を扱います。段落の折り返し、双方向テキストの分割、代替フォントの選択は呼び出し側で行います。欠落字形はエラーになります。
 
 組版済みの字形は `draw_glyphs` や `draw_glyphs_iter` に直接渡せます。`draw_clustered_glyphs` は同じキーを持つ連続した字形に先頭の抽出用文字列を一度だけ割り当てます。範囲全体の抽出文字列を指定する場合は `draw_glyphs_with_actual_text` を使います。改ページで同じ行を複数ページに描く場合は、文字抽出を担当するページ以外で `draw_glyph_outlines` を使うと、抽出文字列の重複を避けられます。これらは `default-features = false` でも利用できます。

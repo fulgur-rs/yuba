@@ -1,0 +1,214 @@
+//! Color bitmap strikes. Emit image and CharProc at first use and keep only
+//! the metrics and references needed to finish each single-byte font.
+use super::*;
+use ttf_parser::RasterImageFormat;
+
+pub(super) fn supported(face: &Face<'_>) -> bool {
+    face.tables().cbdt.is_some()
+        && face.tables().glyf.is_none()
+        && face.tables().cff.is_none()
+        && face.tables().cff2.is_none()
+}
+
+pub(super) struct Bank {
+    root: Ref,
+    bounds: [f32; 4],
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    width: f32,
+    proc: Ref,
+    image: Option<Ref>,
+    bounds: [f32; 4],
+}
+
+const CAPACITY: usize = 255;
+
+impl<W: Write> Document<W> {
+    pub(super) fn bitmap_glyph(&mut self, id: FontId, gid: u16, cid: u16) -> Result<(Ref, u8)> {
+        let index = usize::from(
+            cid.checked_sub(1)
+                .ok_or_else(|| invalid("missing bitmap glyph"))?,
+        );
+        let slot = index / CAPACITY;
+        let code = (index % CAPACITY + 1) as u8;
+        let font = &self.fonts[id.slot];
+        if let Some(bank) = font.bitmap.as_ref().unwrap().get(slot)
+            && bank.entries.len() >= usize::from(code)
+        {
+            return Ok((bank.root, code));
+        }
+        let data = font.data.clone();
+        let face = Face::parse(data.as_ref().as_ref(), font.index)
+            .map_err(|_| invalid("invalid bitmap face"))?;
+        let glyph = GlyphId(gid);
+        let width = f32::from(face.glyph_hor_advance(glyph).unwrap_or_default()) * 1000.
+            / f32::from(face.units_per_em());
+        let mut content = pdf_writer::Content::new();
+        content.start_color_glyph(width);
+        let mut bounds = [0.; 4];
+        let image = if let Some(raster) = face.glyph_raster_image(glyph, u16::MAX) {
+            if raster.format != RasterImageFormat::PNG
+                || raster.pixels_per_em == 0
+                || !raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
+                || raster.data.get(16..20) != Some(&u32::from(raster.width).to_be_bytes())
+                || raster.data.get(20..24) != Some(&u32::from(raster.height).to_be_bytes())
+            {
+                return Err(invalid("invalid or unsupported bitmap glyph"));
+            }
+            let mut limits = crate::ImageLimits::default();
+            limits.max_image_width = Some(raster.width.into());
+            limits.max_image_height = Some(raster.height.into());
+            let key = self.register_image(raster.data, limits)?;
+            let scale = 1000. / f32::from(raster.pixels_per_em);
+            let x = f32::from(raster.x) * scale;
+            let y = f32::from(raster.y) * scale;
+            let w = f32::from(raster.width) * scale;
+            let h = f32::from(raster.height) * scale;
+            bounds = [x, y, x + w, y + h];
+            content
+                .transform([w, 0., 0., h, x, y])
+                .x_object(Name(format!("G{code}").as_bytes()));
+            Some(self.images[&key])
+        } else if face.glyph_index(' ') == Some(glyph) || width == 0. {
+            None
+        } else {
+            return Err(invalid("missing bitmap strike"));
+        };
+        let bytes = self.writer.finish_content(content)?;
+        let proc = self.reserve()?;
+        self.object(proc, |chunk| {
+            chunk.stream(proc, &bytes);
+        })?;
+        let banks = self.fonts[id.slot].bitmap.as_mut().unwrap();
+        if slot == banks.len() {
+            banks.push(Bank {
+                root: self.writer.reserve()?,
+                bounds,
+                entries: Vec::new(),
+            });
+        }
+        let bank = &mut banks[slot];
+        bank.bounds[0] = bank.bounds[0].min(bounds[0]);
+        bank.bounds[1] = bank.bounds[1].min(bounds[1]);
+        bank.bounds[2] = bank.bounds[2].max(bounds[2]);
+        bank.bounds[3] = bank.bounds[3].max(bounds[3]);
+        bank.entries.push(Entry {
+            width,
+            proc,
+            image,
+            bounds,
+        });
+        Ok((bank.root, code))
+    }
+}
+
+pub(super) fn embed(
+    banks: Vec<Bank>,
+    text: BTreeMap<u16, String>,
+    w: &mut Writer<impl Write>,
+) -> Result<()> {
+    for (
+        slot,
+        Bank {
+            root,
+            bounds,
+            entries,
+        },
+    ) in banks.into_iter().enumerate()
+    {
+        let unicode = w.reserve()?;
+        let mut cmap = UnicodeCmap::<u8>::new(
+            Name(b"Yuba-Bitmap"),
+            SystemInfo {
+                registry: Str(b"Adobe"),
+                ordering: Str(b"UCS"),
+                supplement: 0,
+            },
+        );
+        let mut names = Vec::with_capacity(entries.len());
+        for i in 1..=entries.len() {
+            names.push(format!("G{i}"));
+            if let Some(t) = text.get(&((slot * CAPACITY + i) as u16)) {
+                cmap.pair_with_multiple(i as u8, t.chars());
+            }
+        }
+        w.object(unicode, |c| {
+            c.stream(unicode, &cmap.finish());
+        })?;
+        w.object(root, |c| {
+            let mut f = c.type3_font(root);
+            let [x, y, r, t] = bounds;
+            f.bbox(Rect::new(x, y, r, t))
+                .matrix([0.001, 0., 0., 0.001, 0., 0.])
+                .first_char(1)
+                .last_char(entries.len() as u8)
+                .widths(entries.iter().map(|e| e.width))
+                .to_unicode(unicode);
+            f.encoding_custom()
+                .differences()
+                .consecutive(1, names.iter().map(|n| Name(n.as_bytes())));
+            {
+                let mut procs = f.char_procs();
+                for (name, e) in names.iter().zip(&entries) {
+                    procs.pair(Name(name.as_bytes()), e.proc);
+                }
+            }
+            let mut resources = f.resources();
+            let mut images = resources.x_objects();
+            for (name, e) in names.iter().zip(entries) {
+                if let Some(image) = e.image {
+                    images.pair(Name(name.as_bytes()), image);
+                }
+            }
+        })?;
+    }
+    Ok(())
+}
+
+impl<W: Write> Page<'_, W> {
+    pub(super) fn bitmap_copy<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+    ) -> Result<()> {
+        let count = self.doc.fonts[id.slot].count;
+        let scale = size / 1000.;
+        for glyph in glyphs {
+            self.before_glyph(&glyph, count)?;
+            let cid = self.doc.fonts[id.slot].map.remap(glyph.id);
+            let (_, code) = self
+                .doc
+                .bitmap_glyph(id, glyph.id, cid)
+                .inspect_err(|_| self.doc.writer.invalidate())?;
+            let bank = &self.doc.fonts[id.slot].bitmap.as_ref().unwrap()
+                [(usize::from(cid) - 1) / CAPACITY];
+            let entry = &bank.entries[usize::from(code) - 1];
+            let Some(image) = entry.image else { continue };
+            let [x, y, r, t] = entry.bounds;
+            let matrix = [
+                (r - x) * scale,
+                0.,
+                0.,
+                (t - y) * scale,
+                glyph.x + x * scale,
+                glyph.y + y * scale,
+            ];
+            if !matrix.iter().all(|v| v.is_finite()) {
+                self.doc.writer.invalidate();
+                return Err(invalid("invalid bitmap position"));
+            }
+            let name = format!("Im{}", image.get());
+            self.bind_xobject(&name, image)?;
+            self.drawing
+                .content
+                .save_state()
+                .transform(matrix)
+                .x_object(Name(name.as_bytes()))
+                .restore_state();
+        }
+        Ok(())
+    }
+}

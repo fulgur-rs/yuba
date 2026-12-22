@@ -1,5 +1,7 @@
 //! Streaming PDF generation for non-seekable output.
 mod font;
+mod image;
+pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
@@ -28,6 +30,8 @@ pub struct DocumentStats {
     pub pending_bytes: usize,
     pub index_bytes: usize,
     pub fonts: usize,
+    /// Distinct registered images, excluding auxiliary masks.
+    pub images: usize,
     /// Distinct glyphs per registered face, excluding the implicit .notdef.
     pub glyphs: u64,
 }
@@ -41,6 +45,7 @@ pub struct Document<W: Write> {
     pages: u32,
     compress: bool,
     fonts: Vec<font::Font>,
+    images: std::collections::HashMap<ImageId, Ref>,
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
@@ -59,6 +64,7 @@ impl<W: Write> Document<W> {
             pages: 0,
             compress: false,
             fonts: Vec::new(),
+            images: Default::default(),
         })
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.
@@ -110,6 +116,7 @@ impl<W: Write> Document<W> {
             pending_bytes: self.pending_bytes(),
             index_bytes: self.index_bytes(),
             fonts: self.fonts.len(),
+            images: self.images.len(),
             glyphs: self.fonts.iter().map(font::Font::used_glyphs).sum(),
         }
     }

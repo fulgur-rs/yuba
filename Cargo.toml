@@ -9,6 +9,7 @@ publish = false
 pdf-writer = "0.14.0"
 xmp-writer = "0.3.2"
 flate2 = "1"
+blake3 = "1.8"
 subsetter = { version = "0.2.6", features = ["variable-fonts"] }
 ttf-parser = "0.25.1"
 tiny-skia-path = "0.11.4"

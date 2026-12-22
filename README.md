@@ -24,6 +24,12 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `start_page_with` で印刷用の各ボックスを設定できます。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。
 
+## 画像
+
+`Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
+
+画像の色とアルファは 4,096 画素ずつ分離します。圧縮結果と出力用オブジェクトのバッファは一時的にメモリ上に置きます。画像の寸法・形式・画素値が同じなら再登録時に同じ参照を返します。`doc.stats().images` は補助マスクを除く登録画像数です。
+
 ## 大きなページと使用量
 
 テキストの多いページでは `page.stream_text()` を有効にすると、1,024 字形を超えるたびに本文を分割して順次送ります。`draw_glyphs_iter` は配置済み字形をイテレータから直接受け取ります。分割位置でテキストオブジェクトは閉じません。図形は描画命令の区切りで `page.flush_content()?` を呼び、同じページの描画を続けられます。どちらも Form XObject には使えません。

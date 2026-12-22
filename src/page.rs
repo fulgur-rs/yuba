@@ -155,7 +155,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) segment_glyphs: Option<usize>,
-    forms: std::collections::BTreeMap<String, Ref>,
+    xobjects: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
 impl<'a, W: Write> Page<'a, W> {
@@ -167,7 +167,7 @@ impl<'a, W: Write> Page<'a, W> {
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
-            forms: Default::default(),
+            xobjects: Default::default(),
         }
     }
     /// A scoped drawing surface with the origin at the media box top left.
@@ -177,12 +177,16 @@ impl<'a, W: Write> Page<'a, W> {
     pub fn content(&mut self) -> &mut Content {
         &mut self.content
     }
+    pub(crate) fn bind_xobject(&mut self, name: &str, id: Ref) -> Result<()> {
+        if name.is_empty() || self.xobjects.get(name).is_some_and(|old| *old != id) {
+            return Err(invalid("invalid XObject name or conflicting definition"));
+        }
+        self.xobjects.insert(name.to_owned(), id);
+        Ok(())
+    }
     /// Paint a Form XObject. Its definition can follow this page.
     pub fn draw_form(&mut self, name: &str, id: Ref) -> Result<()> {
-        if name.is_empty() || self.forms.get(name).is_some_and(|old| *old != id) {
-            return Err(invalid("invalid form name or conflicting definition"));
-        }
-        self.forms.insert(name.to_owned(), id);
+        self.bind_xobject(name, id)?;
         self.content
             .save_state()
             .x_object(Name(name.as_bytes()))
@@ -240,9 +244,9 @@ impl<'a, W: Write> Page<'a, W> {
                     fonts.pair(Name(doc.fonts[id.0].key.as_bytes()), r);
                 }
             }
-            if !self.forms.is_empty() {
+            if !self.xobjects.is_empty() {
                 let mut objects = resources.x_objects();
-                for (name, id) in self.forms {
+                for (name, id) in self.xobjects {
                     objects.pair(Name(name.as_bytes()), id);
                 }
             }

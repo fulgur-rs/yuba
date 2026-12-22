@@ -192,12 +192,7 @@ impl<W: Write> Page<'_, W> {
         }
         self.shadings.insert(id);
         self.content.save_state();
-        paint::append(&mut self.content, path);
-        match rule {
-            FillRule::EvenOdd => self.content.clip_even_odd(),
-            FillRule::NonZero => self.content.clip_nonzero(),
-        }
-        .end_path();
+        paint::clip_path(&mut self.content, path, rule);
         if let Some(matrix) = matrix {
             self.content.transform(matrix);
         }

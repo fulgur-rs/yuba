@@ -127,3 +127,19 @@ fn paths_transform_clip_and_stroke() {
         assert!(pdf.contains(op), "{op}");
     }
 }
+
+#[test]
+fn clip_in_current_coordinates() {
+    use yuba::{
+        geom::{PathBuilder, Rect},
+        paint::{FillRule, clip_path},
+    };
+    let mut content = pdf_writer::Content::new();
+    let path = PathBuilder::from_rect(Rect::from_xywh(1., 2., 30., 40.).unwrap());
+    content.save_state();
+    clip_path(&mut content, &path, FillRule::NonZero);
+    content.restore_state();
+    assert_eq!(content.state_nesting_depth(), 0);
+    let bytes = content.finish().into_vec();
+    assert!(String::from_utf8(bytes).unwrap().contains("W\nn\nQ"));
+}

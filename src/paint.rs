@@ -123,6 +123,16 @@ pub(crate) fn matrix(t: Transform) -> [f32; 6] {
     [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
 }
 
+/// Intersect the current PDF clip with this path. Save and restore the
+/// graphics state around the affected marks to limit the clip's scope.
+pub fn clip_path(content: &mut Content, path: &Path, rule: FillRule) {
+    append(content, path);
+    match rule {
+        FillRule::NonZero => content.clip_nonzero(),
+        FillRule::EvenOdd => content.clip_even_odd(),
+    }
+    .end_path();
+}
 pub(crate) fn append(c: &mut Content, path: &Path) {
     let mut start = Point::zero();
     let mut prev = start;
@@ -246,12 +256,7 @@ impl<'a> Surface<'a> {
     pub fn push_clip_path(&mut self, path: &Path, rule: FillRule) {
         self.stack.push(self.ctm);
         self.content.save_state();
-        append(self.content, path);
-        match rule {
-            FillRule::NonZero => self.content.clip_nonzero(),
-            FillRule::EvenOdd => self.content.clip_even_odd(),
-        }
-        .end_path();
+        clip_path(self.content, path, rule);
     }
     pub fn pop(&mut self) -> Result<()> {
         self.ctm = self

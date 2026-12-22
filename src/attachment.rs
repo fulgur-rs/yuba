@@ -82,14 +82,7 @@ impl<W: Write> Document<W> {
     pub fn attach(&mut self, file: Attachment<'_>, bytes: &[u8]) -> Result<Ref> {
         let version = self.version();
         file.check(version)?;
-        let key = if file.name.is_ascii() {
-            file.name.as_bytes().to_vec()
-        } else {
-            std::iter::once(0xfeff)
-                .chain(file.name.encode_utf16())
-                .flat_map(u16::to_be_bytes)
-                .collect()
-        };
+        let key = crate::name_tree::key(file.name);
         if self.files.entries.contains_key(&key) {
             return Err(invalid("duplicate attachment name"));
         }
@@ -161,9 +154,15 @@ pub(crate) struct Index {
     associated: Vec<Ref>,
 }
 impl Index {
-    pub fn write(self, c: &mut Catalog<'_>) {
-        if let Some(id) = self.root {
-            c.names().pair(Name(b"EmbeddedFiles"), id);
+    pub fn write(self, c: &mut Catalog<'_>, destinations: Option<Ref>) {
+        if self.root.is_some() || destinations.is_some() {
+            let mut names = c.names();
+            if let Some(id) = self.root {
+                names.pair(Name(b"EmbeddedFiles"), id);
+            }
+            if let Some(id) = destinations {
+                names.pair(Name(b"Dests"), id);
+            }
         }
         if !self.associated.is_empty() {
             c.insert(Name(b"AF")).array().items(self.associated);
@@ -172,48 +171,9 @@ impl Index {
 }
 impl Files {
     pub fn finish(self, w: &mut Writer<impl Write>) -> Result<Index> {
-        let entries: Vec<_> = self.entries.into_iter().collect();
-        let root = if entries.is_empty() {
-            None
-        } else {
-            Some(node(w, &entries, true)?)
-        };
         Ok(Index {
-            root,
+            root: crate::name_tree::write(w, self.entries)?,
             associated: self.associated,
         })
     }
-}
-// Bounded fanout. PDF name-tree limits are strings, not name objects.
-fn node(w: &mut Writer<impl Write>, entries: &[(Vec<u8>, Ref)], root: bool) -> Result<Ref> {
-    const FANOUT: usize = 32;
-    let mut kids = Vec::new();
-    if entries.len() > FANOUT {
-        let mut span = FANOUT;
-        while entries.len().div_ceil(span) > FANOUT {
-            span *= FANOUT;
-        }
-        for part in entries.chunks(span) {
-            kids.push(node(w, part, false)?);
-        }
-    }
-    let id = w.reserve()?;
-    w.object(id, |c| {
-        let mut d = c.indirect(id).dict();
-        if !root {
-            d.insert(Name(b"Limits"))
-                .array()
-                .item(Str(&entries[0].0))
-                .item(Str(&entries[entries.len() - 1].0));
-        }
-        if kids.is_empty() {
-            let mut names = d.insert(Name(b"Names")).array();
-            for (key, value) in entries {
-                names.item(Str(key)).item(*value);
-            }
-        } else {
-            d.insert(Name(b"Kids")).array().items(kids);
-        }
-    })?;
-    Ok(id)
 }

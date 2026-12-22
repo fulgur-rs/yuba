@@ -114,11 +114,24 @@ mod external {
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;
             let para = doc.tag(Some(&root), Tag::new(Role::P))?;
-            for line in ["渡り鳥の観察記録", "飛び立つ鶴"] {
+            let link = doc.tag(Some(&para), Tag::new(Role::Link))?;
+            for (i, line) in ["渡り鳥の観察記録", "飛び立つ鶴"].into_iter().enumerate()
+            {
                 let mut page = doc.start_page(420., 220.)?;
-                page.begin_tag(&para)?;
+                page.begin_tag(if i == 0 { &link } else { &para })?;
                 page.draw_text(id, 15., [24., 130.], line)?;
                 page.end_mark()?;
+                if i == 0 {
+                    page.link(
+                        yuba::PageBox::new(24., 126., 144., 145.),
+                        yuba::LinkTarget::Named("鶴"),
+                        Some(line),
+                        Some(&link),
+                    )?;
+                    page.close_tag(&link)?;
+                } else {
+                    page.destination("鶴", yuba::Destination::Fit)?;
+                }
                 page.finish()?;
                 doc.flush()?;
             }

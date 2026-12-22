@@ -420,7 +420,7 @@ impl PageEntries {
     }
 }
 impl Marks {
-    fn page(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
+    pub(crate) fn page(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
         if let Some(id) = self.page {
             return Ok(id);
         }
@@ -493,7 +493,7 @@ impl<W: Write> Page<'_, W> {
         self.check_mark()?;
         self.doc.close_tag(tag)
     }
-    fn check_mark(&self) -> Result<()> {
+    pub(crate) fn check_mark(&self) -> Result<()> {
         if self.nested || !self.parents.is_empty() || self.drawing.marks.active {
             return Err(invalid("marked content requires a top-level page sequence"));
         }
@@ -598,13 +598,21 @@ impl<W: Write> Page<'_, W> {
         tag: &TagId,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
+        self.annotation(Some(tag), write)
+    }
+    /// Write an immediate annotation, optionally linked to a structure element.
+    pub fn annotation(
+        &mut self,
+        tag: Option<&TagId>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
         self.check_mark()?;
         let marks = &mut self.drawing.marks;
         if marks.deferred.is_some() {
             return Err(invalid("annotations already deferred"));
         }
         let page = marks.page(&mut self.doc.writer)?;
-        let object = self.doc.emit_annotation(page, Some(tag), write)?;
+        let object = self.doc.emit_annotation(page, tag, write)?;
         marks.annotations.push(object);
         Ok(object)
     }

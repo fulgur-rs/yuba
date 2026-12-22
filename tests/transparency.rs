@@ -1,3 +1,4 @@
+mod common;
 use yuba::{BlendMode, Document, GroupOptions, MaskType, Transparency};
 
 #[test]
@@ -87,10 +88,6 @@ fn reject_invalid_state_and_restore_on_error() -> std::io::Result<()> {
 #[test]
 #[ignore = "requires pdftoppm and Ghostscript"]
 fn composite_pixels() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{
-        io::{Cursor, Write},
-        process::{Command, Stdio},
-    };
     let mut doc = Document::new(Vec::new())?;
     doc.compress_content(true);
     let mut shapes = doc.start_page(120., 40.)?;
@@ -151,42 +148,11 @@ fn composite_pixels() -> Result<(), Box<dyn std::error::Error>> {
         .fill_nonzero();
     page.finish()?;
     let bytes = doc.finish()?;
-    let mut pdf = flpdf::Pdf::open_with_options(
-        Cursor::new(bytes.clone()),
-        flpdf::PdfOpenOptions {
-            repair: false,
-            ..Default::default()
-        },
-    )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
-    assert!(!pdf.any_warnings());
-    for (cmd, args) in [
-        ("pdftoppm", &["-r", "72", "-singlefile", "-"][..]),
-        (
-            "gs",
-            &[
-                "-q",
-                "-dSAFER",
-                "-dBATCH",
-                "-dNOPAUSE",
-                "-sDEVICE=ppmraw",
-                "-r72",
-                "-sOutputFile=-",
-                "-",
-            ][..],
-        ),
-    ] {
-        let mut child = Command::new(cmd)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        child.stdin.take().unwrap().write_all(&bytes)?;
-        let out = child.wait_with_output()?;
-        assert!(out.status.success());
-        assert!(out.stdout.starts_with(b"P6"));
-        let raster = &out.stdout[out.stdout.len() - 120 * 40 * 3..];
-        for (x, y, expected) in [
+    common::check_pixels(
+        bytes,
+        120,
+        40,
+        &[
             (5, 10, [255, 127, 127]),
             (20, 10, [255, 127, 127]),
             (50, 10, [255, 255, 255]),
@@ -194,14 +160,7 @@ fn composite_pixels() -> Result<(), Box<dyn std::error::Error>> {
             (70, 10, [0, 0, 255]),
             (90, 10, [0, 0, 0]),
             (110, 10, [255, 0, 0]),
-        ] {
-            let offset = 3 * (y * 120 + x);
-            let actual = &raster[offset..offset + 3];
-            assert!(
-                actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
-                "{cmd} at {x},{y}: {actual:?}"
-            );
-        }
-    }
-    Ok(())
+        ],
+        1,
+    )
 }

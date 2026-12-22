@@ -1,7 +1,9 @@
 //! Streaming PDF generation for non-seekable output.
 mod font;
+mod gradient;
 mod image;
 pub use ::image::Limits as ImageLimits;
+pub use gradient::{Gradient, GradientId};
 pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
@@ -51,6 +53,7 @@ pub struct Document<W: Write> {
     fonts: Vec<font::Font>,
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
+    gradients: std::collections::HashMap<GradientId, Ref>,
     images: std::collections::HashMap<ImageId, Ref>,
 }
 impl<W: Write> Document<W> {
@@ -72,6 +75,7 @@ impl<W: Write> Document<W> {
             fonts: Vec::new(),
             owner: Default::default(),
             states: Default::default(),
+            gradients: Default::default(),
             images: Default::default(),
         })
     }

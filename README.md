@@ -24,6 +24,10 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `start_page_with` で印刷用の各ボックスを設定できます。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。
 
+## グラデーション
+
+`Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定し、色はすべて同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。
+
 ## 透過と合成
 
 `Page::with_transparency` の中で塗りと線の不透明度、ブレンドモード、ソフトマスクを指定できます。省略した項目は外側の設定を引き継ぎます。描画処理がエラーを返しても描画状態は復元されます。出力済みの命令は取り消せません。
@@ -83,4 +87,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。透過の画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。透過とグラデーションの画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

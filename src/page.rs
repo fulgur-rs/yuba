@@ -155,6 +155,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) segment_glyphs: Option<usize>,
+    pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
@@ -168,6 +169,7 @@ impl<'a, W: Write> Page<'a, W> {
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
+            shadings: Default::default(),
             states: Default::default(),
             xobjects: Default::default(),
         }
@@ -240,6 +242,12 @@ impl<'a, W: Write> Page<'a, W> {
         }
         let bytes = w.finish_content(self.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
+            if !self.shadings.is_empty() {
+                let mut shadings = resources.shadings();
+                for id in self.shadings {
+                    shadings.pair(Name(format!("Sh{}", id.get()).as_bytes()), id);
+                }
+            }
             if !self.states.is_empty() {
                 let mut states = resources.ext_g_states();
                 for id in self.states {

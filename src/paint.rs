@@ -123,7 +123,7 @@ fn matrix(t: Transform) -> [f32; 6] {
     [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
 }
 
-fn append(c: &mut Content, path: &Path) {
+pub(crate) fn append(c: &mut Content, path: &Path) {
     let mut start = Point::zero();
     let mut prev = start;
     for segment in path.segments() {

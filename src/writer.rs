@@ -8,10 +8,46 @@ pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+/// Limits on a single serialized PDF 1.4 value. These are independent of
+/// the application's memory budget and do not limit the number of pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitError {
+    Real,
+    Array,
+    Dictionary,
+}
+impl std::fmt::Display for LimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Real => "PDF 1.4 real magnitude exceeds 32767",
+            Self::Array => "PDF 1.4 array exceeds 8191 elements",
+            Self::Dictionary => "PDF 1.4 dictionary exceeds 4095 entries",
+        })
+    }
+}
+impl std::error::Error for LimitError {}
+
+fn check_limits(version: (u8, u8), limits: &pdf_writer::Limits) -> Result<()> {
+    if version != (1, 4) {
+        return Ok(());
+    }
+    let violation = if limits.real() > 32767. {
+        LimitError::Real
+    } else if limits.array_len() > 8191 {
+        LimitError::Array
+    } else if limits.dict_entries() > 4095 {
+        LimitError::Dictionary
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidData, violation))
+}
+
 /// Index positions by object number, regardless of definition order.
 /// Zero denotes an outstanding reservation (the header occupies byte zero).
 pub(crate) struct Writer<W> {
     out: W,
+    pub(crate) version: (u8, u8),
     pos: u64,
     offsets: Vec<u64>,
     chunk: Chunk,
@@ -32,12 +68,19 @@ impl<W: Write> Writer<W> {
         out.write_all(&header)?;
         Ok(Self {
             out,
+            version,
             pos: header.len() as u64,
             offsets: vec![0],
             chunk: Chunk::with_capacity(16 * 1024),
             count: 0,
             failed: false,
         })
+    }
+    // Inspect operators before compression discards their typed limits.
+    pub fn finish_content(&mut self, content: pdf_writer::Content) -> Result<Vec<u8>> {
+        let buf = content.finish();
+        check_limits(self.version, buf.limits()).inspect_err(|_| self.invalidate())?;
+        Ok(buf.into_vec())
     }
     pub fn invalidate(&mut self) {
         self.failed = true;
@@ -75,6 +118,7 @@ impl<W: Write> Writer<W> {
             .filter(|v| *v <= MAX_OFFSET)
             .ok_or_else(|| invalid("classic xref overflow"))?;
         write(&mut self.chunk);
+        check_limits(self.version, self.chunk.limits())?;
         self.count += 1;
         if self.chunk.refs().len() != self.count
             || self.chunk.refs().nth(self.count - 1) != Some(id)

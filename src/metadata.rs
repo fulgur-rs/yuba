@@ -93,7 +93,7 @@ impl<W: Write> Document<W> {
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<W> {
         let mut xmp = include_xmp.then(XmpWriter::new);
-        let legacy = self.version.0 == 1;
+        let legacy = self.version().0 == 1;
         let authors = (!metadata.authors.is_empty() && legacy).then(|| metadata.authors.join(", "));
         let keywords = (!metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
         let fields = [
@@ -180,7 +180,7 @@ impl<W: Write> Document<W> {
             x.num_pages(self.pages)
                 .format("application/pdf")
                 .rendition_class(RenditionClass::Proof)
-                .pdf_version(&format!("{}.{}", self.version.0, self.version.1));
+                .pdf_version(&format!("{}.{}", self.version().0, self.version().1));
         }
         let packet = if let Some(x) = xmp {
             let id = self.reserve()?;

@@ -7,6 +7,7 @@ pub use font::{FontData, FontId, Glyph};
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
+pub use writer::LimitError;
 pub mod paint;
 pub mod geom {
     pub use tiny_skia_path::{Path, PathBuilder, PathSegment, Point, Rect, Transform};
@@ -38,7 +39,6 @@ pub struct Document<W: Write> {
     tree: Vec<page::Node>,
     open: bool,
     pages: u32,
-    version: (u8, u8),
     compress: bool,
     fonts: Vec<font::Font>,
 }
@@ -57,7 +57,6 @@ impl<W: Write> Document<W> {
             tree: Vec::new(),
             open: false,
             pages: 0,
-            version,
             compress: false,
             fonts: Vec::new(),
         })
@@ -116,7 +115,7 @@ impl<W: Write> Document<W> {
     }
     /// Header version selected at creation.
     pub fn version(&self) -> (u8, u8) {
-        self.version
+        self.writer.version
     }
     pub fn finish(self) -> Result<W> {
         self.finish_with(None, |_| {})

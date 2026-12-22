@@ -224,3 +224,67 @@ fn split_failure_is_terminal() {
     assert!(page.finish().is_err());
     assert!(doc.finish().is_err());
 }
+
+#[test]
+fn pdf14_limits_apply_to_each_segment_before_compression() {
+    for version in [(1, 4), (1, 5), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false).unwrap();
+        doc.compress_content(true);
+        let mut page = doc.start_page(500., 400.).unwrap();
+        page.content().move_to(0., 0.).line_to(32766.5, 0.).stroke();
+        page.flush_content().unwrap();
+        page.content()
+            .move_to(0., 0.)
+            .line_to(-32767.5, 0.)
+            .stroke();
+        let result = page.flush_content();
+        if version == (1, 4) {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(
+                err.get_ref().unwrap().downcast_ref(),
+                Some(&yuba::LimitError::Real)
+            );
+            assert!(page.finish().is_err());
+            assert!(doc.finish().is_err());
+        } else {
+            result.unwrap();
+            page.finish().unwrap();
+            doc.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn pdf14_array_and_dictionary_bounds() {
+    for (array, max) in [(true, 8191), (false, 4095)] {
+        for n in [max, max + 1] {
+            let mut doc = Document::with_header(io::sink(), (1, 4), false).unwrap();
+            let id = doc.reserve().unwrap();
+            let result = doc.object(id, |chunk| {
+                if array {
+                    chunk.indirect(id).array().items(0..n);
+                } else {
+                    let mut d = chunk.indirect(id).dict();
+                    for i in 0..n {
+                        d.pair(pdf_writer::Name(i.to_string().as_bytes()), i);
+                    }
+                }
+            });
+            if n == max {
+                result.unwrap();
+            } else {
+                let expected = if array {
+                    yuba::LimitError::Array
+                } else {
+                    yuba::LimitError::Dictionary
+                };
+                assert_eq!(
+                    result.unwrap_err().get_ref().unwrap().downcast_ref(),
+                    Some(&expected)
+                );
+                assert!(doc.finish().is_err());
+            }
+        }
+    }
+}

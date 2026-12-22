@@ -193,9 +193,8 @@ impl<'a, W: Write> Page<'a, W> {
     /// state carries across streams, but Content's local depth counter resets.
     /// Once split, this page cannot be used as a Form XObject.
     pub fn flush_content(&mut self) -> Result<()> {
-        let mut bytes = std::mem::replace(&mut self.content, Content::new())
-            .finish()
-            .into_vec();
+        let content = std::mem::replace(&mut self.content, Content::new());
+        let mut bytes = self.doc.writer.finish_content(content)?;
         if bytes.is_empty() {
             return Ok(());
         }
@@ -233,7 +232,7 @@ impl<'a, W: Write> Page<'a, W> {
         if form.is_some() && !self.streams.is_empty() {
             return Err(invalid("a form cannot contain multiple streams"));
         }
-        let bytes = self.content.finish().into_vec();
+        let bytes = w.finish_content(self.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
             if !self.fonts.is_empty() {
                 let mut fonts = resources.fonts();

@@ -46,7 +46,8 @@ impl<W: Write> Page<'_, W> {
         let registered = self
             .doc
             .fonts
-            .get(font.0)
+            .get(font.slot)
+            .filter(|f| f.id == font)
             .ok_or_else(|| invalid("unknown font"))?;
         if !size.is_finite() || size <= 0. || !origin.iter().all(|v| v.is_finite()) {
             return Err(invalid("invalid text size or origin"));

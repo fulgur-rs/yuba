@@ -19,7 +19,38 @@ use ttf_parser::{Face, GlyphId, Tag};
 pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 /// A handle local to the document that registered it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct FontId(pub(crate) usize);
+pub struct FontId {
+    pub(crate) slot: usize,
+    serial: u64,
+}
+impl FontId {
+    fn new(slot: usize) -> Result<Self> {
+        // Keep handles Copy even after their source document has been
+        // dropped. Allocate once per new font, never per run or glyph.
+        #[cfg(target_has_atomic = "64")]
+        #[allow(deprecated)] // try_update is unavailable on Rust 1.89.
+        let serial = {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+                .ok()
+        };
+        #[cfg(not(target_has_atomic = "64"))]
+        let serial = {
+            static NEXT: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+            let mut n = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+            n.checked_add(1).map(|next| {
+                *n = next;
+                next
+            })
+        };
+        Ok(Self {
+            slot,
+            serial: serial.ok_or_else(|| invalid("font handle space exhausted"))?,
+        })
+    }
+}
+
 /// A shaped glyph positioned at an absolute baseline in PDF points.
 #[derive(Clone, Copy)]
 pub struct Glyph<'a> {
@@ -29,6 +60,7 @@ pub struct Glyph<'a> {
     pub text: &'a str,
 }
 pub(crate) struct Font {
+    pub(crate) id: FontId,
     data: FontData,
     index: u32,
     axes: Vec<([u8; 4], f32)>,
@@ -45,12 +77,12 @@ impl<W: Write> Document<W> {
         index: u32,
         axes: &[([u8; 4], f32)],
     ) -> Result<FontId> {
-        if let Some(id) = self
+        if let Some(font) = self
             .fonts
             .iter()
-            .position(|f| Arc::ptr_eq(&f.data, &data) && f.index == index && f.axes == axes)
+            .find(|f| Arc::ptr_eq(&f.data, &data) && f.index == index && f.axes == axes)
         {
-            return Ok(FontId(id));
+            return Ok(font.id);
         }
         let face =
             Face::parse(data.as_ref().as_ref(), index).map_err(|_| invalid("invalid font face"))?;
@@ -63,22 +95,31 @@ impl<W: Write> Document<W> {
         if axes.iter().any(|(_, v)| !v.is_finite()) {
             return Err(invalid("invalid variation coordinate"));
         }
-        let id = self.fonts.len();
+        let slot = self.fonts.len();
+        let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         self.fonts.push(Font {
+            id,
             data,
             index,
             axes: axes.to_vec(),
             count,
-            key: format!("F{id}"),
+            key: format!("F{slot}"),
             reference: None,
             map: GlyphRemapper::new(),
             text: BTreeMap::new(),
         });
-        Ok(FontId(id))
+        Ok(id)
     }
     pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {
-        Some(self.fonts.get(font.0)?.data.as_ref().as_ref())
+        Some(
+            self.fonts
+                .get(font.slot)
+                .filter(|f| f.id == font)?
+                .data
+                .as_ref()
+                .as_ref(),
+        )
     }
 }
 impl<W: Write> Page<'_, W> {
@@ -154,7 +195,8 @@ impl<W: Write> Page<'_, W> {
         let font = self
             .doc
             .fonts
-            .get_mut(id.0)
+            .get_mut(id.slot)
+            .filter(|f| f.id == id)
             .ok_or_else(|| invalid("unknown font"))?;
         if size <= 0. || !size.is_finite() {
             return Err(invalid("invalid font size"));
@@ -186,7 +228,7 @@ impl<W: Write> Page<'_, W> {
             if let Some(count) = &mut self.drawing.segment_glyphs {
                 *count += 1;
             }
-            let font = &mut self.doc.fonts[id.0];
+            let font = &mut self.doc.fonts[id.slot];
             if g.id >= font.count || !g.x.is_finite() || !g.y.is_finite() {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid positioned glyph"));

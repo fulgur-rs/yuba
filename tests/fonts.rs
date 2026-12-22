@@ -274,3 +274,37 @@ fn clustered_glyphs_replace_only_the_shared_slice() {
         "日日本本"
     );
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP"]
+fn foreign_font_handle_cannot_alias_another_documents_first_font() {
+    let bytes = Arc::new(
+        std::fs::read(
+            std::env::var("YUBA_TEST_FONT")
+                .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let foreign = {
+        let mut other = Document::new(Vec::new()).unwrap();
+        other.register_font(bytes.clone(), 0, &[]).unwrap()
+    };
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let local = doc.register_font(bytes.clone(), 0, &[]).unwrap();
+    assert_ne!(foreign, local);
+    assert!(doc.font_bytes(foreign).is_none());
+    assert_eq!(local, doc.register_font(bytes.clone(), 0, &[]).unwrap());
+    let mut page = doc.start_page(100., 100.).unwrap();
+    let glyph = [Glyph {
+        id: 1,
+        x: 0.,
+        y: 50.,
+        text: " ",
+    }];
+    assert!(page.draw_glyphs(foreign, 12., &glyph).is_err());
+    #[cfg(feature = "text")]
+    assert!(page.draw_text(foreign, 12., [0., 0.], "").is_err());
+    page.finish().unwrap();
+    assert_eq!(doc.stats().glyphs, 0);
+    assert!(doc.finish().is_ok());
+}

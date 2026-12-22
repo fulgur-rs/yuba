@@ -334,7 +334,7 @@ impl<'a, W: Write> Page<'a, W> {
             if !self.drawing.fonts.is_empty() {
                 let mut fonts = resources.fonts();
                 for (id, r) in self.drawing.fonts {
-                    fonts.pair(Name(doc.fonts[id.0].key.as_bytes()), r);
+                    fonts.pair(Name(doc.fonts[id.slot].key.as_bytes()), r);
                 }
             }
             if !self.drawing.xobjects.is_empty() {

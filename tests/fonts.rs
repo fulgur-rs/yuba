@@ -25,7 +25,7 @@ fn japanese() {
     let font = doc.register_font(raw.clone(), 0, &[]).unwrap();
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
     assert!(std::ptr::eq(doc.font_bytes(font).unwrap(), raw.as_slice()));
-    for s in ["日本", "語末"] {
+    for s in ["日本", "語末", "日"] {
         let mut page = doc.start_page(300., 500.).unwrap();
         let mut x = 10.;
         for c in s.chars() {
@@ -36,7 +36,11 @@ fn japanese() {
                     id: face.glyph_index(c).unwrap().0,
                     x,
                     y: 420.,
-                    text: &c.to_string(),
+                    text: &if s == "日" {
+                        "日\u{e0100}".into()
+                    } else {
+                        c.to_string()
+                    },
                 }],
             )
             .unwrap();
@@ -69,6 +73,6 @@ fn japanese() {
             .unwrap()
             .split_whitespace()
             .collect::<String>(),
-        "日本語末"
+        "日本語末日\u{e0100}"
     );
 }

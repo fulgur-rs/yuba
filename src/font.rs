@@ -108,12 +108,22 @@ impl<W: Write> Page<'_, W> {
             .set_font(Name(font.key.as_bytes()), size);
         for g in glyphs {
             let cid = font.map.remap(g.id);
-            if !g.text.is_empty() {
-                font.text.entry(cid).or_insert_with(|| g.text.into());
+            // A single glyph can stand for several Unicode sequences. Keep
+            // the first ToUnicode mapping stable for pages already emitted.
+            let alternate = !g.text.is_empty()
+                && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text;
+            if alternate {
+                content
+                    .begin_marked_content_with_properties(Name(b"Span"))
+                    .properties()
+                    .actual_text(pdf_writer::TextStr(g.text));
             }
             content
                 .set_text_matrix([1., 0., 0., 1., g.x, g.y])
                 .show(Str(&cid.to_be_bytes()));
+            if alternate {
+                content.end_marked_content();
+            }
         }
         content.end_text();
         Ok(())

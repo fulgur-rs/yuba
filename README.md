@@ -24,6 +24,27 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `start_page_with` で印刷用の各ボックスを設定できます。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。
 
+## 透過と合成
+
+`Page::with_transparency` の中で塗りと線の不透明度、ブレンドモード、ソフトマスクを指定できます。省略した項目は外側の設定を引き継ぎます。描画処理がエラーを返しても描画状態は復元されます。出力済みの命令は取り消せません。
+
+重なる図形を一度に半透明にするには、先に `finish_as_group` でまとめてからグループに不透明度を適用します。グループは文書のページ数に含まれず、複数ページで再利用できます。グループ内部では本文を分割できません。
+
+```rust
+fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<()> {
+    let mut drawing = doc.start_page(200., 120.)?;
+    for x in [20., 80.] {
+        drawing.content().rect(x, 20., 100., 80.).fill_nonzero();
+    }
+    let group = drawing.finish_as_group(yuba::GroupOptions::default())?;
+    let mut page = doc.start_page(200., 120.)?;
+    page.with_transparency(yuba::Transparency::opacity(0.5), |p| p.draw_group(&group))?;
+    page.finish()
+}
+```
+
+`Transparency::mask` にグループと `MaskType::Alpha` または `MaskType::Luminosity` を指定します。輝度マスクには明示的な色空間を持つ分離グループが必要です。既定の分離グループは DeviceRGB を使います。
+
 ## 画像
 
 `Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
@@ -62,4 +83,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。透過の画素比較には pdftoppm と Ghostscript が必要です。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。

@@ -155,6 +155,7 @@ pub struct Page<'a, W: Write> {
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) segment_glyphs: Option<usize>,
+    pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
@@ -167,6 +168,7 @@ impl<'a, W: Write> Page<'a, W> {
             fonts: Default::default(),
             streams: Vec::new(),
             segment_glyphs: None,
+            states: Default::default(),
             xobjects: Default::default(),
         }
     }
@@ -214,7 +216,7 @@ impl<'a, W: Write> Page<'a, W> {
     }
     /// Use this drawing as a form without adding it to the page tree.
     pub fn finish_as_form(self, id: Ref) -> Result<()> {
-        self.emit(Some(id), |_| {}).map(|_| ())
+        self.emit(Some((id, None)), |_| {}).map(|_| ())
     }
     pub fn finish(self) -> Result<()> {
         self.finish_with(|_| {}).map(|_| ())
@@ -226,9 +228,9 @@ impl<'a, W: Write> Page<'a, W> {
     ) -> Result<Ref> {
         self.emit(None, extra)
     }
-    fn emit(
+    pub(crate) fn emit(
         self,
-        form: Option<Ref>,
+        form: Option<(Ref, Option<crate::GroupOptions>)>,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
         let doc = self.doc;
@@ -238,6 +240,12 @@ impl<'a, W: Write> Page<'a, W> {
         }
         let bytes = w.finish_content(self.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
+            if !self.states.is_empty() {
+                let mut states = resources.ext_g_states();
+                for id in self.states {
+                    states.pair(Name(format!("GS{}", id.get()).as_bytes()), id);
+                }
+            }
             if !self.fonts.is_empty() {
                 let mut fonts = resources.fonts();
                 for (id, r) in self.fonts {
@@ -251,11 +259,20 @@ impl<'a, W: Write> Page<'a, W> {
                 }
             }
         };
-        let id = if let Some(id) = form {
+        let id = if let Some((id, group)) = form {
             let bytes = encode(bytes, doc.compress)?;
             w.object(id, |c| {
                 let mut f = c.form_xobject(id, &bytes);
                 f.bbox(self.settings.media);
+                if let Some(options) = group {
+                    let mut g = f.group();
+                    g.transparency()
+                        .isolated(options.isolated)
+                        .knockout(options.knockout);
+                    if options.isolated {
+                        g.color_space().device_rgb();
+                    }
+                }
                 if doc.compress {
                     f.filter(pdf_writer::Filter::FlateDecode);
                 }

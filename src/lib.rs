@@ -6,7 +6,10 @@ pub use image::{ImageId, PixelFormat};
 mod metadata;
 pub use metadata::{Metadata, Timestamp};
 mod page;
+mod transparency;
 pub use font::{FontData, FontId, Glyph};
+pub use pdf_writer::types::{BlendMode, MaskType};
+pub use transparency::{Group, GroupOptions, Transparency};
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
@@ -46,6 +49,8 @@ pub struct Document<W: Write> {
     pages: u32,
     compress: bool,
     fonts: Vec<font::Font>,
+    owner: std::sync::Arc<()>,
+    states: std::collections::HashMap<transparency::StateKey, Ref>,
     images: std::collections::HashMap<ImageId, Ref>,
 }
 impl<W: Write> Document<W> {
@@ -65,6 +70,8 @@ impl<W: Write> Document<W> {
             pages: 0,
             compress: false,
             fonts: Vec::new(),
+            owner: Default::default(),
+            states: Default::default(),
             images: Default::default(),
         })
     }

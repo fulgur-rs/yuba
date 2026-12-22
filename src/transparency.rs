@@ -1,0 +1,140 @@
+use crate::{BlendMode, MaskType, Page, writer::invalid};
+use pdf_writer::{Name, Ref};
+use std::{
+    io::{Result, Write},
+    sync::Arc,
+};
+
+/// A reusable transparency group in its source page's PDF coordinates.
+#[derive(Debug, Clone)]
+pub struct Group {
+    owner: Arc<()>,
+    id: Ref,
+    isolated: bool,
+}
+
+/// Isolated groups start with a transparent RGB backdrop. Nonisolated
+/// groups inherit the parent blending space and backdrop.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupOptions {
+    pub isolated: bool,
+    pub knockout: bool,
+}
+impl Default for GroupOptions {
+    fn default() -> Self {
+        Self {
+            isolated: true,
+            knockout: false,
+        }
+    }
+}
+
+/// Omitted parameters inherit their current values. Opacities must be in 0..=1.
+/// To composite overlapping objects as a unit, paint a group inside the scope.
+#[derive(Debug, Clone, Default)]
+pub struct Transparency {
+    pub fill: Option<f32>,
+    pub stroke: Option<f32>,
+    pub blend: Option<BlendMode>,
+    pub mask: Option<(Group, MaskType)>,
+}
+impl Transparency {
+    pub fn opacity(value: f32) -> Self {
+        Self {
+            fill: Some(value),
+            stroke: Some(value),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StateKey {
+    fill: Option<u32>,
+    stroke: Option<u32>,
+    blend: Option<BlendMode>,
+    mask: Option<(Ref, MaskType)>,
+}
+impl<W: Write> Page<'_, W> {
+    /// Emit the current drawing as a Form XObject outside the page tree.
+    /// Like other forms, groups cannot contain segmented content.
+    pub fn finish_as_group(self, options: GroupOptions) -> Result<Group> {
+        let id = self.doc.reserve()?;
+        let group = Group {
+            owner: self.doc.owner.clone(),
+            id,
+            isolated: options.isolated,
+        };
+        self.emit(Some((id, Some(options))), |_| {})?;
+        Ok(group)
+    }
+    fn group_ref(&self, group: &Group) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.doc.owner, &group.owner) {
+            return Err(invalid("group belongs to another document"));
+        }
+        Ok(group.id)
+    }
+    /// Draw a reusable group using the current transformation matrix.
+    pub fn draw_group(&mut self, group: &Group) -> Result<()> {
+        let id = self.group_ref(group)?;
+        self.draw_form(&format!("G{}", id.get()), id)
+    }
+    /// Apply graphics parameters for the duration of the callback. The callback
+    /// may flush content. Returning an error restores state but keeps emitted marks.
+    pub fn with_transparency(
+        &mut self,
+        style: Transparency,
+        draw: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        for value in [style.fill, style.stroke].into_iter().flatten() {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(invalid("invalid opacity"));
+            }
+        }
+        let mask = if let Some((group, kind)) = style.mask {
+            if kind == MaskType::Luminosity && !group.isolated {
+                return Err(invalid(
+                    "luminosity mask requires an explicit group color space",
+                ));
+            }
+            Some((self.group_ref(&group)?, kind))
+        } else {
+            None
+        };
+        let key = StateKey {
+            fill: style.fill.map(f32::to_bits),
+            stroke: style.stroke.map(f32::to_bits),
+            blend: style.blend,
+            mask,
+        };
+        let id = if let Some(&id) = self.doc.states.get(&key) {
+            id
+        } else {
+            let id = self.doc.reserve()?;
+            self.doc.object(id, |chunk| {
+                let mut gs = chunk.ext_graphics(id);
+                if let Some(v) = style.fill {
+                    gs.non_stroking_alpha(v);
+                }
+                if let Some(v) = style.stroke {
+                    gs.stroking_alpha(v);
+                }
+                if let Some(mode) = style.blend {
+                    gs.blend_mode(mode);
+                }
+                if let Some((group, kind)) = mask {
+                    gs.soft_mask().subtype(kind).group(group);
+                }
+            })?;
+            self.doc.states.insert(key, id);
+            id
+        };
+        self.states.insert(id);
+        self.content
+            .save_state()
+            .set_parameters(Name(format!("GS{}", id.get()).as_bytes()));
+        let result = draw(self);
+        self.content.restore_state();
+        result
+    }
+}

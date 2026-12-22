@@ -103,6 +103,8 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 ## メタデータ
 
+`Document::set_viewer_preferences` でページ配置、初期パネル、見開きの進行方向、タイトル表示とウィンドウの設定を指定できます。見開き単位の表示とレイヤーパネルには PDF 1.5 以上、添付ファイルパネルには PDF 1.6 以上が必要です。
+
 `finish_with_metadata` は確定ページ数を使い、文書情報辞書と任意の XMP を末尾に直接書き込みます。PDF 2.0 のタイトルや著者は XMP にのみ出力します。日時の省略部分は年初・月初・午前 0 時で補い、UTC として扱います。
 
 ## 構成

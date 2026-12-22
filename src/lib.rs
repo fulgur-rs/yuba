@@ -14,6 +14,8 @@ mod transparency;
 pub use font::{FontData, FontId, Glyph, GlyphStroke};
 pub use pdf_writer::types::{BlendMode, MaskType};
 pub use transparency::{Group, GroupOptions, Transparency};
+mod viewer;
+pub use viewer::{PageLayout, PageMode, ReadingDirection, ViewerPreferences};
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
@@ -50,6 +52,7 @@ pub struct DocumentStats {
 pub struct Document<W: Write> {
     writer: Writer<W>,
     catalog: Ref,
+    view: ViewerPreferences,
     tree: Vec<page::Node>,
     open: bool,
     pages: u32,
@@ -72,6 +75,7 @@ impl<W: Write> Document<W> {
         Ok(Self {
             writer,
             catalog,
+            view: Default::default(),
             tree: Vec::new(),
             open: false,
             pages: 0,
@@ -159,6 +163,7 @@ impl<W: Write> Document<W> {
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
+            self.view.write(&mut catalog);
             extra(&mut catalog);
         })?;
         self.writer.finish(self.catalog, info)

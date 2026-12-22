@@ -152,6 +152,7 @@ impl<W: Write> Document<W> {
         if self.gradients.contains_key(&key) {
             return Ok(key);
         }
+        let colors = self.colors;
         let kind = match shape {
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
@@ -172,11 +173,7 @@ impl<W: Write> Document<W> {
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    match count {
-                        1 => mesh.color_space().device_gray(),
-                        3 => mesh.color_space().device_rgb(),
-                        _ => mesh.color_space().device_cmyk(),
-                    }
+                    colors.write(mesh.color_space(), count);
                 })?;
                 self.gradients.insert(
                     key,
@@ -246,11 +243,7 @@ impl<W: Write> Document<W> {
             } else {
                 shading.coords(coords.iter().copied()).extend([true, true]);
             }
-            match count {
-                1 => shading.color_space().device_gray(),
-                3 => shading.color_space().device_rgb(),
-                _ => shading.color_space().device_cmyk(),
-            }
+            colors.write(shading.color_space(), count);
         })?;
         self.gradients.insert(
             key,

@@ -324,6 +324,7 @@ impl<'a, W: Write> Page<'a, W> {
         }
         let bytes = w.finish_content(self.drawing.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
+            doc.colors.resources(&mut resources);
             if !self.drawing.patterns.is_empty() {
                 let mut patterns = resources.patterns();
                 for id in self.drawing.patterns {
@@ -396,7 +397,7 @@ impl<'a, W: Write> Page<'a, W> {
                             .isolated(options.isolated)
                             .knockout(options.knockout);
                         if options.isolated {
-                            g.color_space().device_rgb();
+                            doc.colors.write(g.color_space(), 3);
                         }
                     }
                     data.filters(&mut f, doc.compress.then_some(Name(b"FlateDecode")));
@@ -476,6 +477,7 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
+        self.colors_locked = true;
         self.open = true;
         let id = self.writer.reserve()?;
         let annotations = defer.then(|| self.annotation_list(id)).transpose()?;

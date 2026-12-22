@@ -85,13 +85,26 @@ impl<W: Write> Document<W> {
                 gray.write_all(&opacity[..n])?;
             }
             if !opaque {
-                mask =
-                    Some(self.image_plane(width, height, 1, &gray.finish()?, None, interpolate)?);
+                mask = Some(self.image_plane(
+                    width,
+                    height,
+                    None,
+                    &gray.finish()?,
+                    None,
+                    interpolate,
+                )?);
             }
         } else {
             pixels.write_all(data)?;
         }
-        let id = self.image_plane(width, height, colors, &pixels.finish()?, mask, interpolate)?;
+        let id = self.image_plane(
+            width,
+            height,
+            Some(colors),
+            &pixels.finish()?,
+            mask,
+            interpolate,
+        )?;
         self.images.insert(key, id);
         Ok(key)
     }
@@ -99,20 +112,22 @@ impl<W: Write> Document<W> {
         &mut self,
         w: u32,
         h: u32,
-        colors: usize,
+        colors: Option<usize>,
         bytes: &[u8],
         mask: Option<Ref>,
         interpolate: bool,
     ) -> Result<Ref> {
+        let defaults = self.colors;
         let data = self.writer.stream_data(bytes)?;
         let id = self.reserve()?;
         self.object(id, |chunk| {
             let mut image = chunk.image_xobject(id, data.bytes());
             image.width(w as i32).height(h as i32).bits_per_component(8);
-            match colors {
-                1 => image.color_space().device_gray(),
-                3 => image.color_space().device_rgb(),
-                _ => image.color_space().device_cmyk(),
+            if let Some(channels) = colors {
+                defaults.write(image.color_space(), channels);
+            } else {
+                // Soft-mask samples represent opacity, not color.
+                image.color_space().device_gray();
             }
             data.filters(&mut image, Some(Name(b"FlateDecode")));
             if interpolate {
@@ -183,16 +198,13 @@ impl<W: Write> Document<W> {
                     hash.update(b"JPEG").update(data);
                     let key = ImageId(hash.finalize().into());
                     if !self.images.contains_key(&key) {
+                        let defaults = self.colors;
                         let data = self.writer.stream_data(data)?;
                         let id = self.reserve()?;
                         self.object(id, |chunk| {
                             let mut image = chunk.image_xobject(id, data.bytes());
                             image.width(w as i32).height(h as i32).bits_per_component(8);
-                            if info.components == 1 {
-                                image.color_space().device_gray()
-                            } else {
-                                image.color_space().device_rgb()
-                            }
+                            defaults.write(image.color_space(), info.components as usize);
                             data.filters(&mut image, Some(Name(b"DCTDecode")));
                         })?;
                         self.images.insert(key, id);

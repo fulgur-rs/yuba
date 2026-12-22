@@ -1,4 +1,6 @@
 //! Streaming PDF generation for non-seekable output.
+mod color;
+pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;
 mod gradient;
 mod image;
@@ -64,6 +66,9 @@ pub struct DocumentStats {
 pub struct Document<W: Write> {
     writer: Writer<W>,
     catalog: Ref,
+    profiles: color::Profiles,
+    colors: color::Defaults,
+    colors_locked: bool,
     view: ViewerPreferences,
     labels: labels::Labels,
     tags: Option<Box<tagging::Structure>>,
@@ -99,6 +104,9 @@ impl<W: Write> Document<W> {
         Ok(Self {
             writer,
             catalog,
+            profiles: Default::default(),
+            colors: Default::default(),
+            colors_locked: false,
             view: Default::default(),
             labels: Default::default(),
             tags: None,
@@ -126,6 +134,7 @@ impl<W: Write> Document<W> {
             return Err(invalid("unfinished page"));
         }
         settings.validate()?;
+        self.colors_locked = true;
         self.open = true;
         Ok(Page::new(self, settings))
     }
@@ -202,6 +211,12 @@ impl<W: Write> Document<W> {
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
+            if let Some(id) = self.profiles.intent {
+                catalog
+                    .insert(pdf_writer::Name(b"OutputIntents"))
+                    .array()
+                    .item(id);
+            }
             if let Some(id) = structure {
                 catalog.pair(pdf_writer::Name(b"StructTreeRoot"), id);
                 catalog.mark_info().marked(true);

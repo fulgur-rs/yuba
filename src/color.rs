@@ -1,0 +1,221 @@
+//! Document color defaults and output conditions.
+use crate::{Document, writer::invalid};
+pub use pdf_writer::types::OutputIntentSubtype;
+use pdf_writer::{
+    Name, Ref, TextStr,
+    writers::{ColorSpace, OutputIntent, Resources},
+};
+use std::{
+    collections::HashMap,
+    io::{Result, Write},
+};
+
+/// ICC v2.1 sRGB display profile.
+pub const SRGB: &[u8] = include_bytes!("../assets/icc/sRGB.icc");
+/// ICC v2.1 gray display profile with the sRGB tone response.
+pub const SGRAY: &[u8] = include_bytes!("../assets/icc/sGray.icc");
+
+/// Content identifier. Register the same bytes in each document using the profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IccProfileId {
+    digest: [u8; 32],
+    channels: u8,
+}
+impl IccProfileId {
+    /// One for gray, three for RGB, four for CMYK.
+    pub fn channels(self) -> u8 {
+        self.channels
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Profiles {
+    entries: HashMap<IccProfileId, (Ref, bool)>,
+    pub(crate) intent: Option<Ref>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Defaults {
+    gray: Option<Ref>,
+    rgb: Option<Ref>,
+    cmyk: Option<Ref>,
+}
+
+impl Defaults {
+    pub fn resources(self, resources: &mut Resources<'_>) {
+        if self.gray.is_none() && self.rgb.is_none() && self.cmyk.is_none() {
+            return;
+        }
+        let mut spaces = resources.color_spaces();
+        for (key, profile) in [
+            (Name(b"DefaultGray"), self.gray),
+            (Name(b"DefaultRGB"), self.rgb),
+            (Name(b"DefaultCMYK"), self.cmyk),
+        ] {
+            if let Some(id) = profile {
+                spaces.insert(key).start::<ColorSpace>().icc_based(id);
+            }
+        }
+    }
+
+    pub fn write(self, space: ColorSpace<'_>, channels: usize) {
+        let id = match channels {
+            1 => self.gray,
+            3 => self.rgb,
+            _ => self.cmyk,
+        };
+        match (id, channels) {
+            (Some(id), _) => space.icc_based(id),
+            (None, 1) => space.device_gray(),
+            (None, 3) => space.device_rgb(),
+            _ => space.device_cmyk(),
+        }
+    }
+}
+
+fn u32_at(data: &[u8], start: usize) -> usize {
+    u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize
+}
+
+fn inspect(data: &[u8], version: (u8, u8)) -> Result<(u8, bool)> {
+    if data.len() < 132
+        || data.len() != u32_at(data, 0)
+        || &data[36..40] != b"acsp"
+        || !matches!(&data[20..24], b"XYZ " | b"Lab ")
+    {
+        return Err(invalid("invalid ICC header"));
+    }
+    let max = match version {
+        (1, 4) => (2, 2),
+        (1, 5) => (4, 0),
+        (1, 6) => (4, 1),
+        (1, 7) => (4, 2),
+        _ => (4, 3),
+    };
+    if !matches!(data[8], 2 | 4) || (data[8], data[9] >> 4) > max {
+        return Err(invalid("unsupported ICC version for this PDF"));
+    }
+    let output = match &data[12..16] {
+        b"mntr" | b"prtr" => true,
+        b"scnr" | b"spac" => false,
+        _ => return Err(invalid("unsupported ICC profile class")),
+    };
+    let channels = match &data[16..20] {
+        b"GRAY" => 1,
+        b"RGB " => 3,
+        b"CMYK" => 4,
+        _ => return Err(invalid("unsupported ICC color space")),
+    };
+    let count = u32_at(data, 128);
+    if count == 0 || count > (data.len() - 132) / 12 {
+        return Err(invalid("invalid ICC tag directory"));
+    }
+    let end = 132 + 12 * count;
+    for tag in data[132..end].as_chunks::<12>().0 {
+        let offset = u32_at(tag, 4);
+        let size = u32_at(tag, 8);
+        if offset < end
+            || !offset.is_multiple_of(4)
+            || size < 8
+            || size > data.len().saturating_sub(offset)
+        {
+            return Err(invalid("invalid ICC tag bounds"));
+        }
+    }
+    Ok((channels, output))
+}
+
+impl<W: Write> Document<W> {
+    /// Embed a gray, RGB or CMYK ICC profile once. The source buffer can be
+    /// released after registration. Checks header fields and tag bounds,
+    /// leaving the validity of the color transforms to the profile provider.
+    pub fn register_icc_profile(&mut self, data: &[u8]) -> Result<IccProfileId> {
+        let (channels, output) = inspect(data, self.version())?;
+        let key = IccProfileId {
+            channels,
+            digest: blake3::hash(data).into(),
+        };
+        if self.profiles.entries.contains_key(&key) {
+            return Ok(key);
+        }
+        let stream = self.writer.stream_data(data)?;
+        let id = self.reserve()?;
+        self.object(id, |chunk| {
+            let mut profile = chunk.icc_profile(id, stream.bytes());
+            profile.n(channels.into());
+            stream.filters(&mut profile, None);
+        })?;
+        self.profiles.entries.insert(key, (id, output));
+        Ok(key)
+    }
+
+    fn check_color_defaults(&self) -> Result<()> {
+        if self.colors_locked || !self.images.is_empty() || !self.gradients.is_empty() {
+            return Err(invalid(
+                "set color defaults before drawing or registering paint resources",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Interpret matching color components using this profile on all pages,
+    /// forms, tiles, gradients and images. Samples are not converted. Set the
+    /// defaults before the first drawing or paint resource registration.
+    pub fn set_default_profile(&mut self, profile: IccProfileId) -> Result<()> {
+        self.check_color_defaults()?;
+        let &(id, _) = self
+            .profiles
+            .entries
+            .get(&profile)
+            .ok_or_else(|| invalid("unregistered ICC profile"))?;
+        match profile.channels {
+            1 => self.colors.gray = Some(id),
+            3 => self.colors.rgb = Some(id),
+            _ => self.colors.cmyk = Some(id),
+        }
+        Ok(())
+    }
+
+    /// Set the RGB and gray defaults to the built-in sRGB and sGray profiles.
+    /// CMYK remains unchanged.
+    pub fn use_srgb(&mut self) -> Result<()> {
+        self.check_color_defaults()?;
+        for bytes in [SRGB, SGRAY] {
+            let profile = self.register_icc_profile(bytes)?;
+            self.set_default_profile(profile)?;
+        }
+        Ok(())
+    }
+
+    /// Specify a single target output condition using a display or printer
+    /// profile. Setting an intent alone makes no conformance declaration.
+    pub fn set_output_intent(
+        &mut self,
+        profile: IccProfileId,
+        subtype: OutputIntentSubtype<'_>,
+        identifier: &str,
+        info: Option<&str>,
+    ) -> Result<()> {
+        let Some(&(dest, true)) = self.profiles.entries.get(&profile) else {
+            return Err(invalid(
+                "output intent requires a registered display or printer profile",
+            ));
+        };
+        if identifier.trim().is_empty() || self.profiles.intent.is_some() {
+            return Err(invalid("missing identifier or duplicate output intent"));
+        }
+        let id = self.reserve()?;
+        self.object(id, |chunk| {
+            let mut intent = chunk.indirect(id).start::<OutputIntent>();
+            intent
+                .subtype(subtype)
+                .output_condition_identifier(TextStr(identifier))
+                .dest_output_profile(dest);
+            if let Some(info) = info {
+                intent.info(TextStr(info));
+            }
+        })?;
+        self.profiles.intent = Some(id);
+        Ok(())
+    }
+}

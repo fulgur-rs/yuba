@@ -26,6 +26,17 @@ impl<W: Write> Document<W> {
         format: PixelFormat,
         data: &[u8],
     ) -> Result<ImageId> {
+        self.register_pixels_with_interpolation(width, height, format, data, false)
+    }
+    /// As register_pixels, with a smoothing hint applied to both color and mask.
+    pub fn register_pixels_with_interpolation(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: &[u8],
+        interpolate: bool,
+    ) -> Result<ImageId> {
         use PixelFormat::*;
         let (colors, alpha) = match format {
             Gray => (1, false),
@@ -47,7 +58,7 @@ impl<W: Write> Document<W> {
             return Err(invalid("invalid image dimensions or sample count"));
         }
         let mut hash = blake3::Hasher::new();
-        hash.update(&[format as u8])
+        hash.update(&[format as u8, interpolate as u8])
             .update(&width.to_le_bytes())
             .update(&height.to_le_bytes())
             .update(data);
@@ -74,12 +85,13 @@ impl<W: Write> Document<W> {
                 gray.write_all(&opacity[..n])?;
             }
             if !opaque {
-                mask = Some(self.image_plane(width, height, 1, &gray.finish()?, None)?);
+                mask =
+                    Some(self.image_plane(width, height, 1, &gray.finish()?, None, interpolate)?);
             }
         } else {
             pixels.write_all(data)?;
         }
-        let id = self.image_plane(width, height, colors, &pixels.finish()?, mask)?;
+        let id = self.image_plane(width, height, colors, &pixels.finish()?, mask, interpolate)?;
         self.images.insert(key, id);
         Ok(key)
     }
@@ -90,6 +102,7 @@ impl<W: Write> Document<W> {
         colors: usize,
         bytes: &[u8],
         mask: Option<Ref>,
+        interpolate: bool,
     ) -> Result<Ref> {
         let id = self.reserve()?;
         self.object(id, |chunk| {
@@ -101,6 +114,9 @@ impl<W: Write> Document<W> {
                 _ => image.color_space().device_cmyk(),
             }
             image.filter(Filter::FlateDecode);
+            if interpolate {
+                image.interpolate(true);
+            }
             if let Some(mask) = mask {
                 image.s_mask(mask);
             }

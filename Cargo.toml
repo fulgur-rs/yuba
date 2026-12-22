@@ -10,7 +10,7 @@ pdf-writer = "0.14.0"
 xmp-writer = "0.3.2"
 flate2 = "1"
 blake3 = "1.8"
-image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+image = { version = "0.25.6", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
 zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 subsetter = { version = "0.2.6", features = ["variable-fonts"] }
 ttf-parser = "0.25.1"

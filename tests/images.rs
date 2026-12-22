@@ -99,3 +99,28 @@ fn encoded_rasters_and_limits() {
         }
     }
 }
+
+#[test]
+fn interpolation_distinguishes_both_color_and_alpha_planes() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let samples = [255, 0, 0, 64];
+    let a = doc.register_pixels(1, 1, PixelFormat::Rgba, &samples)?;
+    let b = doc.register_pixels_with_interpolation(1, 1, PixelFormat::Rgba, &samples, true)?;
+    assert_ne!(a, b);
+    assert_eq!(
+        a,
+        doc.register_pixels_with_interpolation(1, 1, PixelFormat::Rgba, &samples, false)?
+    );
+    let mut page = doc.start_page(20., 10.)?;
+    page.draw_image(a, PageBox::new(0., 0., 10., 10.))?;
+    page.draw_image(b, PageBox::new(10., 0., 20., 10.))?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/Interpolate true")
+            .count(),
+        2
+    );
+    Ok(())
+}

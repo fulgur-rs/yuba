@@ -21,6 +21,7 @@ pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct FontId(pub(crate) usize);
 /// A shaped glyph positioned at an absolute baseline in PDF points.
+#[derive(Clone, Copy)]
 pub struct Glyph<'a> {
     pub id: u16,
     pub x: f32,
@@ -81,32 +82,56 @@ impl<W: Write> Document<W> {
     }
 }
 impl<W: Write> Page<'_, W> {
+    /// Split large text pages between complete operators without closing
+    /// the current text object. Do not enable for single-stream forms.
+    pub fn stream_text(&mut self) {
+        self.segment_glyphs.get_or_insert(0);
+    }
+
     pub fn draw_glyphs(&mut self, id: FontId, size: f32, glyphs: &[Glyph<'_>]) -> Result<()> {
+        self.draw_glyphs_iter(id, size, glyphs.iter().copied())
+    }
+
+    /// Consume positioned glyphs directly. Invalid glyph data encountered
+    /// mid-run invalidates this document, as earlier bytes may already be sent.
+    pub fn draw_glyphs_iter<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+    ) -> Result<()> {
+        let mut glyphs = glyphs.into_iter().peekable();
         let font = self
             .doc
             .fonts
             .get_mut(id.0)
             .ok_or_else(|| invalid("unknown font"))?;
-        if size <= 0.
-            || !size.is_finite()
-            || glyphs
-                .iter()
-                .any(|g| g.id >= font.count || !g.x.is_finite() || !g.y.is_finite())
-        {
-            return Err(invalid("invalid positioned glyph"));
+        if size <= 0. || !size.is_finite() {
+            return Err(invalid("invalid font size"));
         }
-        if glyphs.is_empty() {
+        if glyphs.peek().is_none() {
             return Ok(());
         }
         if font.reference.is_none() {
             font.reference = Some(self.doc.writer.reserve()?);
         }
         self.fonts.insert(id, font.reference.unwrap());
-        let content = &mut self.content;
-        content
+        self.content
             .begin_text()
             .set_font(Name(font.key.as_bytes()), size);
         for g in glyphs {
+            if self.segment_glyphs == Some(1024) {
+                self.flush_content()?;
+            }
+            if let Some(count) = &mut self.segment_glyphs {
+                *count += 1;
+            }
+            let font = &mut self.doc.fonts[id.0];
+            if g.id >= font.count || !g.x.is_finite() || !g.y.is_finite() {
+                self.doc.writer.invalidate();
+                return Err(invalid("invalid positioned glyph"));
+            }
+            let content = &mut self.content;
             let cid = font.map.remap(g.id);
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
@@ -125,7 +150,7 @@ impl<W: Write> Page<'_, W> {
                 content.end_marked_content();
             }
         }
-        content.end_text();
+        self.content.end_text();
         Ok(())
     }
 }

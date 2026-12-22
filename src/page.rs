@@ -78,6 +78,7 @@ pub struct Page<'a, W: Write> {
     bounds: Rect,
     pub(crate) content: Content,
     streams: Vec<Ref>,
+    pub(crate) segment_glyphs: Option<usize>,
     forms: std::collections::BTreeMap<String, Ref>,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
 }
@@ -89,6 +90,7 @@ impl<'a, W: Write> Page<'a, W> {
             content: Content::new(),
             fonts: Default::default(),
             streams: Vec::new(),
+            segment_glyphs: None,
             forms: Default::default(),
         }
     }
@@ -122,6 +124,9 @@ impl<'a, W: Write> Page<'a, W> {
         let id = write_stream(&mut self.doc.writer, bytes, self.doc.compress)?;
         self.doc.writer.drain()?;
         self.streams.push(id);
+        if let Some(count) = &mut self.segment_glyphs {
+            *count = 0;
+        }
         Ok(())
     }
     /// Use this drawing as a form without adding it to the page tree.

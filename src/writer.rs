@@ -39,6 +39,9 @@ impl<W: Write> Writer<W> {
             failed: false,
         })
     }
+    pub fn invalidate(&mut self) {
+        self.failed = true;
+    }
     pub fn position(&self) -> u64 {
         self.pos
     }

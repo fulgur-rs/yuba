@@ -80,3 +80,71 @@ fn japanese() {
         "日本語末日\u{e0100}"
     );
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftotext and qpdf"]
+fn large_run_keeps_one_text_object_across_streams() {
+    let data = Arc::new(
+        std::fs::read(
+            std::env::var("YUBA_TEST_FONT")
+                .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let id = ttf_parser::Face::parse(&data, 0)
+        .unwrap()
+        .glyph_index('文')
+        .unwrap()
+        .0;
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let font = doc.register_font(data.clone(), 0, &[]).unwrap();
+    let glyph = |i: usize| Glyph {
+        id,
+        x: 10. + (i % 50) as f32 * 10.,
+        y: 590. - (i / 50) as f32 * 12.,
+        text: "文",
+    };
+    doc.compress_content(true);
+    let mut page = doc.start_page(520., 610.).unwrap();
+    page.stream_text();
+    page.draw_glyphs_iter(font, 10., (0..2049).map(glyph))
+        .unwrap();
+    page.finish().unwrap();
+    let bytes = doc.finish().unwrap();
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("segmented.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+    let checked = Command::new("qpdf")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = Command::new("pdftotext")
+        .arg(&path)
+        .arg("-")
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(checked.status.success(), "{:?}", checked);
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>(),
+        "文".repeat(2049)
+    );
+    let mut doc = Document::new(std::io::sink()).unwrap();
+    let font = doc.register_font(data, 0, &[]).unwrap();
+    let mut page = doc.start_page(520., 610.).unwrap();
+    page.stream_text();
+    let bad = Glyph {
+        x: f32::NAN,
+        ..glyph(0)
+    };
+    assert!(
+        page.draw_glyphs_iter(font, 10., (0..1025).map(glyph).chain([bad]))
+            .is_err()
+    );
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+}

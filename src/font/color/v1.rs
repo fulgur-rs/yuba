@@ -57,7 +57,6 @@ impl<W: Write> Page<'_, W> {
         let mut forms = brush::Forms::default();
         let mut backdrops = Vec::new();
         let mut gradient = None;
-        let mut atop_base = false;
         let mut events = 0usize;
         let mut foreground = None;
         let bounds = walk(
@@ -76,6 +75,7 @@ impl<W: Write> Page<'_, W> {
                     Event::BeginMask(_) => self.begin_group(bounds)?,
                     Event::FinishMask(key, t) => {
                         self.set_group_bounds(bounds)?;
+                        let isolate = !self.drawing.states.is_empty();
                         let art = self.end_group(Default::default())?;
                         if let Some(mut mask) = self.layer_outline(id, face, key, outlines)? {
                             if !t.is_identity() {
@@ -84,10 +84,17 @@ impl<W: Write> Page<'_, W> {
                                 self.draw_group(&mask)?;
                                 mask = self.end_group(Default::default())?;
                             }
-                            // Atop only needs the product of both alphas. Paint the
-                            // outline through the child alpha so nested soft masks
-                            // cannot replace the outline clip in Ghostscript.
-                            let (mask, art) = if atop_base { (art, mask) } else { (mask, art) };
+                            // Isolate child graphics states so Ghostscript
+                            // keeps the outer outline mask when a child uses
+                            // its own soft mask. Preserve the child's RGB for
+                            // composites that also need its color.
+                            let art = if isolate {
+                                self.begin_group(bounds)?;
+                                self.draw_group(&art)?;
+                                self.end_group(Default::default())?
+                            } else {
+                                art
+                            };
                             self.with_transparency(
                                 Transparency {
                                     mask: Some((mask, crate::MaskType::Alpha)),
@@ -104,15 +111,13 @@ impl<W: Write> Page<'_, W> {
                         gradient = brush.fill(self, area, &mut forms)?.map(|id| (id, t, area));
                         self.content().restore_state();
                     }
-                    Event::Backdrop(atop) => {
-                        atop_base = atop;
+                    Event::Backdrop(_) => {
                         gradient = None;
                         self.begin_group(bounds)?;
                     }
                     Event::Source(base) => {
-                        atop_base = false;
                         self.set_group_bounds(bounds)?;
-                        backdrops.push(self.end_group(Default::default())?);
+                        let backdrop = self.end_group(Default::default())?;
                         self.begin_group(bounds)?;
                         // Atop = B_alpha * (S_premul + (1 - S_alpha) * B_color).
                         // Seed the source group with the unassociated base color.
@@ -153,8 +158,9 @@ impl<W: Write> Page<'_, W> {
                                 }
                             }
                             Base::Empty => {}
-                            Base::Mixed => return Err(unsupported("multicolor COLR Atop base")),
+                            Base::Mixed => composite::seed_atop(self, bounds, &backdrop)?,
                         }
+                        backdrops.push(backdrop);
                     }
                     Event::Compose(mode) => {
                         self.set_group_bounds(bounds)?;
@@ -496,6 +502,13 @@ fn transformed_brush(mut paint: Paint<'_>, left: usize) -> Result<bool> {
     Err(invalid("COLR glyph exceeds paint budget"))
 }
 
+fn charge_replays(start: usize, left: usize, extra_visits: usize) -> Result<usize> {
+    (start - left)
+        .checked_mul(extra_visits)
+        .and_then(|extra| left.checked_sub(extra))
+        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))
+}
+
 fn walk<'a>(
     colr: &mut Instance<'a>,
     palette: &mut Palette<'a>,
@@ -572,7 +585,9 @@ fn walk<'a>(
                 // conservative rectangle, including transformed outlines.
                 let seed = if discarded == 0 && matches!(mode, Composite::Atop) {
                     if matches!(current_base, Base::Mixed) {
-                        return Err(unsupported("multicolor COLR Atop base"));
+                        // The base supplies premultiplied color, inverse
+                        // alpha for division, and the final alpha mask.
+                        left = charge_replays(start, left, 2)?;
                     }
                     current_base
                 } else {
@@ -599,10 +614,7 @@ fn walk<'a>(
                 // alpha in Xor. Charge repeated visits including any nested
                 // arithmetic before emitting a reusable composite.
                 if let Composite::Arithmetic { xor } = mode {
-                    left = (start - left)
-                        .checked_mul(if xor { 3 } else { 2 })
-                        .and_then(|extra| left.checked_sub(extra))
-                        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
+                    left = charge_replays(start, left, if xor { 3 } else { 2 })?;
                 }
                 clip = previous;
                 if discarded == 0 {

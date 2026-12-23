@@ -1,6 +1,7 @@
 use super::*;
 mod arithmetic;
 use crate::{BlendMode, MaskType};
+pub(super) use arithmetic::seed_atop;
 use read_fonts::tables::colr::CompositeMode as Mode;
 
 #[derive(Clone, Copy)]

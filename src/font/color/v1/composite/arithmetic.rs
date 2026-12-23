@@ -125,12 +125,28 @@ pub(super) fn draw(
         &source,
         if xor { Channel::XorRgb } else { Channel::Rgb },
     )?;
-    // PDF expects unassociated RGB. ColorDodge(x, 1-alpha) divides
-    // by alpha. The luminosity mask makes zero-alpha pixels invisible.
-    let complement = inverse(p, b, alpha.clone(), MaskType::Luminosity)?;
     p.begin_group(b)?;
     p.draw_group(&rgb)?;
-    p.with_transparency(blend(BlendMode::ColorDodge), |p| p.draw_group(&complement))?;
+    unassociate(p, b, alpha.clone(), MaskType::Luminosity)?;
     let color = p.end_group(Default::default())?;
     p.with_transparency(mask(alpha, MaskType::Luminosity), |p| p.draw_group(&color))
+}
+
+// PDF expects unassociated RGB. ColorDodge(x, 1-alpha) divides
+// by alpha. The final mask makes zero-alpha pixels invisible.
+fn unassociate(p: &mut Page<'_, impl Write>, b: Rect, alpha: Group, kind: MaskType) -> Result<()> {
+    let complement = inverse(p, b, alpha, kind)?;
+    p.with_transparency(blend(BlendMode::ColorDodge), |p| p.draw_group(&complement))
+}
+
+pub(in crate::font::color::v1) fn seed_atop(
+    p: &mut Page<'_, impl Write>,
+    b: Rect,
+    base: &Group,
+) -> Result<()> {
+    p.content().save_state();
+    gray(p, b, 0.);
+    p.content().restore_state();
+    p.draw_group(base)?;
+    unassociate(p, b, base.clone(), MaskType::Alpha)
 }

@@ -367,7 +367,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
     assert!(inspect(&good, vec![9]).is_err());
     inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])?;
     assert_eq!(
-        inspect(&layered(&multicolor_atop()), vec![1])
+        inspect(&layered(&[2, 0, 0, 0x40, 0]), vec![1])
             .unwrap_err()
             .kind(),
         Unsupported
@@ -383,7 +383,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
 
 #[test]
 fn unsupported_paint_does_not_hide_later_invalid_glyph() {
-    let error = yuba::check_colr_v1(&layered(&multicolor_atop()), 0, 0, [1, 9], None).unwrap_err();
+    let error = yuba::check_colr_v1(&layered(&[2, 0, 0, 0x40, 0]), 0, 0, [1, 9], None).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
@@ -1191,23 +1191,61 @@ fn translated_mask_brush_draws_within_the_opposite_outline() -> Test {
     )
 }
 
-fn multicolor_atop() -> Vec<u8> {
-    let mut p = vec![32, 0, 0, 8, 9, 0, 0, 19];
-    p.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x40, 0]);
-    p.extend(composite(3));
+fn multicolor_atop(mode: u8) -> Vec<u8> {
+    let mut p = vec![32, 0, 0, 8, mode, 0, 0, 19];
+    if mode == 10 {
+        p.swap(3, 7);
+    }
+    p.extend([10, 0, 0, 6, 0, 2, 2, 0, 0, 0x20, 0]);
+    let mut base = composite(3);
+    base[17] = 0x20;
+    base[36] = 0x20;
+    p.extend(base);
     p
 }
 
 #[test]
-fn atop_rejects_multicolor_base_in_preflight_and_output() -> Test {
-    let font = layered(&multicolor_atop());
-    let err = yuba::check_colr_v1(&font, 0, 0, [1], None).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    let mut doc = Document::new(Vec::new())?;
-    let id = doc.register_font(font, 0, &[])?;
-    let mut page = doc.start_page(120., 100.)?;
-    let actual = page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err();
-    assert_eq!(err.to_string(), actual.to_string());
+fn mixed_atop_charges_the_base_three_times() -> Test {
+    let data = layered(&multicolor_atop(9));
+    // Layers and initial paint cost three, Atop costs one, the base
+    // costs six per visit, and the source costs two.
+    yuba::check_colr_v1(&data, 0, 0, [1], Some(24))?;
+    assert_eq!(
+        yuba::check_colr_v1(&data, 0, 0, [1], Some(23))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn mixed_atop_keeps_translucent_overlap_colors() -> Test {
+    for mode in [9, 10] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut paint = multicolor_atop(mode);
+        if mode == 10 {
+            // Translate the solid brush inside the first base outline.
+            paint.splice(33..33, [14, 0, 0, 8, 0, 10, 0, 0]);
+            paint[26] += 8;
+        }
+        let id = doc.register_font(layered(&paint), 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(id, 100., &[GLYPH])?;
+        page.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            100,
+            100,
+            &[
+                (10, 50, [191, 64, 127]),
+                (25, 50, [191, 32, 96]),
+                (40, 50, [255, 127, 127]),
+            ],
+            4,
+        )?;
+    }
     Ok(())
 }
 

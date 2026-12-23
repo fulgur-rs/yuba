@@ -63,7 +63,7 @@ impl Glyphs {
 #[derive(Clone, Copy, Debug)]
 pub struct ColrLimits {
     /// Expanded nodes and stops per v1 glyph, or layers for v0.
-    /// Includes repeated PDF form visits for Xor and Plus.
+    /// Includes repeated PDF form visits for Xor, Plus and mixed Atop bases.
     /// None uses 65,536 for v1 and the format limit for v0.
     pub layers: Option<usize>,
     /// Nested masks or blends, excluding simple ordered layers.

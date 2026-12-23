@@ -23,7 +23,7 @@ mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
 pub use tagging::{
     ArtifactSubtype, ArtifactType, ContentId, DeferredAnnotations, ListNumbering, Role,
-    TableHeaderScope, Tag, TagId,
+    TableHeaderScope, TableHeaders, Tag, TagId,
 };
 mod forms;
 pub use forms::{

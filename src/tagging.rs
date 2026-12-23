@@ -8,7 +8,7 @@ pub use pdf_writer::types::{
     ArtifactSubtype, ArtifactType, ListNumbering, StructRole as Role, TableHeaderScope,
 };
 use pdf_writer::{
-    Name, Ref, TextStr,
+    Name, Ref, Str, TextStr,
     types::TabOrder,
     writers::{Annotation, StructTreeRoot},
 };
@@ -84,6 +84,77 @@ impl PendingPage {
     }
 }
 
+/// Explicit table cell associations for PDF 1.6 and later.
+/// Identifiers are nonempty, document-unique UTF-8 byte strings.
+#[derive(Clone, Debug, Default)]
+pub struct TableHeaders {
+    /// Identifier of this TH cell. A TD cannot define an identifier here.
+    pub id: Option<String>,
+    /// TH identifiers in the same table, in reading order. Forward references
+    /// are allowed and must be resolved before the document is finished.
+    pub headers: Vec<String>,
+}
+
+// A missing target denotes a forward reference. Only the table and header
+// references survive early element closure alongside the name tree keys.
+type HeaderIndex = BTreeMap<Vec<u8>, (Ref, Option<Ref>)>;
+
+impl TableHeaders {
+    fn reserve(
+        &self,
+        w: &mut Writer<impl Write>,
+        index: &mut HeaderIndex,
+        table: Ref,
+    ) -> Result<Ref> {
+        // Reject inconsistent requests before mutating the index or reserving
+        // an object, so a caller can correct the cell and continue.
+        for name in self.id.iter().chain(&self.headers) {
+            if let Some(&(owner, target)) = index.get(name.as_bytes()) {
+                if owner != table {
+                    return Err(invalid("table header belongs to another table"));
+                }
+                if target.is_some() && self.id.as_ref() == Some(name) {
+                    return Err(invalid("duplicate table header identifier"));
+                }
+            }
+        }
+        let id = w.reserve()?;
+        if let Some(name) = &self.id {
+            index.insert(name.as_bytes().to_vec(), (table, Some(id)));
+        }
+        for name in &self.headers {
+            if !index.contains_key(name.as_bytes()) {
+                index.insert(name.as_bytes().to_vec(), (table, None));
+            }
+        }
+        Ok(id)
+    }
+
+    fn validate(&self, role: Role, version: (u8, u8)) -> Result<()> {
+        if version < (1, 6) {
+            return Err(invalid("table header associations require PDF 1.6"));
+        }
+        if !matches!(role, Role::TD | Role::TH) || (role != Role::TH && self.id.is_some()) {
+            return Err(invalid(
+                "expected a table cell with identifiers only on headers",
+            ));
+        }
+        if self.id.as_ref().is_some_and(String::is_empty) {
+            return Err(invalid("empty table header identifier"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &self.headers {
+            if name.is_empty()
+                || self.id.as_ref() == Some(name)
+                || (self.headers.len() > 1 && !seen.insert(name))
+            {
+                return Err(invalid("empty, self-referencing or duplicate table header"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
 #[derive(Debug, Clone)]
 pub struct Tag {
@@ -98,6 +169,8 @@ pub struct Tag {
     pub numbering: Option<ListNumbering>,
     /// Association of a TH cell with its row, column or both.
     pub scope: Option<TableHeaderScope>,
+    /// Explicit associations for a TH or TD, in addition to scope and spans.
+    pub table_headers: Option<Box<TableHeaders>>,
     /// Number of rows covered by a TH or TD. Defaults to one.
     pub row_span: i32,
     /// Number of columns covered by a TH or TD. Defaults to one.
@@ -114,6 +187,7 @@ impl Tag {
             actual_text: None,
             numbering: None,
             scope: None,
+            table_headers: None,
             row_span: 1,
             col_span: 1,
         }
@@ -131,6 +205,9 @@ impl Tag {
             {
                 return Err(invalid("list numbering style requires PDF 2.0"));
             }
+        }
+        if let Some(headers) = &self.table_headers {
+            headers.validate(self.role, version)?;
         }
         if self.scope.is_some() && self.role != Role::TH {
             return Err(invalid("scope requires a table header"));
@@ -167,6 +244,7 @@ struct Element {
     parent: Ref,
     // Nearest non-grouping role, available even after its tag has been closed.
     logical_role: Role,
+    table: Option<Ref>,
     tag: Tag,
     children: Vec<Child>,
 }
@@ -190,9 +268,24 @@ impl Element {
             if let Some(numbering) = self.tag.numbering {
                 node.attributes().push().list().list_numbering(numbering);
             }
-            if self.tag.scope.is_some() || self.tag.col_span != 1 || self.tag.row_span != 1 {
+            let headers = self.tag.table_headers.as_deref();
+            if let Some(name) = headers.and_then(|h| h.id.as_ref()) {
+                node.id(Str(name.as_bytes()));
+            }
+            let names = headers.map_or(&[][..], |h| h.headers.as_slice());
+            if !names.is_empty()
+                || self.tag.scope.is_some()
+                || self.tag.col_span != 1
+                || self.tag.row_span != 1
+            {
                 let mut attrs = node.attributes();
                 let mut cell = attrs.push().table();
+                if !names.is_empty() {
+                    let mut array = cell.headers();
+                    for name in names {
+                        array.item(Str(name.as_bytes()));
+                    }
+                }
                 if let Some(scope) = self.tag.scope {
                     cell.scope(scope);
                 }
@@ -285,6 +378,7 @@ pub(crate) struct Structure {
     document: Ref,
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
+    headers: HeaderIndex,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
     // A form belongs to one page, shared by all its MCIDs. Keeping this
@@ -320,6 +414,15 @@ impl Structure {
         if !self.pending.is_empty() {
             return Err(invalid("unattached marked content"));
         }
+        if self.headers.values().any(|(_, target)| target.is_none()) {
+            return Err(invalid("unresolved table header"));
+        }
+        let ids = crate::name_tree::write_sorted(
+            w,
+            self.headers
+                .into_iter()
+                .map(|(key, (_, target))| (key, target.unwrap())),
+        )?;
         for (id, element) in self.open {
             element.write(w, id)?;
         }
@@ -327,6 +430,9 @@ impl Structure {
         w.object(self.root, |c| {
             let mut tree = c.indirect(self.root).start::<StructTreeRoot>();
             tree.child(self.document);
+            if let Some(id) = ids {
+                tree.pair(Name(b"IDTree"), id);
+            }
             if let Some(id) = parents {
                 tree.pair(Name(b"ParentTree"), id);
                 tree.parent_tree_next_key(self.next);
@@ -373,14 +479,26 @@ impl<W: Write> Document<W> {
                 return Err(invalid("conflicting role mapping"));
             }
         }
-        let (id, parent, logical_role) = if let Some(parent) = parent {
+        let (id, parent, logical_role, table) = if let Some(parent) = parent {
             self.check_tag(parent)?;
-            let id = self.writer.reserve()?;
             let tree = self.tags.as_mut().unwrap();
             let element = tree.open.get_mut(&parent.id).unwrap();
+            let id = if let Some(links) = &tag.table_headers {
+                let table = element
+                    .table
+                    .ok_or_else(|| invalid("header outside a table"))?;
+                links.reserve(&mut self.writer, &mut tree.headers, table)?
+            } else {
+                self.writer.reserve()?
+            };
+            let table = if tag.role == Role::Table {
+                Some(id)
+            } else {
+                element.table
+            };
             let logical_role = tree.checks.child(element.logical_role, id, tag.role);
             element.children.push(Child::Element(id));
-            (id, parent.id, logical_role)
+            (id, parent.id, logical_role, table)
         } else {
             if tag.role != Role::Document || self.tags.is_some() {
                 return Err(invalid("expected one Document root"));
@@ -393,6 +511,7 @@ impl<W: Write> Document<W> {
                 document,
                 open: Default::default(),
                 roles: Default::default(),
+                headers: Default::default(),
                 parents: Default::default(),
                 pending: Default::default(),
                 form_pages: Default::default(),
@@ -400,7 +519,7 @@ impl<W: Write> Document<W> {
                 parent_bytes: 0,
                 next: 0,
             }));
-            (document, root, tag.role)
+            (document, root, tag.role, None)
         };
         let tree = self.tags.as_mut().unwrap();
         if let Some(name) = &tag.custom {
@@ -412,6 +531,7 @@ impl<W: Write> Document<W> {
             Element {
                 parent,
                 logical_role,
+                table,
                 tag,
                 children: Vec::new(),
             },

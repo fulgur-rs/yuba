@@ -244,6 +244,8 @@ cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-
 
 `Tag` には言語、代替説明、置換テキスト、リストの番号形式、表の見出し範囲やセルの結合数を指定できます。`page.tagged_annotation` はリンクなどの注釈を構造要素と関連付けます。独自のロール名には `Yuba.` が付き、指定した標準ロールへの対応が RoleMap に記録されます。
 
+PDF 1.6 以降では `Tag::table_headers` に `Some(Box::new(TableHeaders { id, headers }))` を設定できます。見出しセル（`TH`）の `id` は文書内で一意な空でない文字列です。見出しセルとデータセル（`TD`）の `headers` には同じ表にある見出しの ID を読み順で指定します。後続ページの見出しも参照できます。未解決の ID は最終化時にエラーになります。セルを閉じた後は ID ごとに表と見出しの参照を保持し、最終化時に `IDTree` を出力します。
+
 `page.tag` で描画の途中にも子要素を追加できます。子要素と本文の順序は追加順です。`close_tag` は要素の属性と子への参照を書き出し、メモリを解放します。開いている親には子への参照が残り、未確定の要素数は `doc.stats().open_tags` で確認できます。ParentTree はページや注釈の確定に合わせて分割して出力します。
 
 描画時点で読み順が決まらない場合は、ルートを作成してから `page.begin_deferred_tag()?` で本文の ID を受け取り、`page.end_mark()?` で区切ります。ページを確定した後、論理的な順序で `doc.attach_tag(&parent, &id)?` を呼びます。ページやフォーム内の全マークが未割り当ての間は件数だけを記録します。最初の親を割り当てると親参照の配列を確保し、最後の ID を割り当てると配列を出力して解放します。`doc.stats().pending_tag_pages` は未解決のページ数、`pending_tag_parent_bytes` は確定したページとフォームで保持している親参照配列の確保バイト数です。割り当て漏れがあれば文書の最終化はエラーになります。

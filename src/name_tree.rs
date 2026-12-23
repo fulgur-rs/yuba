@@ -15,7 +15,15 @@ pub fn write(
     w: &mut Writer<impl Write>,
     entries: std::collections::BTreeMap<Vec<u8>, Ref>,
 ) -> Result<Option<Ref>> {
-    if entries.is_empty() {
+    write_sorted(w, entries.into_iter())
+}
+
+// Keys must be unique and sorted by their serialized bytes.
+pub(crate) fn write_sorted(
+    w: &mut Writer<impl Write>,
+    mut entries: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
+) -> Result<Option<Ref>> {
+    if entries.len() == 0 {
         return Ok(None);
     }
     let count = entries.len();
@@ -23,9 +31,7 @@ pub fn write(
     while count > span {
         span *= FANOUT;
     }
-    Ok(Some(
-        node(w, &mut entries.into_iter(), count, span, true)?.id,
-    ))
+    Ok(Some(node(w, &mut entries, count, span, true)?.id))
 }
 
 const FANOUT: usize = 32;
@@ -39,7 +45,7 @@ struct Node {
 // and the outer bounds of each open branch.
 fn node(
     w: &mut Writer<impl Write>,
-    entries: &mut std::collections::btree_map::IntoIter<Vec<u8>, Ref>,
+    entries: &mut impl Iterator<Item = (Vec<u8>, Ref)>,
     count: usize,
     span: usize,
     root: bool,

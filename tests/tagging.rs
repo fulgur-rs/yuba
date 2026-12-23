@@ -666,3 +666,154 @@ fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::
     doc.finish()?;
     Ok(())
 }
+
+fn linked_cell(role: Role, id: Option<&str>, headers: &[&str]) -> Tag {
+    let mut cell = Tag::new(role);
+    cell.table_headers = Some(Box::new(yuba::TableHeaders {
+        id: id.map(str::to_owned),
+        headers: headers.iter().map(|h| h.to_string()).collect(),
+    }));
+    cell
+}
+
+#[test]
+fn table_header_forward_references_survive_early_close() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let table = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+    for (index, cell) in [
+        linked_cell(Role::TD, None, &["year", "month"]),
+        linked_cell(Role::TH, Some("month"), &["year"]),
+        linked_cell(Role::TH, Some("year"), &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = doc.tag(Some(&table), Tag::new(Role::TR)).unwrap();
+        let mut page = doc.start_page(100., 100.).unwrap();
+        let cell = page.tag(&row, cell).unwrap();
+        page.begin_tag(&cell).unwrap();
+        page.content().rect(10., 10., 50., 5.).fill_nonzero();
+        page.end_mark().unwrap();
+        page.close_tag(&cell).unwrap();
+        page.close_tag(&row).unwrap();
+        page.finish().unwrap();
+        assert_eq!(doc.stats().open_tags, 2, "page {index}");
+    }
+    let pdf = doc.finish().unwrap();
+    let raw = String::from_utf8_lossy(&pdf);
+    for item in [
+        "/IDTree ",
+        "/ID (year)",
+        "/ID (month)",
+        "/Headers [(year) (month)]",
+        "/Headers [(year)]",
+        "/Names [(month)",
+    ] {
+        assert!(raw.contains(item), "{item}: {raw}");
+    }
+}
+
+#[test]
+fn header_errors_leave_structure_usable_and_missing_targets_fail_at_finish() {
+    for version in [(1, 5), (1, 6)] {
+        let mut doc = Document::with_header(Vec::new(), version, false).unwrap();
+        let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+        let table = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+        let row = doc.tag(Some(&table), Tag::new(Role::TR)).unwrap();
+        for bad in [
+            linked_cell(Role::P, None, &["a"]),
+            linked_cell(Role::TD, Some("a"), &[]),
+            linked_cell(Role::TH, Some("a"), &["a"]),
+            linked_cell(Role::TH, Some(""), &[]),
+            linked_cell(Role::TD, None, &["a", "a"]),
+        ] {
+            assert!(doc.tag(Some(&row), bad).is_err());
+        }
+        let header = linked_cell(Role::TH, Some("a"), &[]);
+        let data = linked_cell(Role::TD, None, &["a"]);
+        if version == (1, 5) {
+            assert!(doc.tag(Some(&row), data).is_err());
+        } else {
+            doc.tag(Some(&row), header.clone()).unwrap();
+            assert!(doc.tag(Some(&row), header).is_err());
+            doc.tag(Some(&row), data.clone()).unwrap();
+            let other = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+            let tr = doc.tag(Some(&other), Tag::new(Role::TR)).unwrap();
+            assert!(doc.tag(Some(&tr), data).is_err());
+        }
+        doc.start_page(10., 10.).unwrap().finish().unwrap();
+        doc.finish().unwrap();
+    }
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let table = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+    let row = doc.tag(Some(&table), Tag::new(Role::TR)).unwrap();
+    doc.tag(Some(&row), linked_cell(Role::TD, None, &["missing"]))
+        .unwrap();
+    doc.start_page(10., 10.).unwrap().finish().unwrap();
+    assert!(
+        doc.finish()
+            .unwrap_err()
+            .to_string()
+            .contains("unresolved table header")
+    );
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF and qpdf"]
+fn explicit_table_headers_pass_ua_without_scope() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+    for is_header in [true, false] {
+        let row = doc.tag(Some(&table), Tag::new(Role::TR))?;
+        let mut page = doc.start_page(450., 100.)?;
+        for index in 0..40 {
+            let key = format!("列{index}");
+            let cell = if is_header {
+                linked_cell(Role::TH, Some(&key), &[])
+            } else {
+                linked_cell(Role::TD, None, &[&key])
+            };
+            let id = page.tag(&row, cell)?;
+            page.begin_tag(&id)?;
+            page.content()
+                .rect(10. + index as f32 * 10., 30., 5., 5.)
+                .fill_nonzero();
+            page.end_mark()?;
+            page.close_tag(&id)?;
+        }
+        page.close_tag(&row)?;
+        page.finish()?;
+    }
+    let metadata = yuba::Metadata {
+        title: Some("表"),
+        language: Some("ja"),
+        ..Default::default()
+    };
+    let (pdf, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut file = tempfile::NamedTempFile::new()?;
+    std::io::Write::write_all(&mut file, &pdf)?;
+    assert!(
+        std::process::Command::new("qpdf")
+            .args(["--check", "--suppress-recovery"])
+            .arg(file.path())
+            .status()?
+            .success()
+    );
+    let mut parsed = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(pdf),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 2);
+    assert!(!parsed.any_warnings());
+    Ok(())
+}

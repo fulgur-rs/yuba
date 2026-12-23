@@ -55,7 +55,7 @@ fn managed(pages: u32, ascii: bool) -> std::io::Result<Vec<u8>> {
 }
 
 #[test]
-fn profile_reuse_and_output_intent() -> std::io::Result<()> {
+fn profile_reuse_and_output_intent() -> Result<(), Box<dyn std::error::Error>> {
     for ascii in [true, false] {
         let data = managed(3, ascii)?;
         if ascii {
@@ -72,7 +72,61 @@ fn profile_reuse_and_output_intent() -> std::io::Result<()> {
         assert!(pdf.contains("/DestOutputProfile "));
         assert!(pdf.contains("/S /GTS_PDFA1"));
         assert!(!pdf.contains("pdfaid:"));
+        check_profiles(
+            &data,
+            3,
+            &[(b"/DefaultRGB", 3, SRGB), (b"/DefaultGray", 1, SGRAY)],
+        )?;
     }
+    Ok(())
+}
+
+// The first default also describes the intended output condition.
+fn check_profiles(
+    data: &[u8],
+    count: usize,
+    defaults: &[(&[u8], i64, &[u8])],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(data.to_vec()),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let output = pdf
+        .root_handle()?
+        .try_get_key(b"/OutputIntents")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/DestOutputProfile")?;
+    let pages = flpdf::pages::page_refs(&mut pdf)?;
+    assert_eq!(pages.len(), count);
+    let mut refs = vec![None; defaults.len()];
+    for page in pages {
+        let spaces = pdf
+            .get_object_handle(page)
+            .try_get_key(b"/Resources")?
+            .try_get_key(b"/ColorSpace")?;
+        for (index, &(key, channels, original)) in defaults.iter().enumerate() {
+            let space = spaces.try_get_key(key)?;
+            assert_eq!(space.try_get_array_item(0)?.try_get_name()?, b"/ICCBased");
+            let profile = space.try_get_array_item(1)?;
+            let dict = profile.try_get_stream_dict()?;
+            assert_eq!(dict.try_get_key(b"/N")?.as_integer(), Some(channels));
+            assert_eq!(
+                profile
+                    .get_stream_data(flpdf::DecodeLevel::Generalized)?
+                    .as_slice(),
+                original
+            );
+            if index == 0 {
+                assert!(profile.is_same_object_as(&output));
+            }
+            let id = profile.object_ref().unwrap();
+            assert_eq!(*refs[index].get_or_insert(id), id);
+        }
+    }
+    assert!(!pdf.any_warnings());
     Ok(())
 }
 
@@ -156,10 +210,9 @@ fn managed_colors() -> Result<(), Box<dyn std::error::Error>> {
 #[ignore = "requires Ghostscript CMYK profile and qpdf"]
 fn cmyk_output_and_icc_references() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
-    let bytes = std::fs::read(
-        std::env::var("YUBA_TEST_CMYK")
-            .unwrap_or_else(|_| "/usr/share/ghostscript/iccprofiles/default_cmyk.icc".into()),
-    )?;
+    let path = std::env::var("YUBA_TEST_CMYK")
+        .unwrap_or_else(|_| "/usr/share/ghostscript/iccprofiles/default_cmyk.icc".into());
+    let bytes = std::fs::read(&path)?;
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_icc_profile(&bytes)?;
     drop(bytes);
@@ -172,7 +225,7 @@ fn cmyk_output_and_icc_references() -> Result<(), Box<dyn std::error::Error>> {
     page.finish()?;
     let bytes = doc.finish()?;
     let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("/DefaultCMYK [/ICCBased "));
+    check_profiles(&bytes, 1, &[(b"/DefaultCMYK", 4, &std::fs::read(path)?)])?;
     assert!(!text.contains("/DeviceCMYK"));
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("managed.pdf");
     for bytes in [bytes, managed(1, true)?, managed(1, false)?] {

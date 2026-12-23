@@ -1,0 +1,234 @@
+//! Reserve each indirect resource once, traversing references iteratively.
+//! Direct containers follow the source parser's nesting limit.
+use super::*;
+use pdf_writer::{Dict, Null, Obj, Str};
+
+const FILTERS: [&[u8]; 2] = [b"Filter", b"DecodeParms"];
+
+pub(super) enum Target {
+    Page,
+    Form { ascii: bool },
+}
+
+impl Source<'_> {
+    pub(super) fn copy(
+        &mut self,
+        doc: &mut Document<impl Write>,
+        data: &Data<'_>,
+        target: Target,
+    ) -> Result<()> {
+        let mut queue = Vec::new();
+        for v in [data.resources, data.group].into_iter().flatten() {
+            self.collect(doc, v, &mut queue, 0)?;
+        }
+        match target {
+            Target::Page => {
+                if let Some(v) = data.contents {
+                    self.collect(doc, v, &mut queue, 0)?;
+                }
+            }
+            Target::Form { ascii } => {
+                if let Some(stream) = data.single() {
+                    self.collect_filters(doc, stream, &mut queue, ascii)?;
+                }
+            }
+        }
+        while let Some(old) = queue.pop() {
+            let id = self.ids[&old];
+            let obj = self
+                .input
+                .objects
+                .get(&old)
+                .ok_or_else(|| invalid("dangling PDF resource"))?;
+            match obj {
+                Object::Stream(stream) => {
+                    if stream.dict.has(b"F") {
+                        return Err(invalid("external PDF stream"));
+                    }
+                    self.collect_dict(doc, &stream.dict, &mut queue, 0, true)?;
+                    let encoded = doc.writer.stream_data(&stream.content)?;
+                    let ascii = encoded.ascii_encoded();
+                    self.collect_filters(doc, stream, &mut queue, ascii)?;
+                    doc.object(id, |c| {
+                        let mut dst = c.stream(id, encoded.bytes());
+                        self.filters(&mut dst, stream, ascii);
+                        for (k, v) in stream.dict.iter() {
+                            if k != b"Length" && !FILTERS.contains(&k.as_slice()) {
+                                self.value(dst.insert(Name(k)), v);
+                            }
+                        }
+                    })?;
+                }
+                Object::Reference(_) => {
+                    return Err(invalid("indirect object cannot be a bare reference"));
+                }
+                _ => {
+                    self.collect(doc, obj, &mut queue, 0)?;
+                    doc.object(id, |c| self.value(c.indirect(id), obj))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn collect_dict(
+        &mut self,
+        doc: &mut Document<impl Write>,
+        dict: &Dictionary,
+        queue: &mut Vec<ObjectId>,
+        depth: usize,
+        stream: bool,
+    ) -> Result<()> {
+        if matches!(
+            dict.get(b"Type").and_then(Object::as_name),
+            Ok(b"Catalog" | b"Pages" | b"Page" | b"Annot" | b"Action")
+        ) {
+            return Err(invalid("non-drawing PDF resource"));
+        }
+        for (k, v) in dict.iter() {
+            if stream && (k == b"Length" || FILTERS.contains(&k.as_slice())) {
+                continue;
+            }
+            self.collect(doc, v, queue, depth + 1)?;
+        }
+        Ok(())
+    }
+    fn collect(
+        &mut self,
+        doc: &mut Document<impl Write>,
+        value: &Object,
+        queue: &mut Vec<ObjectId>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 100 {
+            return Err(invalid("direct PDF nesting exceeds parser depth"));
+        }
+        match value {
+            Object::Reference(id) => {
+                if !self.ids.contains_key(id) {
+                    if self
+                        .limits
+                        .max_objects
+                        .is_some_and(|limit| self.ids.len() >= limit)
+                    {
+                        return Err(invalid("PDF resource budget exhausted"));
+                    }
+                    self.ids.insert(*id, doc.reserve()?);
+                    queue.push(*id);
+                }
+            }
+            Object::Array(a) => {
+                for v in a {
+                    self.collect(doc, v, queue, depth + 1)?;
+                }
+            }
+            Object::Dictionary(d) => self.collect_dict(doc, d, queue, depth, false)?,
+            Object::Integer(i) => {
+                i32::try_from(*i).map_err(malformed)?;
+            }
+            Object::Real(r) if !r.is_finite() => return Err(invalid("non-finite PDF number")),
+            Object::Stream(_) => return Err(invalid("direct PDF stream")),
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) fn value(&self, out: Obj<'_>, value: &Object) {
+        match value {
+            Object::Reference(id) => out.primitive(self.ids[id]),
+            Object::Dictionary(d) => {
+                let mut dict = out.dict();
+                for (k, v) in d.iter() {
+                    self.value(dict.insert(Name(k)), v);
+                }
+            }
+            Object::Array(a) => {
+                let mut array = out.array();
+                for item in a {
+                    self.value(array.push(), item);
+                }
+            }
+            Object::String(s, _) => out.primitive(Str(s)),
+            Object::Integer(i) => out.primitive(*i as i32),
+            Object::Real(r) => out.primitive(*r),
+            Object::Name(n) => out.primitive(Name(n)),
+            Object::Boolean(b) => out.primitive(*b),
+            Object::Null => out.primitive(Null),
+            Object::Stream(_) => unreachable!("direct stream rejected during collection"),
+        }
+    }
+    pub(super) fn resources(&self, out: &mut Dict<'_>, data: &Data<'_>) {
+        if let Some(v) = data.resources {
+            self.value(out.insert(Name(b"Resources")), v);
+        } else {
+            out.insert(Name(b"Resources")).dict();
+        }
+        if let Some(v) = data.group {
+            self.value(out.insert(Name(b"Group")), v);
+        }
+    }
+    fn collect_filters(
+        &mut self,
+        doc: &mut Document<impl Write>,
+        stream: &Stream,
+        queue: &mut Vec<ObjectId>,
+        ascii: bool,
+    ) -> Result<()> {
+        for key in FILTERS {
+            if let Ok(v) = stream.dict.get(key) {
+                // When prepending ASCII85, the inner array becomes direct.
+                // Reserve its children before serializing the current stream.
+                let deref = page::resolve(self.input, v)?;
+                let value = if ascii && matches!(deref, Object::Array(_)) {
+                    deref
+                } else {
+                    v
+                };
+                self.collect(doc, value, queue, 0)?;
+            }
+        }
+        if let Ok(f) = stream.dict.get(b"Filter") {
+            let filter = page::resolve(self.input, f)?;
+            let list = if let Object::Array(a) = filter {
+                a.as_slice()
+            } else {
+                std::slice::from_ref(filter)
+            };
+            for v in list {
+                if page::resolve(self.input, v)?.as_name().map_err(malformed)? == b"Crypt" {
+                    return Err(invalid("encrypted PDF stream"));
+                }
+            }
+        }
+        Ok(())
+    }
+    // A new outer ASCII85 filter requires a corresponding null parameter.
+    pub(super) fn filters(&self, out: &mut Dict<'_>, stream: &Stream, ascii: bool) {
+        for k in FILTERS {
+            let value = stream.dict.get(k).ok();
+            if !ascii {
+                if let Some(v) = value {
+                    self.value(out.insert(Name(k)), v)
+                }
+                continue;
+            }
+            if k == b"DecodeParms" && value.is_none() {
+                continue;
+            }
+            let mut array = out.insert(Name(k)).array();
+            if k == b"Filter" {
+                array.item(Name(b"ASCII85Decode"));
+            } else {
+                array.item(Null);
+            }
+            if let Some(v) = value {
+                match page::resolve(self.input, v).expect("validated filter") {
+                    Object::Array(items) => {
+                        for item in items {
+                            self.value(array.push(), item);
+                        }
+                    }
+                    _ => self.value(array.push(), v),
+                }
+            }
+        }
+    }
+}

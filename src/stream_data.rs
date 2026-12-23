@@ -20,6 +20,10 @@ impl<W: Write> Writer<W> {
 }
 
 impl StreamData<'_> {
+    #[cfg(feature = "pdf")]
+    pub fn ascii_encoded(&self) -> bool {
+        matches!(self.0, Cow::Owned(_))
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }

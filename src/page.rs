@@ -131,7 +131,7 @@ impl PageSettings {
         }
         Ok(())
     }
-    fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
+    pub(crate) fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
         page.media_box(self.media);
         if let Some(r) = self.crop {
             page.crop_box(r);
@@ -499,7 +499,7 @@ impl<W: Write> Document<W> {
     }
 }
 
-fn encode(bytes: Vec<u8>, compress: bool) -> Result<Vec<u8>> {
+pub(crate) fn encode(bytes: Vec<u8>, compress: bool) -> Result<Vec<u8>> {
     let bytes = if compress {
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&bytes)?;

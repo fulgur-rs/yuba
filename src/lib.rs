@@ -10,6 +10,8 @@ pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;
 mod gradient;
 mod image;
+#[cfg(feature = "pdf")]
+pub mod import;
 pub use ::image::Limits as ImageLimits;
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{ImageId, ImageOptions, PixelFormat};

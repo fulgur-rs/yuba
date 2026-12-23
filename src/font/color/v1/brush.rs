@@ -56,9 +56,6 @@ pub(super) fn resolve<'a>(
     palette: &mut Palette<'a>,
     left: &mut usize,
 ) -> Result<Option<Brush<'a>>> {
-    *left = left
-        .checked_sub(1)
-        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
     let mut angles = None;
     let (mut shape, line) = match paint {
         Paint::VarSolid(s) => {
@@ -275,10 +272,34 @@ pub(super) fn resolve<'a>(
 #[derive(Default)]
 pub(super) struct Forms {
     masks: HashMap<(Ref, crate::GradientId), Group>,
-    sweeps: HashMap<crate::GradientId, Group>,
+    sweeps: HashMap<(crate::GradientId, [u32; 4]), Group>,
+    rectangles: HashMap<[u32; 4], Group>,
+}
+
+fn rect_key(r: Rect) -> [u32; 4] {
+    [r.x1, r.y1, r.x2, r.y2].map(f32::to_bits)
 }
 
 impl Brush<'_> {
+    pub(super) fn fill<W: Write>(
+        self,
+        page: &mut Page<'_, W>,
+        area: Rect,
+        forms: &mut Forms,
+    ) -> Result<()> {
+        let rect = match forms.rectangles.entry(rect_key(area)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                page.begin_group(area)?;
+                page.content()
+                    .rect(area.x1, area.y1, area.x2 - area.x1, area.y2 - area.y1)
+                    .fill_nonzero();
+                e.insert(page.end_group(Default::default())?)
+            }
+        }
+        .clone();
+        self.draw(page, &rect, area, forms)
+    }
     pub(super) fn draw<W: Write>(
         self,
         page: &mut Page<'_, W>,
@@ -345,7 +366,7 @@ impl Brush<'_> {
                 if matches!(shape, Gradient::Sweep(_)) && period.is_none() {
                     // Some rasterizers paint both sides of a mesh seam.
                     // Composite the opaque fan before applying the soft mask.
-                    let fan = match forms.sweeps.entry(id) {
+                    let fan = match forms.sweeps.entry((id, rect_key(bounds))) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::hash_map::Entry::Vacant(e) => {
                             page.begin_group(bounds)?;

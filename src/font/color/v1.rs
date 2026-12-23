@@ -15,7 +15,8 @@ enum Step<'a> {
     Visit(Paint<'a>, Transform),
     Layers(std::ops::Range<usize>, Transform),
     Leave(usize),
-    RestoreClip,
+    RestoreClip(Option<Rect>),
+    FinishMask(u16, Transform, Option<Rect>),
     Discard(Paint<'a>, Transform),
     Resume,
     Source,
@@ -61,10 +62,46 @@ impl<W: Write> Page<'_, W> {
             colr,
             &mut palette,
             root,
-            face.number_of_glyphs(),
+            Geometry {
+                count: face.number_of_glyphs(),
+                outlines,
+                clip,
+            },
             self.doc.colr_limits,
             |event| {
                 match event {
+                    Event::BeginMask(t) => {
+                        if !explicit {
+                            extend_bounds(&mut bounds, outlines, t)?;
+                        }
+                        self.begin_group(bounds)?;
+                    }
+                    Event::FinishMask(key, t) => {
+                        self.set_group_bounds(bounds)?;
+                        let art = self.end_group(Default::default())?;
+                        if let Some(mut mask) = self.layer_outline(id, face, key, outlines)? {
+                            if !t.is_identity() {
+                                self.begin_group(bounds)?;
+                                self.content().transform(crate::paint::matrix(t));
+                                self.draw_group(&mask)?;
+                                mask = self.end_group(Default::default())?;
+                            }
+                            self.with_transparency(
+                                Transparency {
+                                    mask: Some((mask, crate::MaskType::Alpha)),
+                                    ..Default::default()
+                                },
+                                |p| p.draw_group(&art),
+                            )?;
+                        }
+                    }
+                    Event::Fill(t, area, brush) => {
+                        self.content()
+                            .save_state()
+                            .transform(crate::paint::matrix(t));
+                        brush.fill(self, area, &mut forms)?;
+                        self.content().restore_state();
+                    }
                     Event::Backdrop => self.begin_group(bounds)?,
                     Event::Source => {
                         self.set_group_bounds(bounds)?;
@@ -77,7 +114,11 @@ impl<W: Write> Page<'_, W> {
                         let backdrop = backdrops.pop().expect("balanced composite traversal");
                         mode.draw(self, bounds, backdrop, source)?;
                     }
-                    Event::Clip([a, b, c, d]) => {
+                    Event::Clip(points) => {
+                        if !explicit {
+                            include_points(&mut bounds, points);
+                        }
+                        let [a, b, c, d] = points;
                         self.content()
                             .save_state()
                             .move_to(a.x, a.y)
@@ -156,13 +197,17 @@ fn corners(r: Rect, t: Transform) -> Result<[tiny_skia_path::Point; 4]> {
 }
 
 fn extend_bounds(bounds: &mut Rect, source: Rect, t: Transform) -> Result<()> {
-    for point in corners(source, t)? {
+    include_points(bounds, corners(source, t)?);
+    Ok(())
+}
+
+fn include_points(bounds: &mut Rect, points: [tiny_skia_path::Point; 4]) {
+    for point in points {
         bounds.x1 = bounds.x1.min(point.x);
         bounds.y1 = bounds.y1.min(point.y);
         bounds.x2 = bounds.x2.max(point.x);
         bounds.y2 = bounds.y2.max(point.y);
     }
-    Ok(())
 }
 
 fn transform<'a>(p: Paint<'a>, colr: &mut Instance<'_>) -> Result<(Paint<'a>, Transform)> {
@@ -305,6 +350,9 @@ fn transform<'a>(p: Paint<'a>, colr: &mut Instance<'_>) -> Result<(Paint<'a>, Tr
 }
 
 enum Event<'a> {
+    BeginMask(Transform),
+    FinishMask(u16, Transform),
+    Fill(Transform, Rect, brush::Brush<'a>),
     Backdrop,
     Source,
     Compose(Composite),
@@ -313,11 +361,47 @@ enum Event<'a> {
     Layer(u16, Transform, brush::Brush<'a>),
 }
 
+struct Geometry {
+    count: u16,
+    outlines: Rect,
+    clip: Option<Rect>,
+}
+
+fn mapped_bounds(rect: Rect, t: Transform) -> Result<Rect> {
+    let mut bounds = Rect::new(
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    extend_bounds(&mut bounds, rect, t)?;
+    crate::PageSettings::new(bounds).validate()?;
+    Ok(bounds)
+}
+
+fn is_brush(p: &Paint<'_>) -> bool {
+    matches!(
+        p,
+        Paint::Solid(_)
+            | Paint::VarSolid(_)
+            | Paint::LinearGradient(_)
+            | Paint::VarLinearGradient(_)
+            | Paint::RadialGradient(_)
+            | Paint::VarRadialGradient(_)
+            | Paint::SweepGradient(_)
+            | Paint::VarSweepGradient(_)
+    )
+}
+
 fn walk<'a>(
     colr: &mut Instance<'a>,
     palette: &mut Palette<'a>,
     root: Paint<'a>,
-    count: u16,
+    Geometry {
+        count,
+        outlines,
+        mut clip,
+    }: Geometry,
     limits: ColrLimits,
     mut emit: impl FnMut(Event<'a>) -> Result<()>,
 ) -> Result<()> {
@@ -360,7 +444,16 @@ fn walk<'a>(
                 send(Event::Compose(mode))?;
                 continue;
             }
-            Step::RestoreClip => {
+            Step::FinishMask(key, t, previous) => {
+                clip = previous;
+                if discarded == 0 {
+                    composite_depth -= 1;
+                }
+                send(Event::FinishMask(key, t))?;
+                continue;
+            }
+            Step::RestoreClip(previous) => {
+                clip = previous;
                 send(Event::Restore)?;
                 continue;
             }
@@ -439,7 +532,8 @@ fn walk<'a>(
                 if let Some(r) = clip_box(colr, key)? {
                     let [a, b, c, d] = corners(r, t)?;
                     send(Event::Clip([a, b, c, d]))?;
-                    stack.push(Step::RestoreClip);
+                    stack.push(Step::RestoreClip(clip));
+                    clip = Some(mapped_bounds(r, t)?);
                 }
                 stack.push(Step::Visit(child, t));
             }
@@ -448,12 +542,40 @@ fn walk<'a>(
                 if key >= count {
                     return Err(invalid("invalid layer glyph"));
                 }
-                let Some(brush) =
-                    brush::resolve(g.paint().map_err(bad)?, colr, palette, &mut left)?
-                else {
-                    continue;
-                };
-                send(Event::Layer(key, t, brush))?;
+                let child = g.paint().map_err(bad)?;
+                if is_brush(&child) {
+                    left = left
+                        .checked_sub(1)
+                        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
+                    if let Some(brush) = brush::resolve(child, colr, palette, &mut left)? {
+                        send(Event::Layer(key, t, brush))?;
+                    }
+                } else {
+                    // A glyph clips its entire child graph. The transform
+                    // applied to the child must not move this outline.
+                    if discarded == 0 {
+                        if composite_depth >= limits.max_composite_depth {
+                            return Err(invalid("COLR glyph exceeds composite depth budget"));
+                        }
+                        composite_depth += 1;
+                    }
+                    stack.push(Step::FinishMask(key, t, clip));
+                    clip = Some(mapped_bounds(outlines, t)?);
+                    send(Event::BeginMask(t))?;
+                    stack.push(Step::Visit(child, t));
+                }
+            }
+            leaf if is_brush(&leaf) => {
+                if let Some(brush) = brush::resolve(leaf, colr, palette, &mut left)? {
+                    if discarded != 0 {
+                        continue;
+                    }
+                    let area = clip.ok_or_else(|| unsupported("unbounded COLR brush"))?;
+                    let inverse = t
+                        .invert()
+                        .ok_or_else(|| invalid("singular COLR brush transform"))?;
+                    send(Event::Fill(t, mapped_bounds(area, inverse)?, brush))?;
+                }
             }
             other => {
                 let (child, local) = transform(other, colr)?;
@@ -559,14 +681,28 @@ impl ColrLimits {
                 &mut colr,
                 &mut palette,
                 root,
-                face.number_of_glyphs(),
+                Geometry {
+                    count: face.number_of_glyphs(),
+                    outlines,
+                    clip,
+                },
                 self,
                 |event| {
-                    if let Event::Layer(_, t, brush) = event {
-                        if clip.is_none() {
-                            extend_bounds(&mut bounds, outlines, t)?;
+                    match event {
+                        Event::Fill(_, area, brush) => brush.check(area)?,
+                        Event::Layer(_, t, brush) => {
+                            if clip.is_none() {
+                                extend_bounds(&mut bounds, outlines, t)?;
+                            }
+                            brush.check(outlines)?;
                         }
-                        brush.check(outlines)?;
+                        Event::Clip(points) if clip.is_none() => {
+                            include_points(&mut bounds, points)
+                        }
+                        Event::BeginMask(t) if clip.is_none() => {
+                            extend_bounds(&mut bounds, outlines, t)?
+                        }
+                        _ => {}
                     }
                     Ok(())
                 },

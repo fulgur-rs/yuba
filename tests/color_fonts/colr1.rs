@@ -933,3 +933,123 @@ fn padded_sweep_samples_only_one_turn() -> Test {
     }
     Ok(())
 }
+
+fn nested_brush(child: &[u8]) -> Arc<Vec<u8>> {
+    // Outer clip 400..700. The inner paint moves right by 100.
+    let mut p = vec![10, 0, 0, 6, 0, 3, 14, 0, 0, 8, 0, 100, 0, 0];
+    p.extend(child);
+    layered(&p)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn inner_transform_keeps_outer_glyph_clip_fixed() -> Test {
+    line_pixels(
+        nested_brush(&[10, 0, 0, 6, 0, 3, 2, 0, 1, 0x40, 0]),
+        &[
+            (45, 50, [255; 3]),
+            (55, 50, [0, 0, 255]),
+            (65, 50, [0, 0, 255]),
+            (75, 50, [255; 3]),
+        ],
+    )?;
+    let mut linear = vec![4, 0, 0, 16];
+    linear.extend(words(&[400, 0, 600, 0, 400, 1000]));
+    linear.push(0);
+    linear.extend(words(&[2, 0, 0, 0x4000, 0x4000, 1, 0x4000]));
+    line_pixels(
+        nested_brush(&linear),
+        &[
+            (45, 50, [255, 0, 0]),
+            (60, 50, [188, 0, 188]),
+            (75, 50, [255; 3]),
+        ],
+    )?;
+    let mut both = vec![10, 0, 0, 6, 0, 3, 14, 0, 0, 8, 0, 100, 0, 0];
+    both.extend(linear);
+    line_pixels(
+        nested_brush(&both),
+        &[
+            (45, 50, [255; 3]),
+            (55, 50, [255, 0, 0]),
+            (65, 50, [225, 0, 137]),
+            (75, 50, [255; 3]),
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn composite_as_glyph_brush_is_clipped() -> Test {
+    let mut p = vec![32, 0, 0, 8, 23, 0, 0, 13];
+    p.extend([2, 0, 1, 0x40, 0, 2, 0, 0, 0x40, 0]);
+    line_pixels(
+        nested_brush(&p),
+        &[
+            (35, 50, [255; 3]),
+            (45, 50, [0; 3]),
+            (65, 50, [0; 3]),
+            (75, 50, [255; 3]),
+        ],
+    )
+}
+
+#[test]
+fn nested_outline_counts_against_mask_depth_and_paint_budget() -> Test {
+    let data = nested_brush(&[10, 0, 0, 6, 0, 3, 2, 0, 1, 0x40, 0]);
+    for (layers, max_composite_depth, ok) in [(7, 1, true), (6, 1, false), (7, 0, false)] {
+        let limits = yuba::ColrLimits {
+            layers: Some(layers),
+            max_composite_depth,
+            ..Default::default()
+        };
+        assert_eq!(limits.check_v1(&data, 0, 0, [1], [0; 3]).is_ok(), ok);
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_colr_limits(limits);
+        let id = doc.register_font(data.clone(), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        assert_eq!(p.draw_glyphs(id, 100., &[GLYPH]).is_ok(), ok);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn translated_nested_clip_extends_form_for_solid() -> Test {
+    let mut data = nested(2, 1);
+    let bytes = Arc::make_mut(&mut data);
+    let offset = u32::from_be_bytes(bytes[20..24].try_into()?) as usize;
+    let colr = &mut bytes[offset..];
+    assert_eq!(colr[56], 10);
+    colr[56..61].copy_from_slice(&[2, 0, 0, 0x40, 0]);
+    colr[83..85].copy_from_slice(&1100u16.to_be_bytes());
+    yuba::check_colr_v1(&data, 0, 0, [1], None)?;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut p = doc.start_page(150., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        150,
+        100,
+        &[(115, 50, [255, 0, 0]), (130, 50, [255; 3])],
+        3,
+    )
+}
+
+#[test]
+fn composite_with_unclipped_solid() -> Test {
+    let mut p = composite(2);
+    p[1..4].copy_from_slice(&[0, 0, 14]);
+    yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)?;
+    p[4] = 5;
+    assert_eq!(
+        yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    Ok(())
+}

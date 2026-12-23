@@ -435,6 +435,7 @@ fn adobe_four_channel_jpeg_keeps_dct_and_inverts_all_inks() -> Result<(), Box<dy
 
 #[cfg(feature = "verapdf")]
 fn reference_rgb<const N: usize>(
+    intent: u8,
     path: &str,
     samples: &[[u8; N]],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -443,10 +444,11 @@ fn reference_rgb<const N: usize>(
         process::{Command, Stdio},
     };
     // Compute the reference from the original inks and ICC file, outside
-    // PDF. Match the renderers' relative colorimetric intent and black
-    // point compensation. transicc reads CMYK percentages or RGB/gray bytes and emits RGB8.
+    // PDF. Match the rendering intent and black point compensation.
+    // transicc reads CMYK percentages or RGB/gray bytes and emits RGB8.
     let mut child = Command::new("transicc")
-        .args(["-n", "-e", "-t1", "-b", "-o*sRGB"])
+        .args(["-n", "-e", "-b", "-o*sRGB"])
+        .arg(format!("-t{intent}"))
         .arg(format!("-i{path}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -486,6 +488,7 @@ fn reference_rgb<const N: usize>(
 // with the input profile supplied externally instead of embedded by Yuba.
 #[cfg(feature = "verapdf")]
 fn gs_grid<const N: usize>(
+    intent: u8,
     path: &str,
     samples: &[[u8; N]],
     width: usize,
@@ -510,6 +513,7 @@ fn gs_grid<const N: usize>(
             "-sDEVICE=ppmraw",
             "-r72",
         ])
+        .arg(format!("-dRenderIntent={intent}"))
         .arg(format!("-g{width}x{}", 2 * height))
         .arg(format!("-sDefault{space}Profile={path}"))
         .args(["-sOutputFile=-", "-"])
@@ -545,7 +549,7 @@ fn gs_grid<const N: usize>(
 
 #[cfg(feature = "verapdf")]
 fn check_grid<const N: usize>(
-    names: [&str; 2],
+    cases: &[(String, yuba::RenderingIntent, u8)],
     columns: usize,
     format: PixelFormat,
     samples: &[[u8; N]],
@@ -556,10 +560,16 @@ fn check_grid<const N: usize>(
     assert!(samples.len().is_multiple_of(columns));
     let width = columns * 8;
     let height = samples.len() / columns * 8;
-    for name in names {
-        let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
-        let expected = reference_rgb(&path, samples)?;
-        let gs = gs_grid(&path, samples, columns)?;
+    let page_width = width * cases.len();
+    for &(ref path, _, code) in cases {
+        let expected = reference_rgb(code, path, samples)?;
+        let gs = gs_grid(code, path, samples, columns)?;
+        for (_, _, other, other_gs) in &rows {
+            assert!(
+                other != &expected && other_gs != &gs,
+                "indistinguishable profile or intent for {path}, {code}"
+            );
+        }
         let profile = doc.register_icc_profile(&std::fs::read(path)?)?;
         let id = doc.register_pixels_with_options(
             columns as u32,
@@ -573,10 +583,10 @@ fn check_grid<const N: usize>(
         )?;
         rows.push((profile, id, expected, gs));
     }
-    assert_ne!(rows[0].2, rows[1].2);
-    assert_ne!(rows[0].3, rows[1].3);
-    let mut page = doc.start_page((width * 2) as f32, (2 * height) as f32)?;
+    let mut page = doc.start_page(page_width as f32, (2 * height) as f32)?;
     for (index, (profile, id, _, _)) in rows.iter().enumerate() {
+        page.content().save_state();
+        page.set_rendering_intent(cases[index].1);
         let x = index as f32 * width as f32;
         page.draw_image(
             *id,
@@ -594,9 +604,10 @@ fn check_grid<const N: usize>(
                 .line_to(left + 6., bottom + 8.)
                 .stroke();
         }
+        page.content().restore_state();
     }
     page.finish()?;
-    common::check_first_page(doc.finish()?, width * 2, height * 2, 1, |cmd, px| {
+    common::check_first_page(doc.finish()?, page_width, height * 2, 1, |cmd, px| {
         for (index, (_, _, expected, gs)) in rows.iter().enumerate() {
             for (i, sample) in samples.iter().enumerate() {
                 let x = index * width + (i % columns) * 8;
@@ -606,7 +617,7 @@ fn check_grid<const N: usize>(
                     ("fill", x + 2, y + height),
                     ("stroke", x + 6, y + height),
                 ] {
-                    let pos = 3 * (row * width * 2 + col);
+                    let pos = 3 * (row * page_width + col);
                     let actual = &px[pos..pos + 3];
                     let offset = if row >= height { expected.len() } else { 0 };
                     let target = if cmd == "gs" {
@@ -616,8 +627,8 @@ fn check_grid<const N: usize>(
                     };
                     assert_eq!(
                         actual, target,
-                        "{cmd} {kind} {} {:?}: {actual:?} vs {target:?}",
-                        names[index], sample
+                        "{cmd} {kind} {:?} {:?}: {actual:?} vs {target:?}",
+                        cases[index], sample
                     );
                 }
             }
@@ -626,19 +637,34 @@ fn check_grid<const N: usize>(
 }
 
 #[cfg(feature = "verapdf")]
+fn cmyk_samples() -> Vec<[u8; 4]> {
+    // All 5^4 combinations, including overprints, rich blacks and partial inks.
+    let levels = [0, 64, 128, 192, 255];
+    (0..625)
+        .map(|i| [i / 125, i / 25 % 5, i / 5 % 5, i % 5].map(|n| levels[n]))
+        .collect()
+}
+
+#[cfg(feature = "verapdf")]
+fn profiles(names: [&str; 2]) -> [(String, yuba::RenderingIntent, u8); 2] {
+    names.map(|name| {
+        (
+            format!("/usr/share/ghostscript/iccprofiles/{name}.icc"),
+            yuba::RenderingIntent::RelativeColorimetric,
+            1,
+        )
+    })
+}
+
+#[cfg(feature = "verapdf")]
 #[test]
 #[ignore = "requires transicc, Ghostscript CMYK profiles, Poppler and Ghostscript"]
 fn mixed_ink_grid_tracks_profile_changes() -> Result<(), Box<dyn std::error::Error>> {
-    // All 5^4 combinations, including overprints, rich blacks and partial inks.
-    let levels = [0, 64, 128, 192, 255];
-    let samples: Vec<_> = (0..625)
-        .map(|i| [i / 125, i / 25 % 5, i / 5 % 5, i % 5].map(|n| levels[n]))
-        .collect();
     check_grid(
-        ["default_cmyk", "ps_cmyk"],
+        &profiles(["default_cmyk", "ps_cmyk"]),
         25,
         PixelFormat::Cmyk,
-        &samples,
+        &cmyk_samples(),
         |[c, m, y, k]| yuba::paint::Color::Cmyk(c, m, y, k),
     )
 }
@@ -652,12 +678,16 @@ fn rgb_and_gray_profile_changes() -> Result<(), Box<dyn std::error::Error>> {
     let rgb: Vec<_> = (0..512)
         .map(|i| [i / 64, i / 8 % 8, i % 8].map(|n| levels[n]))
         .collect();
-    check_grid(["srgb", "a98"], 16, PixelFormat::Rgb, &rgb, |[r, g, b]| {
-        Color::Rgb(r, g, b)
-    })?;
+    check_grid(
+        &profiles(["srgb", "a98"]),
+        16,
+        PixelFormat::Rgb,
+        &rgb,
+        |[r, g, b]| Color::Rgb(r, g, b),
+    )?;
     let gray: Vec<_> = (0..=255).map(|g| [g]).collect();
     check_grid(
-        ["default_gray", "ps_gray"],
+        &profiles(["default_gray", "ps_gray"]),
         16,
         PixelFormat::Gray,
         &gray,
@@ -693,7 +723,7 @@ fn managed_ink_jpegs_match_independent_transforms() -> Result<(), Box<dyn std::e
     for (index, name) in ["default_cmyk", "ps_cmyk"].iter().enumerate() {
         let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
         let icc = std::fs::read(&path)?;
-        expected[index].copy_from_slice(&reference_rgb(&path, &SAMPLES)?);
+        expected[index].copy_from_slice(&reference_rgb(1, &path, &SAMPLES)?);
         let profile = doc.register_icc_profile(&icc)?;
         if index == 0 {
             doc.set_default_profile(profile)?;
@@ -820,4 +850,56 @@ fn direct_jpeg_declines_rgb_conversion_without_writing_an_image() -> std::io::Re
     assert_eq!((w, h), (256, 16));
     assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
     Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires transicc, Ghostscript CMYK profile, Poppler and Ghostscript"]
+fn rendering_intent_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{RenderingIntent::*, paint::Color};
+    // Ghostscript shares the same LUT for perceptual and saturation.
+    // Give saturation its own cyan input curve so all four intents produce
+    // distinguishable pixels. Only the temporary test profile is modified.
+    let mut icc = std::fs::read("/usr/share/ghostscript/iccprofiles/default_cmyk.icc")?;
+    let count = u32::from_be_bytes(icc[128..132].try_into()?) as usize;
+    let offset = icc[132..132 + 12 * count]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .position(|tag| &tag[..4] == b"A2B2")
+        .unwrap()
+        * 12
+        + 132;
+    let start = u32::from_be_bytes(icc[offset + 4..offset + 8].try_into()?) as usize;
+    let size = u32::from_be_bytes(icc[offset + 8..offset + 12].try_into()?) as usize;
+    let new = icc.len().next_multiple_of(4);
+    icc.resize(new, 0);
+    icc.extend_from_within(start..start + size);
+    icc.resize(icc.len().next_multiple_of(4), 0);
+    let len = icc.len() as u32;
+    icc[..4].copy_from_slice(&len.to_be_bytes());
+    icc[offset + 4..offset + 8].copy_from_slice(&(new as u32).to_be_bytes());
+    icc[84..100].fill(0);
+    let lut = &mut icc[new..new + size];
+    assert_eq!(&lut[..4], b"mft2");
+    let entries = u16::from_be_bytes(lut[48..50].try_into()?) as usize;
+    for pair in lut[52..52 + 2 * entries].as_chunks_mut::<2>().0 {
+        let value = u32::from(u16::from_be_bytes(*pair));
+        pair.copy_from_slice(&((value * value / 65535) as u16).to_be_bytes());
+    }
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), &icc)?;
+    let path = file.path().to_str().unwrap();
+    check_grid(
+        &[
+            (path.into(), Perceptual, 0),
+            (path.into(), RelativeColorimetric, 1),
+            (path.into(), Saturation, 2),
+            (path.into(), AbsoluteColorimetric, 3),
+        ],
+        25,
+        PixelFormat::Cmyk,
+        &cmyk_samples(),
+        |[c, m, y, k]| Color::Cmyk(c, m, y, k),
+    )
 }

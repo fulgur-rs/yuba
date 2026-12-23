@@ -6,10 +6,13 @@ use crate::{
 use std::io::{Result, Write};
 pub use usvg;
 mod path;
+mod text;
 
 /// Resource policy for one SVG placement. Includes mask and clip subtrees.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Use paths alone, without registering fonts or emitting selectable text.
+    pub outline_text: bool,
     pub image_limits: crate::ImageLimits,
     pub max_nodes: Option<usize>,
 }
@@ -22,7 +25,7 @@ enum Task<'a> {
     Composite(&'a usvg::Group, Group, bool),
     EndMask(&'a usvg::Group, Group, MaskType, bool),
     EndSoftMask(&'a usvg::Group, Group, MaskType),
-    Restore,
+    Restore(&'a usvg::fontdb::Database),
     Path(&'a usvg::Path),
     Pattern(&'a usvg::Pattern),
     EndPattern(&'a usvg::Pattern),
@@ -33,7 +36,7 @@ fn bounds(r: usvg::NonZeroRect) -> PageBox {
 }
 
 impl<W: Write> Page<'_, W> {
-    /// Draw a resolved SVG into a PDF rectangle. SVG text uses its shaped outlines.
+    /// Draw a resolved SVG into a PDF rectangle. Text is selectable by default.
     /// Errors during rendering invalidate the document.
     pub fn draw_svg(&mut self, tree: &usvg::Tree, area: PageBox, options: &Options) -> Result<()> {
         crate::PageSettings::new(area).validate()?;
@@ -58,6 +61,8 @@ impl<W: Write> Page<'_, W> {
     fn render_svg(&mut self, tree: &usvg::Tree, options: &Options) -> Result<()> {
         let mut tasks = vec![Task::Enter(tree.root(), false)];
         let mut left = options.max_nodes;
+        let mut db = tree.fontdb().as_ref();
+        let mut fonts = text::Fonts::default();
         let mut patterns = path::Patterns::new();
         while let Some(task) = tasks.pop() {
             match task {
@@ -84,7 +89,11 @@ impl<W: Write> Page<'_, W> {
                     tasks.push(Task::Children(children, clip));
                     match node {
                         usvg::Node::Group(g) => tasks.push(Task::Enter(g, clip)),
-                        usvg::Node::Text(t) => tasks.push(Task::Enter(t.flattened(), clip)),
+                        usvg::Node::Text(t) => {
+                            if clip || options.outline_text || !fonts.draw(self, db, t)? {
+                                tasks.push(Task::Enter(t.flattened(), clip));
+                            }
+                        }
                         usvg::Node::Path(p) if p.is_visible() => {
                             if clip {
                                 path::clip(self, p);
@@ -113,7 +122,8 @@ impl<W: Write> Page<'_, W> {
                                         .rect(0., 0., w, h)
                                         .clip_nonzero()
                                         .end_path();
-                                    tasks.push(Task::Restore);
+                                    tasks.push(Task::Restore(db));
+                                    db = t.fontdb().as_ref();
                                     tasks.push(Task::Enter(t.root(), false));
                                 }
                                 JPEG(bytes) | PNG(bytes) | GIF(bytes) | WEBP(bytes) => {
@@ -152,7 +162,8 @@ impl<W: Write> Page<'_, W> {
                     )?;
                     patterns.insert(std::ptr::from_ref(p), pattern);
                 }
-                Task::Restore => {
+                Task::Restore(parent) => {
+                    db = parent;
                     self.content().restore_state();
                 }
                 Task::Finish(g, clip) => {

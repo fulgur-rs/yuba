@@ -106,3 +106,52 @@ fn configurable_node_budget() {
     );
     assert!(doc.finish().is_err());
 }
+
+#[test]
+#[ignore = "requires Noto CJK, qpdf and Poppler"]
+fn japanese_svg_text() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let mut options = usvg::Options::default();
+    let bytes = std::fs::read(
+        std::env::var_os("YUBA_TEST_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?;
+    options.fontdb_mut().load_font_data(bytes);
+    let input = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+ <g font-family="Noto Sans CJK JP" font-size="22" fill="navy"><text x="10" y="35">日本語</text>
+ <text x="10" y="80" stroke="navy" stroke-width=".3">飛ぶ鶴</text></g></svg>"#;
+    let tree = usvg::Tree::from_str(input, &options)?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 200., 100.), &Options::default())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("svg-ja.pdf");
+    std::fs::write(&path, &bytes)?;
+    let check = Command::new("qpdf").arg("--check").arg(&path).output()?;
+    let extract = Command::new("pdftotext").arg(&path).arg("-").output()?;
+    let raster = Command::new("pdftoppm")
+        .args(["-r", "72", "-singlefile"])
+        .arg(&path)
+        .output()?;
+    std::fs::remove_file(path)?;
+    assert!(check.status.success() && extract.status.success() && raster.status.success());
+    let text = String::from_utf8(extract.stdout)?;
+    assert_eq!(
+        text.split_whitespace().collect::<Vec<_>>(),
+        ["日本語", "飛ぶ鶴"]
+    );
+    let data = &raster.stdout[raster.stdout.len() - 200 * 100 * 3..];
+    for rows in [12..37, 57..82] {
+        assert!(
+            data[rows.start * 600..rows.end * 600]
+                .iter()
+                .filter(|&&v| v < 180)
+                .count()
+                > 200
+        );
+    }
+    assert_eq!(String::from_utf8_lossy(&bytes).matches("BT\n").count(), 2);
+    assert_eq!(bytes.windows(10).filter(|w| *w == b"/FontFile3").count(), 1);
+    Ok(())
+}

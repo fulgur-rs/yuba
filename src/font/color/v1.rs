@@ -4,7 +4,7 @@ mod brush;
 mod composite;
 mod instance;
 use super::*;
-use composite::Composite;
+use composite::{Base, Composite};
 use instance::Instance;
 use read_fonts::tables::colr::{ClipBox, Colr, CompositeMode, Paint};
 use read_fonts::tables::variations::FloatItemDeltaTarget;
@@ -19,7 +19,7 @@ enum Step<'a> {
     FinishMask(u16, Transform, Option<Rect>),
     Discard(Paint<'a>, Transform),
     Resume,
-    Source(bool),
+    Source(Composite, Paint<'a>, Transform),
     Compose(Composite, Option<Rect>),
 }
 
@@ -98,7 +98,7 @@ impl<W: Write> Page<'_, W> {
                         brush.fill(self, area, &mut forms)?;
                         self.content().restore_state();
                     }
-                    Event::Backdrop => self.begin_group(bounds)?,
+                    Event::Backdrop(_) => self.begin_group(bounds)?,
                     Event::Source => {
                         self.set_group_bounds(bounds)?;
                         backdrops.push(self.end_group(Default::default())?);
@@ -358,7 +358,7 @@ enum Event<'a> {
     BeginMask(Transform),
     FinishMask(u16, Transform),
     Fill(Transform, Rect, brush::Brush<'a>),
-    Backdrop,
+    Backdrop(bool),
     Source,
     Compose(Composite),
     Clip([tiny_skia_path::Point; 4]),
@@ -398,6 +398,50 @@ fn is_brush(p: &Paint<'_>) -> bool {
     )
 }
 
+// Inspect only the linear transform prefix. The real traversal still
+// checks every reference, matrix, variation and budget. Do not evaluate
+// variation deltas twice or follow an unbounded chain on malformed input.
+fn transformed_brush(mut paint: Paint<'_>, left: usize) -> Result<bool> {
+    for _ in 0..left {
+        macro_rules! child {
+            ($($kind:ident),+) => {
+                match paint {
+                    $(Paint::$kind(ref v) => v.paint().map_err(bad)?,)+
+                    _ => return Ok(is_brush(&paint)),
+                }
+            };
+        }
+        let next = child!(
+            Transform,
+            VarTransform,
+            Translate,
+            VarTranslate,
+            Scale,
+            VarScale,
+            ScaleAroundCenter,
+            VarScaleAroundCenter,
+            ScaleUniform,
+            VarScaleUniform,
+            ScaleUniformAroundCenter,
+            VarScaleUniformAroundCenter,
+            Rotate,
+            VarRotate,
+            RotateAroundCenter,
+            VarRotateAroundCenter,
+            Skew,
+            VarSkew,
+            SkewAroundCenter,
+            VarSkewAroundCenter
+        );
+        // Child offsets are unsigned and relative to their parent.
+        if next.offset_data().as_ref().as_ptr() == paint.offset_data().as_ref().as_ptr() {
+            return Err(invalid("cyclic COLR paint"));
+        }
+        paint = next;
+    }
+    Err(invalid("COLR glyph exceeds paint budget"))
+}
+
 fn walk<'a>(
     colr: &mut Instance<'a>,
     palette: &mut Palette<'a>,
@@ -419,6 +463,9 @@ fn walk<'a>(
     // Still traverse discarded operands to validate references and charge
     // the paint budget. No PDF resources are needed for those operands.
     let mut discarded = 0;
+    // A nested composite makes the enclosing base complex. Its completion
+    // sets Mixed, so only the innermost base needs to be tracked.
+    let mut base = Base::Mixed;
     while let Some(step) = stack.pop() {
         let mut send = |event| {
             if discarded != 0 {
@@ -432,6 +479,16 @@ fn walk<'a>(
                     Event::Clip(points) => include_points(&mut bounds, *points),
                     _ => {}
                 }
+            }
+            match &event {
+                Event::Backdrop(true) => base = Base::Empty,
+                Event::Compose(_) => base = Base::Mixed,
+                Event::Layer(_, _, brush) | Event::Fill(_, _, brush)
+                    if !matches!(base, Base::Mixed) =>
+                {
+                    base.observe(brush)
+                }
+                _ => {}
             }
             emit(event, bounds)
         };
@@ -454,12 +511,22 @@ fn walk<'a>(
                 }
                 continue;
             }
-            Step::Source(bounded) => {
+            Step::Source(mut mode, second, t) => {
                 send(Event::Source)?;
                 // The second operand only contributes within the first
                 // one's extent. Use the accumulated glyph bounds as a
                 // conservative rectangle, including transformed outlines.
-                if bounded && clip.is_none() {
+                if discarded == 0
+                    && let Composite::Atop(color) = &mut mode
+                {
+                    if matches!(base, Base::Mixed) {
+                        return Err(unsupported("multicolor COLR Atop base"));
+                    }
+                    *color = base;
+                }
+                stack.push(Step::Compose(mode, clip));
+                stack.push(Step::Visit(second, t));
+                if !matches!(mode, Composite::Blend(_)) && clip.is_none() {
                     clip = Some(bounds);
                 }
                 continue;
@@ -526,14 +593,23 @@ fn walk<'a>(
                         stack.push(Step::Visit(source, t));
                     }
                     mode => {
+                        let reverse = mode == CompositeMode::DestAtop;
                         let mut mode = Composite::new(mode)?;
                         let mut first = backdrop;
                         let mut second = source;
-                        let bounded = matches!(mode, Composite::Mask { .. });
+                        if reverse {
+                            std::mem::swap(&mut first, &mut second);
+                        }
                         if let Composite::Mask { swap, invert } = &mut mode {
                             // In is bounded by either operand. Out is bounded
                             // only by the artwork, never by the inverted mask.
-                            if (if *invert { !*swap } else { is_brush(&first) }) && clip.is_none() {
+                            let reverse = clip.is_none()
+                                && if *invert {
+                                    !*swap
+                                } else {
+                                    transformed_brush(first.clone(), left)?
+                                };
+                            if reverse {
                                 std::mem::swap(&mut first, &mut second);
                                 *swap = !*swap;
                             }
@@ -544,10 +620,8 @@ fn walk<'a>(
                             }
                             composite_depth += 1;
                         }
-                        send(Event::Backdrop)?;
-                        stack.push(Step::Compose(mode, clip));
-                        stack.push(Step::Visit(second, t));
-                        stack.push(Step::Source(bounded));
+                        send(Event::Backdrop(matches!(mode, Composite::Atop(_))))?;
+                        stack.push(Step::Source(mode, second, t));
                         stack.push(Step::Visit(first, t));
                     }
                 }

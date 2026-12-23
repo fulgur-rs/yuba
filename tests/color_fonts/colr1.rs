@@ -660,7 +660,7 @@ fn composite(mode: u8) -> Vec<u8> {
 fn check_composite_branches_and_budget() -> Test {
     use std::io::ErrorKind::{InvalidData, Unsupported};
     let check = |paint: &[u8], limit| yuba::check_colr_v1(&layered(paint), 0, 0, [1], limit);
-    for mode in (0..=8).chain(13..=27) {
+    for mode in (0..=10).chain(13..=27) {
         check(&composite(mode), Some(9))?;
         assert_eq!(
             check(&composite(mode), Some(8)).unwrap_err().kind(),
@@ -697,6 +697,8 @@ fn isolated_composite_and_alpha_masks() -> Test {
         (6, [pink, red, white]),
         (7, [blue, pink, white]),
         (8, [pink, pink, red]),
+        (9, [pink, blue, red]),
+        (10, [blue, red, white]),
         (13, [blue, [255, 0, 255], red]),
         (23, [blue, [0; 3], red]),
     ]
@@ -709,7 +711,7 @@ fn isolated_composite_and_alpha_masks() -> Test {
         }
         ids.push(font);
     }
-    let mut page = doc.start_page(660., 100.)?;
+    let mut page = doc.start_page(780., 100.)?;
     for (i, id) in ids.into_iter().enumerate() {
         page.draw_glyphs(
             id,
@@ -721,7 +723,7 @@ fn isolated_composite_and_alpha_masks() -> Test {
         )?;
     }
     page.finish()?;
-    common::check_pixels(doc.finish()?, 660, 100, &probes, 4)
+    common::check_pixels(doc.finish()?, 780, 100, &probes, 4)
 }
 
 #[test]
@@ -1094,4 +1096,113 @@ fn composite_operand_bounds_follow_translated_outline() -> Test {
         ],
         4,
     )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn atop_preserves_base_alpha_once() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut ids = vec![];
+    for mode in [9, 10] {
+        let mut p = composite(mode);
+        p[17] = 0x20;
+        p[36] = 0x20;
+        ids.push(doc.register_font(layered(&p), 0, &[])?);
+    }
+    let mut page = doc.start_page(120., 100.)?;
+    for (i, id) in ids.into_iter().enumerate() {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: (i * 60) as f32,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    // Half purple over pink, independent of the order of the operands.
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        100,
+        &[
+            (10, 50, [255, 127, 127]),
+            (25, 50, [191, 64, 127]),
+            (40, 50, [255, 127, 127]),
+            (70, 50, [127, 64, 191]),
+            (85, 50, [191, 64, 127]),
+            (100, 50, [255; 3]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn translated_mask_brush_respects_paint_budget() -> Test {
+    for mode in [5, 6] {
+        let mut p = composite(mode);
+        p[20..23].copy_from_slice(&[0, 0, 14]);
+        let font = layered(&p);
+        yuba::check_colr_v1(&font, 0, 0, [1], Some(8))?;
+        assert_eq!(
+            yuba::check_colr_v1(&font, 0, 0, [1], Some(7))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn translated_mask_brush_draws_within_the_opposite_outline() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut ids = vec![];
+    for mode in [5, 6] {
+        let mut p = composite(mode);
+        p[20..23].copy_from_slice(&[0, 0, 14]);
+        ids.push(doc.register_font(layered(&p), 0, &[])?);
+    }
+    let mut page = doc.start_page(120., 100.)?;
+    for (i, id) in ids.into_iter().enumerate() {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: (i * 60) as f32,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        100,
+        &[
+            (10, 50, [0, 0, 255]),
+            (40, 50, [255; 3]),
+            (70, 50, [255, 0, 0]),
+            (100, 50, [255; 3]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn atop_rejects_multicolor_base_in_preflight_and_output() -> Test {
+    let mut p = vec![32, 0, 0, 8, 9, 0, 0, 19];
+    p.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x40, 0]);
+    p.extend(composite(3));
+    let font = layered(&p);
+    let err = yuba::check_colr_v1(&font, 0, 0, [1], None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font, 0, &[])?;
+    let mut page = doc.start_page(120., 100.)?;
+    let actual = page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err();
+    assert_eq!(err.to_string(), actual.to_string());
+    Ok(())
 }

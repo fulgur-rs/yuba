@@ -6,6 +6,31 @@ use read_fonts::tables::colr::CompositeMode as Mode;
 pub(super) enum Composite {
     Mask { swap: bool, invert: bool },
     Blend(BlendMode),
+    Atop(Base),
+}
+
+// With a single base color, Atop can reconstruct the unassociated
+// color exactly, even at antialiased edges and fractional palette alpha.
+#[derive(Clone, Copy)]
+pub(super) enum Base {
+    Empty,
+    Solid(Option<[u8; 3]>),
+    Mixed,
+}
+
+impl Base {
+    pub(super) fn observe(&mut self, brush: &brush::Brush<'_>) {
+        let brush::Brush::Solid(c, _) = brush else {
+            *self = Self::Mixed;
+            return;
+        };
+        let rgb = c.map(|v| [v.red(), v.green(), v.blue()]);
+        *self = match *self {
+            Self::Empty => Self::Solid(rgb),
+            Self::Solid(prev) if prev == rgb => *self,
+            _ => Self::Mixed,
+        };
+    }
 }
 
 impl Composite {
@@ -15,6 +40,7 @@ impl Composite {
                 swap: matches!(mode, Mode::DestIn | Mode::DestOut),
                 invert: matches!(mode, Mode::SrcOut | Mode::DestOut),
             },
+            Mode::SrcAtop | Mode::DestAtop => Self::Atop(Base::Empty),
             Mode::Screen => Self::Blend(BlendMode::Screen),
             Mode::Overlay => Self::Blend(BlendMode::Overlay),
             Mode::Darken => Self::Blend(BlendMode::Darken),
@@ -82,6 +108,37 @@ impl Composite {
                 page.with_transparency(
                     Transparency {
                         mask: Some(mask),
+                        ..Default::default()
+                    },
+                    |p| p.draw_group(&art),
+                )
+            }
+            Self::Atop(Base::Empty) => Ok(()),
+            Self::Atop(Base::Mixed) => Err(unsupported("multicolor COLR Atop base")),
+            Self::Atop(Base::Solid(rgb)) => {
+                // B_alpha * (S_premul + (1 - S_alpha) * B_color).
+                // Using the original translucent backdrop here would
+                // multiply its alpha twice. Paint the opaque color first.
+                page.begin_group(bounds)?;
+                page.content().save_state();
+                if let Some(rgb) = rgb {
+                    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
+                    page.content().set_fill_rgb(r, g, b);
+                }
+                page.content()
+                    .rect(
+                        bounds.x1,
+                        bounds.y1,
+                        bounds.x2 - bounds.x1,
+                        bounds.y2 - bounds.y1,
+                    )
+                    .fill_nonzero()
+                    .restore_state();
+                page.draw_group(&source)?;
+                let art = page.end_group(Default::default())?;
+                page.with_transparency(
+                    Transparency {
+                        mask: Some((backdrop, MaskType::Alpha)),
                         ..Default::default()
                     },
                     |p| p.draw_group(&art),

@@ -53,6 +53,7 @@ impl Input<'_> {
 }
 mod decode;
 mod page;
+mod segments;
 use page::Data;
 
 fn malformed(err: impl std::fmt::Display) -> io::Error {
@@ -166,10 +167,11 @@ impl<W: Write> Document<W> {
         let data = Data::get(&input.page, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
-        let contents = data.form_data(&input.page, source.limits)?;
+        let contents =
+            data.form_data(&input.page, source.limits, self.writer.ascii && !compress)?;
         let single = data.single();
         // Only an existing filter chain needs its references collected.
-        let ascii = single.is_some() && self.writer.ascii && !contents.is_ascii();
+        let ascii = self.writer.ascii && single.is_some_and(|s| !s.content.is_ascii());
         let id = match reserved {
             Some(id) => id,
             None => self.reserve()?,
@@ -183,9 +185,9 @@ impl<W: Write> Document<W> {
                 limits: source.limits,
             };
             graph.copy(self, &data, graph::Target::Form { ascii })?;
-            self.writer.write_payload(
+            contents.write(
+                &mut self.writer,
                 id,
-                &contents,
                 single.is_none() && compress,
                 |form, ascii| {
                     form.pair(Name(b"Type"), Name(b"XObject"));

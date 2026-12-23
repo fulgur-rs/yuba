@@ -40,8 +40,19 @@ fn source() -> lopdf::Document {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn rotated_inherited_crop_and_segmented_content() -> Test {
+    let mut large = source();
+    let id = large.page_iter().next().unwrap();
+    let mut comments = Stream::new(dictionary! {}, b"%binary \x80\n".repeat(9000));
+    comments.compress()?;
+    let middle = large.add_object(comments);
+    let contents = large
+        .get_dictionary_mut(id)?
+        .get_mut(b"Contents")?
+        .as_array_mut()?;
+    contents.insert(1, Object::Reference(middle));
     for input in [
         source(),
+        large,
         predicted_source(15),
         tiff_source(1),
         tiff_source(16),
@@ -1084,6 +1095,132 @@ fn large_imported_resources_and_forms_use_bounded_writes() -> Test {
                 assert!(!strict.any_warnings());
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() -> Test {
+    let mut input = source();
+    let id = input.page_iter().next().unwrap();
+    let parts = [
+        Vec::new(),
+        b"% comment without an end of line".to_vec(),
+        b"0 0 0 rg 10 20".to_vec(),
+        b"40 40 re f %\x80\xff\n".repeat(5000),
+        Vec::new(),
+        b"%abc\n".repeat(14000),
+        b"q Q".to_vec(),
+    ];
+    let mut objects = Vec::new();
+    for (i, data) in parts.iter().enumerate() {
+        let mut stream = Stream::new(dictionary! {}, data.clone());
+        if i == 3 || i == 5 {
+            stream.compress()?;
+        }
+        objects.push(Object::Reference(input.add_object(stream)));
+    }
+    let last = objects.last().unwrap().as_reference()?;
+    input.get_dictionary_mut(id)?.set("Contents", objects);
+    let expected = parts[1..].join(&b'\n');
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        for (ascii, compress) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut doc = if ascii {
+                Document::new_ascii(Vec::new(), (1, 7))?
+            } else {
+                Document::new(Vec::new())?
+            };
+            doc.compress_content(compress);
+            let limits = Limits {
+                max_decoded_bytes: Some(expected.len()),
+                ..Default::default()
+            };
+            let mut src = match file {
+                #[cfg(feature = "flpdf")]
+                true => {
+                    let mut bytes = Vec::new();
+                    input.clone().save_to(&mut bytes)?;
+                    doc.open_pdf_source(Cursor::new(bytes), limits)?
+                }
+                _ => doc.pdf_source(&input, limits)?,
+            };
+            doc.import_page(&mut src, 0)?;
+            doc.start_page(100., 100.)?.finish()?;
+            let bytes = doc.finish()?;
+            assert!(!ascii || bytes.is_ascii());
+            let out = lopdf::Document::load_mem(&bytes)?;
+            let form = out
+                .objects
+                .values()
+                .filter_map(|o| o.as_stream().ok())
+                .find(|s| {
+                    s.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                        == Some(b"Form".as_slice())
+                })
+                .unwrap();
+            let decoded = form.get_plain_content()?;
+            assert!(
+                decoded == expected,
+                "{file} {ascii} {compress}: length {}",
+                decoded.len()
+            );
+            let mut strict = flpdf::Pdf::open_with_options(
+                Cursor::new(bytes),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            strict.get_all_objects()?;
+            assert!(!strict.any_warnings());
+        }
+    }
+    for bad_filter in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut limits = Limits::default();
+        if bad_filter {
+            input
+                .get_object_mut(last)?
+                .as_stream_mut()?
+                .dict
+                .set("Filter", "FlateDecode");
+        } else {
+            limits.max_decoded_bytes = Some(expected.len() - 1);
+        }
+        let mut src = doc.pdf_source(&input, limits)?;
+        let before = doc.stats();
+        assert!(doc.import_page(&mut src, 0).is_err());
+        assert_eq!(doc.stats(), before);
+        doc.start_page(1., 1.)?.finish()?;
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_segment_still_checks_intermediate_filter_budget() -> Test {
+    let mut input = source();
+    let id = input.page_iter().next().unwrap();
+    // The first filter yields three bytes, the second yields only one.
+    let stream = input.add_object(Stream::new(dictionary! {
+        "Filter"=>vec![Object::Name(b"ASCIIHexDecode".to_vec()),Object::Name(b"ASCIIHexDecode".to_vec())]
+    }, b"34313E>".to_vec()));
+    input
+        .get_dictionary_mut(id)?
+        .set("Contents", vec![Object::Reference(stream); 2]);
+    for budget in [4, 5] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(
+            &input,
+            Limits {
+                max_decoded_bytes: Some(budget),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(doc.import_page(&mut src, 0).is_ok(), budget == 5);
     }
     Ok(())
 }

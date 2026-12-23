@@ -279,7 +279,10 @@ Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekabl
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
 With this feature enabled, `Source` is single-threaded for both input types.
-Combining multiple content streams into a form requires extra memory for page decompression.
+When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
+It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+Filtered segments reuse one decode buffer, plus intermediate filter storage. The last decoded segment can be reused for repeated references. Distinct filtered segments may require two decoding passes.
+A single large compressed segment in a split page can still require its full decoded size in memory.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
 These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85 or RunLength data return errors. Single streams copied without decoding do not undergo these checks.

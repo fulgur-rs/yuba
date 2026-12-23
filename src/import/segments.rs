@@ -1,0 +1,192 @@
+//! Validate split page content before committing any imported objects.
+//! Replay large forms through the output filters one segment at a time.
+use super::*;
+use std::{borrow::Cow, io::Read};
+
+impl Data<'_> {
+    pub(super) fn form_data<'s>(
+        &'s self,
+        pdf: &'s lopdf::Document,
+        limits: Limits,
+        check_ascii: bool,
+    ) -> Result<FormData<'s>> {
+        if let Some(s) = self.single() {
+            return Ok(FormData::Bytes(Cow::Borrowed(&s.content)));
+        }
+        let limit = limits
+            .max_decoded_bytes
+            .unwrap_or(usize::MAX)
+            .min(i32::MAX as usize);
+        let mut reader = Segments {
+            pdf,
+            streams: self.streams.iter(),
+            limit,
+            remaining: limit,
+            scratch: Vec::new(),
+            cached: None,
+            raw: Some(&[]),
+            pos: 0,
+            newline: false,
+            ascii: true,
+        };
+        // Validate even the final filter before allocating a destination object.
+        // Small forms still use the object batch and decode only once.
+        let mut small = Vec::new();
+        while reader.advance()? {
+            if limit - reader.remaining < crate::writer::BATCH_BYTES {
+                if reader.newline {
+                    small.push(b'\n');
+                }
+                small.extend_from_slice(reader.segment());
+            }
+            if check_ascii && reader.ascii {
+                reader.ascii = reader.segment().is_ascii();
+            }
+        }
+        if limit - reader.remaining < crate::writer::BATCH_BYTES {
+            return Ok(FormData::Bytes(Cow::Owned(small)));
+        }
+        reader.streams = self.streams.iter();
+        reader.remaining = limit;
+        reader.raw = Some(&[]);
+        reader.newline = false;
+        Ok(FormData::Segmented(reader))
+    }
+}
+
+pub(super) enum FormData<'a> {
+    Bytes(Cow<'a, [u8]>),
+    Segmented(Segments<'a>),
+}
+
+impl FormData<'_> {
+    pub fn write(
+        self,
+        writer: &mut crate::writer::Writer<impl Write>,
+        id: Ref,
+        compress: bool,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>, bool),
+    ) -> Result<()> {
+        match self {
+            Self::Bytes(bytes) => writer.write_payload(id, &bytes, compress, dict),
+            Self::Segmented(mut reader) => {
+                let ascii = writer.ascii && (compress || !reader.ascii);
+                writer.stream_at(
+                    id,
+                    |d| dict(d, ascii),
+                    |out| crate::stream_data::copy(&mut reader, out, ascii, compress),
+                )
+            }
+        }
+    }
+}
+
+/// Combines page content streams, borrowing unfiltered input and reusing
+/// the same allocation for each decoded segment. The source is immutable
+/// between validation and replay.
+pub(super) struct Segments<'a> {
+    pdf: &'a lopdf::Document,
+    streams: std::slice::Iter<'a, &'a Stream>,
+    limit: usize,
+    remaining: usize,
+    scratch: Vec<u8>,
+    cached: Option<(&'a Stream, usize)>,
+    raw: Option<&'a [u8]>,
+    pos: usize,
+    newline: bool,
+    ascii: bool,
+}
+
+impl Segments<'_> {
+    fn segment(&self) -> &[u8] {
+        self.raw.unwrap_or(&self.scratch)
+    }
+
+    fn advance(&mut self) -> Result<bool> {
+        let Some(stream) = self.streams.next() else {
+            return Ok(false);
+        };
+        self.pos = 0;
+        self.newline = self.remaining != self.limit;
+        let exceeded = || invalid("page contents exceed decode budget");
+        self.remaining = self
+            .remaining
+            .checked_sub(usize::from(self.newline))
+            .ok_or_else(exceeded)?;
+        if stream.dict.has(b"Filter") {
+            // Raw input borrows its own bytes, so it does not evict the
+            // last decoded stream. Check its largest stage on every use.
+            if let Some((cached, peak)) = self.cached
+                && std::ptr::eq(cached, *stream)
+            {
+                if peak > self.remaining {
+                    return Err(exceeded());
+                }
+            } else {
+                self.scratch.clear();
+                let peak = decode::append(self.pdf, stream, &mut self.scratch, self.remaining)?;
+                self.cached = Some((stream, peak));
+            }
+            self.raw = None;
+        } else {
+            self.raw = Some(&stream.content);
+        }
+        self.remaining = self
+            .remaining
+            .checked_sub(self.segment().len())
+            .ok_or_else(exceeded)?;
+        Ok(true)
+    }
+}
+
+impl Read for Segments<'_> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        let mut n = 0;
+        while n < out.len() {
+            if self.pos == self.segment().len() && !self.advance()? {
+                break;
+            }
+            if self.newline {
+                out[n] = b'\n';
+                n += 1;
+                self.newline = false;
+            }
+            let bytes = &self.segment()[self.pos..];
+            let len = bytes.len().min(out.len() - n);
+            out[n..n + len].copy_from_slice(&bytes[..len]);
+            self.pos += len;
+            n += len;
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
+    use lopdf::dictionary;
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let mut segment = Stream::new(dictionary! {}, b"%abc\n".repeat(4096));
+    let raw = pdf.add_object(segment.clone());
+    segment.compress().unwrap();
+    let filtered = pdf.add_object(segment);
+    let page = pdf.add_object(dictionary! {
+        "Type"=>"Page", "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+        "Contents"=>(0..64).map(|i| Object::Reference(if i%2==0 { raw } else { filtered })).collect::<Vec<_>>()
+    });
+    let data = Data::get(&pdf, page)?;
+    let FormData::Segmented(mut reader) = data.form_data(&pdf, Limits::default(), false)? else {
+        panic!("the complete decoded page was retained");
+    };
+    let mut block = [0; 137];
+    let mut len = 0;
+    loop {
+        let n = reader.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        assert!(reader.scratch.len() <= 4096 * 5);
+    }
+    assert_eq!(len, 64 * 4096 * 5 + 63);
+    Ok(())
+}

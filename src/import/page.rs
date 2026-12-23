@@ -1,5 +1,4 @@
 use super::*;
-use std::borrow::Cow;
 
 pub(super) struct Data<'a> {
     pub settings: PageSettings,
@@ -8,7 +7,7 @@ pub(super) struct Data<'a> {
     pub resources: Option<&'a Object>,
     pub group: Option<&'a Object>,
     pub contents: Option<&'a Object>,
-    streams: Vec<&'a Stream>,
+    pub(super) streams: Vec<&'a Stream>,
 }
 fn get<'a>(dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
     dict.get(key).ok().filter(|x| !x.is_null())
@@ -113,33 +112,6 @@ impl<'a> Data<'a> {
             [s] => Some(*s),
             _ => None,
         }
-    }
-    pub fn form_data(&self, pdf: &lopdf::Document, limits: Limits) -> Result<Cow<'a, [u8]>> {
-        if let Some(s) = self.single() {
-            return Ok(Cow::Borrowed(&s.content));
-        }
-        let limit = limits
-            .max_decoded_bytes
-            .unwrap_or(usize::MAX)
-            .min(i32::MAX as usize);
-        let mut bytes = Vec::new();
-        for stream in &self.streams {
-            if !bytes.is_empty() {
-                bytes.push(b'\n');
-            }
-            let remaining = limit
-                .checked_sub(bytes.len())
-                .ok_or_else(|| invalid("page contents exceed decode budget"))?;
-            if stream.dict.has(b"Filter") {
-                decode::append(pdf, stream, &mut bytes, remaining)?;
-            } else {
-                if stream.content.len() > remaining {
-                    return Err(invalid("page contents exceed decode budget"));
-                }
-                bytes.extend_from_slice(&stream.content);
-            }
-        }
-        Ok(Cow::Owned(bytes))
     }
     pub fn matrix(&self) -> Result<([f32; 6], [f32; 2])> {
         let PageBox { x1, y1, x2, y2 } = self.crop;

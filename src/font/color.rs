@@ -312,3 +312,5 @@ impl<'a> Palette<'a> {
     }
 }
 mod v1;
+
+pub use v1::check_colr_v1;

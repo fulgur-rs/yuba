@@ -627,3 +627,5 @@ impl Font {
         Ok(face)
     }
 }
+
+pub use color::check_colr_v1;

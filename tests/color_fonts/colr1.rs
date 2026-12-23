@@ -352,3 +352,38 @@ fn degenerate_radial_gradient_skips_just_one_layer() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
+    let good = layered(RIGHT);
+    let bad = layered(&[11, 0, 1]);
+    let inspect = |f: &[u8], ids: Vec<u16>| yuba::check_colr_v1(f, 0, 0, ids, None);
+    inspect(&good, vec![1, 1, 2])?;
+    inspect(&bad, vec![2])?;
+    use std::io::ErrorKind::{InvalidData, Unsupported};
+    assert_eq!(inspect(&bad, vec![1]).unwrap_err().kind(), InvalidData);
+    assert!(inspect(&good, vec![9]).is_err());
+    assert_eq!(
+        inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])
+            .unwrap_err()
+            .kind(),
+        Unsupported
+    );
+    assert_eq!(
+        inspect(&nested(2, 2), vec![1]).unwrap_err().kind(),
+        Unsupported
+    );
+    assert_eq!(
+        yuba::check_colr_v1(&good, 0, 0, [1], Some(1))
+            .unwrap_err()
+            .kind(),
+        InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+fn unsupported_paint_does_not_hide_later_invalid_glyph() {
+    let error = yuba::check_colr_v1(&nested(2, 2), 0, 0, [1, 9], None).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}

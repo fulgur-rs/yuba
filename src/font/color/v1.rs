@@ -13,6 +13,10 @@ enum Step<'a> {
     RestoreClip,
 }
 
+fn unsupported(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, message)
+}
+
 fn bad(_: read_fonts::ReadError) -> std::io::Error {
     invalid("invalid COLR v1 reference")
 }
@@ -38,55 +42,15 @@ impl<W: Write> Page<'_, W> {
         let explicit = clip.is_some();
         let mut bounds = clip.unwrap_or(outlines);
         self.begin_group(bounds)?;
-        let mut stack = vec![Step::Visit(root, Transform::default())];
-        let mut active = HashSet::new();
-        let mut left = self.doc.color_glyph_layer_limit.unwrap_or(65536);
-        while let Some(step) = stack.pop() {
-            let (paint, t) = match step {
-                Step::Visit(p, t) => (p, t),
-                Step::Layers(mut list, t) => {
-                    if let Some(index) = list.next() {
-                        stack.push(Step::Layers(list, t));
-                        stack.push(Step::Visit(colr.v1_layer(index).map_err(bad)?.0, t));
-                    }
-                    continue;
-                }
-                Step::RestoreClip => {
-                    self.content().restore_state();
-                    continue;
-                }
-                Step::Leave(addr) => {
-                    active.remove(&addr);
-                    continue;
-                }
-            };
-            left = left
-                .checked_sub(1)
-                .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
-            let addr = paint.offset_data().as_ref().as_ptr() as usize;
-            if !active.insert(addr) {
-                return Err(invalid("cyclic COLR paint"));
-            }
-            stack.push(Step::Leave(addr));
-            match paint {
-                Paint::ColrLayers(l) => {
-                    let first = l.first_layer_index() as usize;
-                    let end = first
-                        .checked_add(usize::from(l.num_layers()))
-                        .ok_or_else(|| invalid("invalid layer range"))?;
-                    stack.push(Step::Layers(first..end, t));
-                }
-                Paint::ColrGlyph(g) => {
-                    let key = g.glyph_id().to_u16();
-                    if key >= face.number_of_glyphs() {
-                        return Err(invalid("invalid nested COLR glyph"));
-                    }
-                    let (child, _) = colr
-                        .v1_base_glyph(key.into())
-                        .map_err(bad)?
-                        .ok_or_else(|| invalid("missing nested COLR glyph"))?;
-                    if let Some(r) = clip_box(colr, key)? {
-                        let [a, b, c, d] = corners(r, t)?;
+        walk(
+            colr,
+            &palette,
+            root,
+            face.number_of_glyphs(),
+            self.doc.color_glyph_layer_limit,
+            |event| {
+                match event {
+                    Event::Clip([a, b, c, d]) => {
                         self.content()
                             .save_state()
                             .move_to(a.x, a.y)
@@ -96,40 +60,26 @@ impl<W: Write> Page<'_, W> {
                             .close_path()
                             .clip_nonzero()
                             .end_path();
-                        stack.push(Step::RestoreClip);
                     }
-                    stack.push(Step::Visit(child, t));
-                }
-                Paint::Glyph(g) => {
-                    let key = g.glyph_id().to_u16();
-                    if key >= face.number_of_glyphs() {
-                        return Err(invalid("invalid layer glyph"));
-                    }
-                    let Some(brush) = brush::resolve(g.paint().map_err(bad)?, &palette, &mut left)?
-                    else {
-                        continue;
-                    };
-                    if let Some(group) = self.layer_outline(id, face, key, outlines)? {
-                        if !explicit && !t.is_identity() {
-                            extend_bounds(&mut bounds, outlines, t)?;
-                        }
-                        self.content()
-                            .save_state()
-                            .transform(crate::paint::matrix(t));
-                        brush.draw(self, &group, outlines)?;
+                    Event::Restore => {
                         self.content().restore_state();
                     }
-                }
-                other => {
-                    let (child, local) = transform(other)?;
-                    let combined = t.pre_concat(local);
-                    if !combined.is_finite() {
-                        return Err(invalid("non-finite COLR transform"));
+                    Event::Layer(key, t, brush) => {
+                        if let Some(group) = self.layer_outline(id, face, key, outlines)? {
+                            if !explicit && !t.is_identity() {
+                                extend_bounds(&mut bounds, outlines, t)?;
+                            }
+                            self.content()
+                                .save_state()
+                                .transform(crate::paint::matrix(t));
+                            brush.draw(self, &group, outlines)?;
+                            self.content().restore_state();
+                        }
                     }
-                    stack.push(Step::Visit(child, combined));
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         self.set_group_bounds(bounds)?;
         self.end_group(Default::default())
     }
@@ -152,7 +102,7 @@ fn clip_box(colr: &Colr<'_>, gid: u16) -> Result<Option<Rect>> {
             }
             Ok(Some(rect))
         }
-        Some(_) => Err(invalid("unsupported variable COLR clip")),
+        Some(_) => Err(unsupported("unsupported variable COLR clip")),
         None => Ok(None),
     }
 }
@@ -253,7 +203,174 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
             v.paint(),
             Transform::from_rotate_at(v.angle().to_f32() * 180., f(v.center_x()), f(v.center_y())),
         ),
-        _ => return Err(invalid("unsupported COLR v1 paint")),
+        _ => return Err(unsupported("unsupported COLR v1 paint")),
     };
     Ok((result.0.map_err(bad)?, result.1))
+}
+
+enum Event<'a> {
+    Clip([tiny_skia_path::Point; 4]),
+    Restore,
+    Layer(u16, Transform, brush::Brush<'a>),
+}
+
+fn walk<'a>(
+    colr: &Colr<'a>,
+    palette: &Palette<'a>,
+    root: Paint<'a>,
+    count: u16,
+    limit: Option<usize>,
+    mut emit: impl FnMut(Event<'a>) -> Result<()>,
+) -> Result<()> {
+    let mut stack = vec![Step::Visit(root, Transform::default())];
+    let mut active = HashSet::new();
+    let mut left = limit.unwrap_or(65536);
+    while let Some(step) = stack.pop() {
+        let (paint, t) = match step {
+            Step::Visit(p, t) => (p, t),
+            Step::Layers(mut list, t) => {
+                if let Some(index) = list.next() {
+                    stack.push(Step::Layers(list, t));
+                    stack.push(Step::Visit(colr.v1_layer(index).map_err(bad)?.0, t));
+                }
+                continue;
+            }
+            Step::RestoreClip => {
+                emit(Event::Restore)?;
+                continue;
+            }
+            Step::Leave(addr) => {
+                active.remove(&addr);
+                continue;
+            }
+        };
+        left = left
+            .checked_sub(1)
+            .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
+        let addr = paint.offset_data().as_ref().as_ptr() as usize;
+        if !active.insert(addr) {
+            return Err(invalid("cyclic COLR paint"));
+        }
+        stack.push(Step::Leave(addr));
+        match paint {
+            Paint::ColrLayers(l) => {
+                let first = l.first_layer_index() as usize;
+                let end = first
+                    .checked_add(usize::from(l.num_layers()))
+                    .ok_or_else(|| invalid("invalid layer range"))?;
+                stack.push(Step::Layers(first..end, t));
+            }
+            Paint::ColrGlyph(g) => {
+                let key = g.glyph_id().to_u16();
+                if key >= count {
+                    return Err(invalid("invalid nested COLR glyph"));
+                }
+                let (child, _) = colr
+                    .v1_base_glyph(key.into())
+                    .map_err(bad)?
+                    .ok_or_else(|| invalid("missing nested COLR glyph"))?;
+                if let Some(r) = clip_box(colr, key)? {
+                    let [a, b, c, d] = corners(r, t)?;
+                    emit(Event::Clip([a, b, c, d]))?;
+                    stack.push(Step::RestoreClip);
+                }
+                stack.push(Step::Visit(child, t));
+            }
+            Paint::Glyph(g) => {
+                let key = g.glyph_id().to_u16();
+                if key >= count {
+                    return Err(invalid("invalid layer glyph"));
+                }
+                let Some(brush) = brush::resolve(g.paint().map_err(bad)?, palette, &mut left)?
+                else {
+                    continue;
+                };
+                emit(Event::Layer(key, t, brush))?;
+            }
+            other => {
+                let (child, local) = transform(other)?;
+                let combined = t.pre_concat(local);
+                if !combined.is_finite() {
+                    return Err(invalid("non-finite COLR transform"));
+                }
+                stack.push(Step::Visit(child, combined));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Check the COLR v1 paints used by a run before committing a page to a
+/// forward-only writer. Pass the same palette and layer limit as for drawing.
+/// Repeated glyph IDs are checked once. Other glyph formats, outline data,
+/// subsetting and output errors are outside the scope of this check.
+/// An unsupported paint returns [`std::io::ErrorKind::Unsupported`]. Invalid
+/// references and budget failures return [`std::io::ErrorKind::InvalidData`].
+pub fn check_colr_v1(
+    data: &[u8],
+    index: u32,
+    palette: u16,
+    glyphs: impl IntoIterator<Item = u16>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let raw = FontRef::from_index(data, index).map_err(bad)?;
+    let face = Face::parse(data, index).map_err(|_| invalid("invalid color face"))?;
+    let colr = raw.colr().map_err(bad)?;
+    if colr.version() != 1 {
+        return Err(invalid("expected COLR v1"));
+    }
+    let palette = Palette::new(&raw, palette)?;
+    let b = face.global_bounding_box();
+    let outlines = Rect::new(
+        b.x_min.into(),
+        b.y_min.into(),
+        b.x_max.into(),
+        b.y_max.into(),
+    );
+    let mut seen = HashSet::new();
+    let mut status = Ok(());
+    let check = |gid: u16| -> Result<()> {
+        if gid >= face.number_of_glyphs() {
+            return Err(invalid("invalid base glyph"));
+        }
+        if colr.base_glyph_list().is_none() {
+            return Ok(());
+        }
+        let Some((root, _)) = colr.v1_base_glyph(gid.into()).map_err(bad)? else {
+            return Ok(());
+        };
+        let clip = clip_box(&colr, gid)?;
+        let mut bounds = clip.unwrap_or(outlines);
+        walk(
+            &colr,
+            &palette,
+            root,
+            face.number_of_glyphs(),
+            limit,
+            |event| {
+                if let Event::Layer(_, t, brush) = event {
+                    if clip.is_none() {
+                        extend_bounds(&mut bounds, outlines, t)?;
+                    }
+                    brush.check(outlines)?;
+                }
+                Ok(())
+            },
+        )?;
+        crate::PageSettings::new(bounds).validate()
+    };
+    for gid in glyphs {
+        if seen.insert(gid)
+            && let Err(error) = check(gid)
+        {
+            // One unsupported glyph should not route a later invalid
+            // glyph to an alternative renderer.
+            if error.kind() != std::io::ErrorKind::Unsupported {
+                return Err(error);
+            }
+            status = Err(error);
+        }
+    }
+    status
 }

@@ -77,7 +77,7 @@ pub(super) fn resolve<'a>(
             ]),
             g.color_line().map_err(bad)?,
         ),
-        _ => return Err(invalid("unsupported COLR glyph brush")),
+        _ => return Err(unsupported("unsupported COLR glyph brush")),
     };
     if let Gradient::Radial(v) = shape
         && (v[..3] == v[3..] || (v[2] == 0. && v[5] == 0.))
@@ -99,10 +99,10 @@ pub(super) fn resolve<'a>(
     for stop in records {
         let c = palette
             .color(stop.palette_index())?
-            .ok_or_else(|| invalid("unsupported COLR foreground stop"))?;
+            .ok_or_else(|| unsupported("unsupported COLR foreground stop"))?;
         let a = stop.alpha().to_f32().clamp(0., 1.) * f32::from(c.alpha()) / 255.;
         if alpha.replace(a).is_some_and(|prev| prev != a) {
-            return Err(invalid("unsupported COLR varying gradient alpha"));
+            return Err(unsupported("unsupported COLR varying gradient alpha"));
         }
         stops.push((
             stop.stop_offset().to_f32(),
@@ -116,7 +116,7 @@ pub(super) fn resolve<'a>(
     let lo = stops[0].0;
     let hi = stops.last().unwrap().0;
     if lo == hi {
-        return Err(invalid("unsupported constant COLR color line"));
+        return Err(unsupported("unsupported constant COLR color line"));
     }
     for (offset, _) in &mut stops {
         *offset = (*offset - lo) / (hi - lo);
@@ -145,7 +145,7 @@ pub(super) fn resolve<'a>(
             }
             if spread == GradientSpread::Pad {
                 if arc[0] < 0. || arc[1] > 1. {
-                    return Err(invalid("unsupported COLR sweep outside one turn"));
+                    return Err(unsupported("unsupported COLR sweep outside one turn"));
                 }
                 for (t, _) in &mut stops {
                     *t = arc[0] + *t * (arc[1] - arc[0]);
@@ -283,4 +283,22 @@ fn linear_light(stops: &[(f32, Color)], left: &mut usize) -> Result<Vec<(f32, Co
         }
     }
     Ok(out)
+}
+
+impl Brush<'_> {
+    pub(super) fn check(&self, bounds: Rect) -> Result<()> {
+        if let Self::Gradient {
+            shape,
+            spread,
+            stops,
+            ..
+        } = self
+        {
+            let rect = crate::geom::Rect::from_ltrb(bounds.x1, bounds.y1, bounds.x2, bounds.y2)
+                .ok_or_else(|| invalid("invalid COLR bounds"))?;
+            crate::gradient::check_gradient(*shape, stops, *spread, rect)
+                .map_err(|_| unsupported("unsupported COLR gradient geometry or stops"))?;
+        }
+        Ok(())
+    }
 }

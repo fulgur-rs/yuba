@@ -109,50 +109,7 @@ impl<W: Write> Document<W> {
         stops: &[(f32, Color)],
         periods: Option<spread::Periods>,
     ) -> Result<GradientId> {
-        let coords: &[f32] = match &shape {
-            Gradient::Linear(v) if v[..2] != v[2..] => v,
-            Gradient::Radial(v)
-                if v[..3] != v[3..] && v[2] >= 0. && v[5] >= 0. && (v[2] > 0. || v[5] > 0.) =>
-            {
-                v
-            }
-            Gradient::Sweep(v) => v,
-            _ => return Err(invalid("degenerate gradient")),
-        };
-        if !coords.iter().all(|v| v.is_finite())
-            || stops.len() < 2
-            || stops[0].0 != 0.
-            || stops.last().unwrap().0 != 1.
-        {
-            return Err(invalid("invalid gradient coordinates or endpoints"));
-        }
-        let count = samples(stops[0].1).1;
-        let mut hash = blake3::Hasher::new();
-        hash.update(&[coords.len() as u8, count as u8]);
-        if let Some(p) = &periods {
-            hash.update(&[1, u8::from(p.reflect)])
-                .update(&p.start.to_le_bytes())
-                .update(&p.span.to_le_bytes());
-        } else {
-            hash.update(&[0]);
-        }
-        for v in coords {
-            hash.update(&v.to_le_bytes());
-        }
-        let mut previous = -1.;
-        for &(offset, color) in stops {
-            let (bytes, n) = samples(color);
-            if !offset.is_finite()
-                || offset < previous
-                || (offset == previous && (offset == 0. || offset == 1.))
-                || n != count
-            {
-                return Err(invalid("inconsistent gradient stops"));
-            }
-            previous = offset;
-            hash.update(&offset.to_le_bytes()).update(&bytes);
-        }
-        let key = GradientId(hash.finalize().into());
+        let (key, coords, count) = shading_key(&shape, stops, periods.as_ref())?;
         if self.gradients.contains_key(&key) {
             return Ok(key);
         }
@@ -347,4 +304,69 @@ fn sweep_mesh(start: f32, stops: &[(f32, Color)]) -> Vec<u8> {
         }
     }
     data
+}
+
+fn shading_key<'a>(
+    shape: &'a Gradient,
+    stops: &[(f32, Color)],
+    periods: Option<&spread::Periods>,
+) -> Result<(GradientId, &'a [f32], usize)> {
+    let coords: &[f32] = match shape {
+        Gradient::Linear(v) if v[..2] != v[2..] => v,
+        Gradient::Radial(v)
+            if v[..3] != v[3..] && v[2] >= 0. && v[5] >= 0. && (v[2] > 0. || v[5] > 0.) =>
+        {
+            v
+        }
+        Gradient::Sweep(v) => v,
+        _ => return Err(invalid("degenerate gradient")),
+    };
+    if !coords.iter().all(|v| v.is_finite())
+        || stops.len() < 2
+        || stops[0].0 != 0.
+        || stops.last().unwrap().0 != 1.
+    {
+        return Err(invalid("invalid gradient coordinates or endpoints"));
+    }
+    let count = samples(stops[0].1).1;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[coords.len() as u8, count as u8]);
+    if let Some(p) = periods {
+        hash.update(&[1, u8::from(p.reflect)])
+            .update(&p.start.to_le_bytes())
+            .update(&p.span.to_le_bytes());
+    } else {
+        hash.update(&[0]);
+    }
+    for v in coords {
+        hash.update(&v.to_le_bytes());
+    }
+    let mut previous = -1.;
+    for &(offset, color) in stops {
+        let (bytes, n) = samples(color);
+        if !offset.is_finite()
+            || offset < previous
+            || (offset == previous && (offset == 0. || offset == 1.))
+            || n != count
+        {
+            return Err(invalid("inconsistent gradient stops"));
+        }
+        previous = offset;
+        hash.update(&offset.to_le_bytes()).update(&bytes);
+    }
+
+    Ok((GradientId(hash.finalize().into()), coords, count))
+}
+pub(crate) fn check_gradient(
+    shape: Gradient,
+    stops: &[(f32, Color)],
+    spread: GradientSpread,
+    bounds: crate::geom::Rect,
+) -> Result<()> {
+    let adjusted = if spread != GradientSpread::Pad && !matches!(shape, Gradient::Sweep(_)) {
+        spread::Periods::new(shape, spread, bounds)?.shape
+    } else {
+        shape
+    };
+    shading_key(&adjusted, stops, None).map(|_| ())
 }

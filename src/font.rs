@@ -370,6 +370,11 @@ impl GlyphString {
     }
 }
 
+struct VerticalFont {
+    reference: Ref,
+    key: Box<str>,
+}
+
 pub(crate) struct Font {
     pub(crate) id: FontId,
     data: FontData,
@@ -378,7 +383,7 @@ pub(crate) struct Font {
     count: u16,
     pub key: String,
     reference: Option<Ref>,
-    vertical: Option<Ref>,
+    vertical: Option<VerticalFont>,
     encoding: Encoding,
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
@@ -849,19 +854,18 @@ impl<W: Write> Page<'_, W> {
         if vertical && !(2. * size).is_finite() {
             return Err(invalid("vertical spacing overflow"));
         }
-        let mut vertical_key = None;
         if !bitmap {
             let resource = if vertical {
-                let r = match font.vertical {
-                    Some(r) => r,
-                    None => {
-                        let r = self.doc.writer.reserve()?;
-                        font.vertical = Some(r);
-                        r
-                    }
-                };
-                vertical_key = Some(format!("V{}", r.get()));
-                r
+                if let Some(v) = &font.vertical {
+                    v.reference
+                } else {
+                    let reference = self.doc.writer.reserve()?;
+                    font.vertical = Some(VerticalFont {
+                        reference,
+                        key: format!("V{}", reference.get()).into_boxed_str(),
+                    });
+                    reference
+                }
             } else {
                 font.resource(&mut self.doc.writer)?
             };
@@ -895,10 +899,9 @@ impl<W: Write> Page<'_, W> {
             self.drawing.content.begin_text();
         }
         if !bitmap && !layered {
-            self.drawing.content.set_font(
-                Name(vertical_key.as_deref().unwrap_or(&font.key).as_bytes()),
-                size,
-            );
+            self.drawing
+                .content
+                .set_font(font.resource_name(vertical), size);
         }
         // A positive one-em W2 gives extractors the span from the top of
         // the glyph to its baseline. Tc makes the net movement one em down,
@@ -960,7 +963,7 @@ impl<W: Write> Page<'_, W> {
                 font.notdef.get_or_insert_with(|| crate::validation::Site {
                     id: font
                         .reference
-                        .or(font.vertical)
+                        .or_else(|| font.vertical.as_ref().map(|v| v.reference))
                         .expect("registered outline font"),
                     source,
                 });
@@ -1001,10 +1004,9 @@ impl<W: Write> Page<'_, W> {
                     .actual_text(pdf_writer::TextStr(g.text));
             }
             if !in_text {
-                content.begin_text().set_font(
-                    Name(vertical_key.as_deref().unwrap_or(&font.key).as_bytes()),
-                    size,
-                );
+                content
+                    .begin_text()
+                    .set_font(font.resource_name(vertical), size);
                 if vertical {
                     content.set_char_spacing(-2. * size);
                 }
@@ -1079,8 +1081,26 @@ impl Font {
     }
     pub(crate) fn object_for_code(&self, code: u16) -> Option<Ref> {
         match &self.encoding {
-            Encoding::Outline(_) => self.reference.or(self.vertical),
+            Encoding::Outline(_) => self
+                .reference
+                .or_else(|| self.vertical.as_ref().map(|v| v.reference)),
             Encoding::Bitmap { banks, .. } => bitmap::bank_ref(banks, code),
+        }
+    }
+
+    // Both text operators and page resource dictionaries borrow the
+    // same name for the lifetime of this subset.
+    pub(crate) fn resource_name(&self, vertical: bool) -> Name<'_> {
+        if vertical {
+            Name(
+                self.vertical
+                    .as_ref()
+                    .expect("registered vertical font")
+                    .key
+                    .as_bytes(),
+            )
+        } else {
+            Name(self.key.as_bytes())
         }
     }
 
@@ -1098,7 +1118,8 @@ impl Font {
             Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
             Encoding::Outline(map) => map,
         };
-        let Some(root) = self.reference.or(self.vertical) else {
+        let vertical = self.vertical.map(|v| v.reference);
+        let Some(root) = self.reference.or(vertical) else {
             return Ok(());
         };
         let axes: Vec<_> = self
@@ -1157,10 +1178,7 @@ impl Font {
             ordering: Str(b"Identity"),
             supplement: 0,
         };
-        for (resource, encoding) in [
-            (self.reference, b"Identity-H"),
-            (self.vertical, b"Identity-V"),
-        ] {
+        for (resource, encoding) in [(self.reference, b"Identity-H"), (vertical, b"Identity-V")] {
             if let Some(resource) = resource {
                 w.object(resource, |c| {
                     c.type0_font(resource)
@@ -1184,7 +1202,7 @@ impl Font {
             if cff.is_none() {
                 f.cid_to_gid_map_predefined(Name(b"Identity"));
             }
-            if self.vertical.is_some() {
+            if vertical.is_some() {
                 f.insert(Name(b"W2")).array().items([
                     0,
                     i32::from(map.num_gids()) - 1,

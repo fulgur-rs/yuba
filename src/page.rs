@@ -477,11 +477,7 @@ impl<'a, W: Write> Page<'a, W> {
                     fonts.pair(Name(format!("B{}", r.get()).as_bytes()), r);
                 }
                 for ((id, vertical), r) in self.drawing.fonts {
-                    if vertical {
-                        fonts.pair(Name(format!("V{}", r.get()).as_bytes()), r);
-                        continue;
-                    }
-                    fonts.pair(Name(doc.fonts[id.slot].key.as_bytes()), r);
+                    fonts.pair(doc.fonts[id.slot].resource_name(vertical), r);
                 }
             }
             if !self.drawing.xobjects.is_empty() {

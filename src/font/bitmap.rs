@@ -221,8 +221,7 @@ impl<W: Write> Page<'_, W> {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid bitmap position"));
             }
-            let name = format!("Im{}", image.get());
-            self.bind_xobject(&name, image)?;
+            let name = self.bind_image(image)?;
             self.drawing
                 .content
                 .save_state()

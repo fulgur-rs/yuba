@@ -206,6 +206,13 @@ pub struct Page<'a, W: Write> {
     pub(crate) nested: bool,
 }
 
+// The resource name alone does not distinguish an image from a form.
+// Forms may contain their own marked sequences.
+struct XObject {
+    id: Ref,
+    image: bool,
+}
+
 pub(crate) struct Drawing {
     pub(crate) scopes: usize,
     pub(crate) glyph_foreground: [u8; 3],
@@ -219,7 +226,7 @@ pub(crate) struct Drawing {
     pub(crate) patterns: std::collections::BTreeSet<Ref>,
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
-    xobjects: std::collections::BTreeMap<String, Ref>,
+    xobjects: std::collections::BTreeMap<String, XObject>,
     pub(crate) bitmap_fonts: std::collections::BTreeSet<Ref>,
     pub(crate) standard_fonts: u16,
     pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
@@ -319,17 +326,26 @@ impl<'a, W: Write> Page<'a, W> {
         &mut self.drawing.content
     }
     pub(crate) fn bind_xobject(&mut self, name: &str, id: Ref) -> Result<()> {
+        self.bind_resource(name, XObject { id, image: false })
+    }
+    pub(crate) fn bind_image(&mut self, id: Ref) -> Result<String> {
+        let name = format!("Im{}", id.get());
+        self.bind_resource(&name, XObject { id, image: true })?;
+        Ok(name)
+    }
+    fn bind_resource(&mut self, name: &str, object: XObject) -> Result<()> {
         if name.is_empty() || name.as_bytes().contains(&0) {
             return Err(invalid("invalid XObject name or conflicting definition"));
         }
-        if let Some(old) = self.drawing.xobjects.get(name) {
-            return if *old == id {
+        if let Some(old) = self.drawing.xobjects.get_mut(name) {
+            return if old.id == object.id {
+                old.image |= object.image;
                 Ok(())
             } else {
                 Err(invalid("invalid XObject name or conflicting definition"))
             };
         }
-        self.drawing.xobjects.insert(name.to_owned(), id);
+        self.drawing.xobjects.insert(name.to_owned(), object);
         Ok(())
     }
     /// Draw a form that will be supplied later in this document.
@@ -340,7 +356,7 @@ impl<'a, W: Write> Page<'a, W> {
     /// Complete a pending form without adding a page to the page tree.
     pub fn finish_deferred_form(self, form: DeferredForm) -> Result<Ref> {
         let id = form.reference(self.doc)?;
-        if self.drawing.xobjects.values().any(|object| *object == id) {
+        if self.drawing.xobjects.values().any(|object| object.id == id) {
             return Err(invalid("self-referencing form"));
         }
         self.finish_as_form(id)?;
@@ -368,6 +384,13 @@ impl<'a, W: Write> Page<'a, W> {
         let mut bytes = self.doc.writer.finish_content(content)?;
         if bytes.is_empty() {
             return Ok(());
+        }
+        if let Some(checks) = &mut self.doc.ua_checks {
+            checks
+                .content
+                .inspect(&bytes, self.doc.pages, false, |name| {
+                    is_image(name, &self.drawing.xobjects)
+                });
         }
         // PDF readers may concatenate streams without inserting whitespace.
         bytes.push(b'\n');
@@ -412,6 +435,13 @@ impl<'a, W: Write> Page<'a, W> {
             return Err(invalid("forms and patterns require one stream"));
         }
         let bytes = w.finish_content(self.drawing.content)?;
+        if matches!(target, Target::Page)
+            && let Some(checks) = &mut doc.ua_checks
+        {
+            checks.content.inspect(&bytes, doc.pages, true, |name| {
+                is_image(name, &self.drawing.xobjects)
+            });
+        }
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
             doc.colors
                 .resources(&mut resources, self.drawing.color_spaces);
@@ -452,8 +482,8 @@ impl<'a, W: Write> Page<'a, W> {
             }
             if !self.drawing.xobjects.is_empty() {
                 let mut objects = resources.x_objects();
-                for (name, id) in self.drawing.xobjects {
-                    objects.pair(Name(name.as_bytes()), id);
+                for (name, object) in self.drawing.xobjects {
+                    objects.pair(Name(name.as_bytes()), object.id);
                 }
             }
         };
@@ -630,4 +660,11 @@ fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> R
         data.filters(&mut s, compress.then_some(Name(b"FlateDecode")));
     })?;
     Ok(id)
+}
+
+fn is_image(name: &[u8], objects: &std::collections::BTreeMap<String, XObject>) -> bool {
+    std::str::from_utf8(name)
+        .ok()
+        .and_then(|key| objects.get(key))
+        .is_some_and(|object| object.image)
 }

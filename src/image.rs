@@ -572,8 +572,7 @@ impl<W: Write> Page<'_, W> {
             Rotate90FlipH => [0., -h, -w, 0., x2, y2],
             Rotate270FlipH => [0., h, w, 0., x1, y1],
         };
-        let name = format!("Im{}", id.get());
-        self.bind_xobject(&name, id)?;
+        let name = self.bind_image(id)?;
         self.drawing
             .content
             .save_state()

@@ -8,12 +8,14 @@ use crate::{Document, Metadata, writer::invalid};
 use pdf_writer::{Ref, TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
+mod content;
 mod fonts;
 mod headings;
 mod siblings;
 mod tables;
 #[derive(Default)]
 pub(crate) struct UaChecks {
+    pub content: content::ContentChecks,
     invalid_language: Option<Ref>,
     pub headings: headings::Headings,
     pub siblings: siblings::Siblings,
@@ -50,6 +52,7 @@ impl UaChecks {
                 message: format!("invalid language tag on structure element {}", id.get()),
             });
         }
+        self.content.report(diagnostics);
         self.headings.report(diagnostics);
         self.siblings.report(diagnostics);
         self.tables.report(diagnostics);
@@ -483,6 +486,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// PDF/A-1 reports the first image soft mask.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
+    /// UA-1 reports the first page containing unmarked paths, shading, text
+    /// or registered images in page content, including split content streams.
+    /// The verifier handles Form XObjects, inline images and raw streams.
     /// These checks cover only part of each profile and still require a verifier.
     pub fn finish_checked(
         mut self,

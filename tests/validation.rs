@@ -1992,3 +1992,130 @@ fn external_ua_widgets() {
         assert!(issues.iter().any(|d| d.rule == rule), "{case:?} {issues:?}");
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Paint {
+    Path,
+    Text,
+    Image,
+}
+
+fn ua_paint(
+    verifier: impl Verifier,
+    paint: Paint,
+    marked: bool,
+    face: std::sync::Arc<Vec<u8>>,
+    gid: u16,
+) -> io::Result<Vec<Diagnostic>> {
+    use yuba::{ArtifactType, Glyph, PageBox, PixelFormat, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let font = doc.register_font(face, 0, &[])?;
+    let image = doc.register_pixels(1, 1, PixelFormat::Rgb, &[255, 0, 0])?;
+    for n in 1..=3 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.begin_tag(&para)?;
+        page.flush_content()?;
+        page.content().rect(1., 1., 5., 5.).fill_nonzero();
+        page.end_mark()?;
+        page.content()
+            .save_state()
+            .rect(0., 0., 90., 90.)
+            .clip_nonzero()
+            .end_path();
+        let covered = marked || n == 1;
+        if covered {
+            page.begin_artifact(ArtifactType::Layout)?;
+        }
+        page.flush_content()?;
+        match paint {
+            Paint::Path => {
+                page.content().rect(8., 8., 10., 10.).stroke();
+            }
+            Paint::Text => page.draw_glyphs_with_actual_text(
+                font,
+                12.,
+                [Glyph {
+                    id: gid,
+                    text: "日",
+                    x: 20.,
+                    y: 25.,
+                }],
+                "日",
+            )?,
+            Paint::Image => page.draw_image(image, PageBox::new(30., 30., 50., 50.))?,
+        }
+        if n == 2 {
+            page.flush_content()?;
+        }
+        if covered {
+            page.end_mark()?;
+        }
+        page.content().restore_state();
+        page.finish()?;
+    }
+    let (bytes, issues) = doc.finish_checked(
+        &Metadata {
+            title: Some("Marks"),
+            language: Some("ja"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    Ok(issues)
+}
+
+#[test]
+fn ua_unmarked_paint_across_content_streams() -> io::Result<()> {
+    let data = test_font::fixture(vec![]);
+    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+        for marked in [true, false] {
+            let issues = ua_paint(Accept(io::sink()), paint, marked, data.clone(), 1)?;
+            if marked {
+                assert!(issues.is_empty(), "{paint:?}: {issues:?}");
+            } else {
+                assert_eq!(issues.len(), 1, "{paint:?}: {issues:?}");
+                assert_eq!(issues[0].rule, "yuba.unmarked-content");
+                assert!(issues[0].message.contains("page 2"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF and a Japanese font"]
+fn external_ua_unmarked_paint() -> io::Result<()> {
+    let data = std::sync::Arc::new(std::fs::read(
+        std::env::var_os("YUBA_TEST_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let gid = ttf_parser::Face::parse(&data, 0)
+        .unwrap()
+        .glyph_index('日')
+        .unwrap()
+        .0;
+    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+        for marked in [true, false] {
+            let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+            let issues = ua_paint(v, paint, marked, data.clone(), gid)?;
+            if !marked {
+                for rule in ["7.1-3", "yuba.unmarked-content"] {
+                    assert!(
+                        issues.iter().any(|d| d.rule == rule),
+                        "{paint:?}: {issues:?}"
+                    );
+                }
+            }
+            assert_eq!(issues.is_empty(), marked, "{paint:?}: {issues:?}");
+        }
+    }
+    Ok(())
+}

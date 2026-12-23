@@ -489,6 +489,9 @@ impl<'a, W: Write> Page<'a, W> {
                     data.filters(&mut f, doc.compress.then_some(Name(b"FlateDecode")));
                     resources(f.resources());
                 })?;
+                if group.is_some() {
+                    doc.transparency_checks.group.get_or_insert(id);
+                }
                 id
             }
             Target::Page => {

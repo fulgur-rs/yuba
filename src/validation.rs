@@ -5,7 +5,7 @@
 //! Use a trusted verifier that checks every requested profile. Human checks
 //! such as the accuracy of descriptions remain the author's responsibility.
 use crate::{Document, Metadata, writer::invalid};
-use pdf_writer::{TextStr, writers::Catalog};
+use pdf_writer::{Ref, TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
 
@@ -299,6 +299,41 @@ impl<W: Write, V: Verifier> Write for CheckedWriter<W, V> {
         self.out.flush()
     }
 }
+/// First emitted object for each transparency restriction, independent of page count.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct TransparencyChecks {
+    pub image_mask: Option<Ref>,
+    pub group: Option<Ref>,
+    pub fill: Option<Ref>,
+    pub stroke: Option<Ref>,
+    pub blend: Option<Ref>,
+    pub graphics_mask: Option<Ref>,
+}
+impl TransparencyChecks {
+    fn report(self, profile: PdfA, diagnostics: &mut Vec<Diagnostic>) {
+        for (object, rule, feature) in [
+            (self.image_mask, "yuba.image-soft-mask", "image soft masks"),
+            (self.group, "yuba.transparency-group", "transparency groups"),
+            (self.fill, "yuba.fill-opacity", "non-stroking alpha below 1"),
+            (self.stroke, "yuba.stroke-opacity", "stroking alpha below 1"),
+            (self.blend, "yuba.blend-mode", "non-normal blending"),
+            (
+                self.graphics_mask,
+                "yuba.graphics-soft-mask",
+                "graphics state soft masks",
+            ),
+        ] {
+            if let Some(id) = object {
+                diagnostics.push(Diagnostic {
+                    profile: Profile::Archive(profile),
+                    rule: rule.into(),
+                    message: format!("PDF/A-1 prohibits {feature} (first object {})", id.get()),
+                });
+            }
+        }
+    }
+}
+
 impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Start a checked document. Use [Self::finish_checked] to request validation.
     /// Archival targets enable default RGB and gray profiles and disable image interpolation.
@@ -351,7 +386,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let root = self.catalog;
         let version = self.version();
         let pages = self.pages;
-        let first_soft_mask = self.first_soft_mask;
+        let transparency = self.transparency_checks;
         let files = self.files.associations();
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
@@ -383,17 +418,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
         targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
-        if let (Some(profile @ (PdfA::A1a | PdfA::A1b)), Some(mask)) =
-            (targets.archive, first_soft_mask)
-        {
-            diagnostics.push(Diagnostic {
-                profile: Profile::Archive(profile),
-                rule: "yuba.image-soft-mask".into(),
-                message: format!(
-                    "PDF/A-1 prohibits image soft masks (first mask object {})",
-                    mask.get()
-                ),
-            });
+        if let Some(profile @ (PdfA::A1a | PdfA::A1b)) = targets.archive {
+            transparency.report(profile, &mut diagnostics);
         }
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;

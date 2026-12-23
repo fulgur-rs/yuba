@@ -147,6 +147,19 @@ impl<W: Write> Page<'_, W> {
                     gs.soft_mask().subtype(kind).group(group);
                 }
             })?;
+            let checks = &mut self.doc.transparency_checks;
+            if style.fill.is_some_and(|v| v != 1.) {
+                checks.fill.get_or_insert(id);
+            }
+            if style.stroke.is_some_and(|v| v != 1.) {
+                checks.stroke.get_or_insert(id);
+            }
+            if style.blend.is_some_and(|mode| mode != BlendMode::Normal) {
+                checks.blend.get_or_insert(id);
+            }
+            if mask.is_some() {
+                checks.graphics_mask.get_or_insert(id);
+            }
             self.doc.states.insert(key, id);
             id
         };

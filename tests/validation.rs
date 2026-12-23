@@ -858,3 +858,109 @@ fn archival_stencils_are_reused_and_opaque_images_omit_masks() -> io::Result<()>
     assert!(!text.contains("/SMask "));
     Ok(())
 }
+
+fn check_transparency(
+    archive: PdfA,
+    verifier: impl Verifier,
+    repeats: usize,
+) -> io::Result<Vec<Diagnostic>> {
+    use yuba::{BlendMode, MaskType, Transparency};
+    let mut doc = Document::new_checked(
+        io::sink(),
+        Targets {
+            archive: Some(archive),
+            ua1: false,
+        },
+        verifier,
+    )?;
+    let mut graphic = doc.start_page(20., 20.)?;
+    graphic.content().rect(0., 0., 10., 10.).fill_nonzero();
+    let group = graphic.finish_as_group(Default::default())?;
+    for i in 0..repeats {
+        let mut page = doc.start_page(20., 20.)?;
+        page.draw_group(&group)?;
+        let style = Transparency {
+            fill: Some(i as f32 / repeats as f32),
+            stroke: Some(0.5),
+            blend: Some(BlendMode::Multiply),
+            mask: Some((group.clone(), MaskType::Alpha)),
+        };
+        page.with_transparency(style, |p| {
+            p.content().rect(0., 0., 15., 15.).fill_nonzero_and_stroke();
+            Ok(())
+        })?;
+        page.finish()?;
+    }
+    Ok(doc
+        .finish_checked(&Metadata::default(), Mode::Report, |_| {})?
+        .1)
+}
+
+#[test]
+fn transparency_reports_once_per_rule_only_for_pdfa1() -> io::Result<()> {
+    let errors = check_transparency(PdfA::A1b, Accept(io::sink()), 1000)?;
+    let rules: Vec<_> = errors.iter().map(|d| d.rule.as_str()).collect();
+    assert_eq!(
+        rules,
+        [
+            "yuba.transparency-group",
+            "yuba.fill-opacity",
+            "yuba.stroke-opacity",
+            "yuba.blend-mode",
+            "yuba.graphics-soft-mask"
+        ]
+    );
+    assert!(check_transparency(PdfA::A2b, Accept(io::sink()), 1)?.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore]
+fn transparency_verapdf() -> io::Result<()> {
+    let vera = || VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()));
+    let errors = check_transparency(PdfA::A1b, vera()?, 2)?;
+    for rule in ["6.4-1", "6.4-3", "6.4-4", "6.4-5", "6.4-6"] {
+        assert!(errors.iter().any(|d| d.rule == rule), "{errors:?}");
+    }
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|d| d.rule.starts_with("yuba."))
+            .count(),
+        5
+    );
+    let errors = check_transparency(PdfA::A2b, vera()?, 2)?;
+    assert!(errors.is_empty(), "{errors:?}");
+    Ok(())
+}
+
+#[test]
+fn transparency_opaque_normal_is_valid_for_pdfa1() -> io::Result<()> {
+    let mut doc = Document::new_checked(
+        io::sink(),
+        Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        },
+        Accept(io::sink()),
+    )?;
+    let mut page = doc.start_page(20., 20.)?;
+    assert!(
+        page.with_transparency(yuba::Transparency::opacity(-0.1), |_| unreachable!())
+            .is_err()
+    );
+    page.with_transparency(
+        yuba::Transparency {
+            blend: Some(yuba::BlendMode::Normal),
+            ..yuba::Transparency::opacity(1.)
+        },
+        |p| {
+            p.content().rect(0., 0., 10., 10.).fill_nonzero_and_stroke();
+            Ok(())
+        },
+    )?;
+    page.finish()?;
+    doc.finish_checked(&Metadata::default(), Mode::Strict, |_| {})?;
+    Ok(())
+}

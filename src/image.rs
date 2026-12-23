@@ -341,7 +341,7 @@ impl<W: Write> Document<W> {
             None
         };
         if let Some(Mask::Soft(id)) = mask {
-            self.first_soft_mask.get_or_insert(id);
+            self.transparency_checks.image_mask.get_or_insert(id);
         }
         if data.len() >= crate::writer::BATCH_BYTES {
             let emit = |samples: &mut dyn Read| {

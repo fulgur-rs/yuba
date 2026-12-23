@@ -299,6 +299,8 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     page.choice_field(&choice, PageBox::new(10., 50., 180., 80.), Some(&region))?;
     page.text_field(&field, PageBox::new(10., 10., 180., 40.), Some(&tag))?;
     page.finish()?;
+    doc.finish_fonts()?;
+    assert_eq!(doc.stats().fonts, 0);
     let (pdf, errors) = doc.finish_checked(
         &yuba::Metadata {
             title: Some("申請"),

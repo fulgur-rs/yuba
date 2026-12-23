@@ -359,6 +359,7 @@ pub(crate) struct Index {
     state: std::hash::RandomState,
 }
 impl Index {
+    const LINEAR_LIMIT: usize = 128;
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.slots.allocation_size()
     }
@@ -380,17 +381,18 @@ impl Index {
         h.finish()
     }
 
+    fn font_hash(state: &std::hash::RandomState, f: &Font) -> u64 {
+        Self::hash(
+            state,
+            &f.data,
+            f.index,
+            &f.axes,
+            f.color.as_ref().map_or(0, |c| c.palette),
+        )
+    }
+
     fn insert(&mut self, fonts: &[Font], slot: usize) {
-        let hash = |i: &usize| {
-            let f = &fonts[*i];
-            Self::hash(
-                &self.state,
-                &f.data,
-                f.index,
-                &f.axes,
-                f.color.as_ref().map_or(0, |c| c.palette),
-            )
-        };
+        let hash = |i: &usize| Self::font_hash(&self.state, &fonts[*i]);
         self.slots.insert_unique(hash(&slot), slot, hash);
     }
 }
@@ -443,6 +445,12 @@ impl<W: Write> Document<W> {
             return Err(invalid("invalid variation coordinate"));
         }
         let slot = self.fonts.len();
+        // AcroForm resources share a document-wide namespace even when
+        // earlier subsets have already been written and slots are reused.
+        let number = self
+            .retired_fonts
+            .checked_add(slot)
+            .ok_or_else(|| invalid("font name space exhausted"))?;
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         let encoding = if bitmap::supported(&face) {
@@ -463,15 +471,22 @@ impl<W: Write> Document<W> {
             index,
             axes: axes.to_vec(),
             count,
-            key: format!("F{slot}"),
+            key: format!("F{number}"),
             reference: None,
             notdef: None,
             text: BTreeMap::new(),
         });
-        // Avoid allocating a table for the common small set of faces.
         if let Some(table) = &mut self.font_index {
             table.insert(&self.fonts, slot);
-        } else if self.fonts.len() > 128 {
+        } else {
+            self.rebuild_font_index();
+        }
+        Ok(id)
+    }
+
+    fn rebuild_font_index(&mut self) {
+        // Avoid allocating a table for the common small set of faces.
+        self.font_index = (self.fonts.len() > Index::LINEAR_LIMIT).then(|| {
             let mut table = Box::new(Index {
                 slots: hashbrown::HashTable::with_capacity(self.fonts.len()),
                 state: Default::default(),
@@ -479,9 +494,72 @@ impl<W: Write> Document<W> {
             for i in 0..self.fonts.len() {
                 table.insert(&self.fonts, i);
             }
-            self.font_index = Some(table);
+            table
+        });
+    }
+
+    /// Embed all active font subsets between pages and release their source
+    /// buffers, glyph maps and caches. Standard fonts are unaffected.
+    ///
+    /// This invalidates every active [FontId], including those used by text
+    /// and choice fields. Finish placing their widgets first. Registering the
+    /// same face again starts a new subset. Use [Self::flush] to drain output.
+    /// Discard the document if embedding fails.
+    pub fn finish_fonts(&mut self) -> Result<()> {
+        self.finish_font_range(0)
+    }
+
+    /// Like [Self::finish_fonts], starting at the first registration of
+    /// `first` and including all later faces. Register shared fonts before
+    /// section-specific ones. Re-registering an active face returns its
+    /// original handle and does not move it to the end.
+    pub fn finish_fonts_from(&mut self, first: FontId) -> Result<()> {
+        if self.font_glyph_count(first).is_none() {
+            return Err(invalid("unknown font"));
         }
-        Ok(id)
+        self.finish_font_range(first.slot)
+    }
+
+    fn finish_font_range(&mut self, start: usize) -> Result<()> {
+        if self.open {
+            return Err(invalid("unfinished page"));
+        }
+        if start == self.fonts.len() {
+            return Ok(());
+        }
+        self.retired_fonts = self
+            .retired_fonts
+            .checked_add(self.fonts.len() - start)
+            .ok_or_else(|| invalid("font name space exhausted"))?;
+        if self.archival || self.ua_checks.is_some() {
+            self.font_issues
+                .get_or_insert_with(Default::default)
+                .inspect(&self.fonts[start..]);
+        }
+        // Remove slots before draining. A failed write also drops the rest
+        // of the drain, so the index must already describe the surviving set.
+        let compact = start <= self.fonts.capacity() / 4;
+        if start <= Index::LINEAR_LIMIT || compact {
+            self.font_index = None;
+        } else if let Some(index) = &mut self.font_index {
+            for f in &self.fonts[start..] {
+                let hash = Index::font_hash(&index.state, f);
+                let _ = index
+                    .slots
+                    .find_entry(hash, |&slot| slot == f.id.slot)
+                    .expect("active font is indexed")
+                    .remove();
+            }
+        }
+        for font in self.fonts.drain(start..) {
+            font.embed(&mut self.writer)
+                .inspect_err(|_| self.writer.invalidate())?;
+        }
+        if compact {
+            self.fonts.shrink_to_fit();
+            self.rebuild_font_index();
+        }
+        Ok(())
     }
     /// Number of glyphs in the original face, before subsetting. A handle
     /// from another document returns `None`. No font data is parsed again.

@@ -572,6 +572,16 @@ fn font_index_preserves_source_palette_and_axis_identity() -> Test {
     );
     assert_eq!(doc.stats().fonts, 258);
     assert_eq!(Arc::strong_count(&data), 258);
+    doc.finish_fonts_from(ids[200])?;
+    assert_eq!(doc.stats().fonts, 200);
+    assert_eq!(
+        doc.register_font(data.clone(), 0, &[(*b"wght", 198.)])?,
+        ids[198]
+    );
+    let replacement = doc.register_font(data.clone(), 0, &[(*b"wght", 200.)])?;
+    assert_ne!(replacement, ids[200]);
+    assert_eq!(doc.stats().fonts, 201);
+    assert!(doc.font_bytes(ids[200]).is_none());
     Ok(())
 }
 #[path = "color_fonts/variations.rs"]
@@ -729,5 +739,152 @@ fn register_faces_mid_page_and_reuse_after_flush() -> Test {
     )?;
     assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
     assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn finish_fonts_releases_sources_and_preserves_shared_faces() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let shared = font(u16::MAX);
+    let keep = doc.register_font(shared.clone(), 0, &[])?;
+    let mut stale = None;
+    for i in 0..4 {
+        let data = fixture(vec![]);
+        let weak = Arc::downgrade(&data);
+        let local = doc.register_font(data.clone(), 0, &[])?;
+        if i == 0 {
+            for n in 0..160 {
+                doc.register_font(data.clone(), 0, &[(*b"wght", n as f32)])?;
+            }
+            assert!(doc.stats().font_index_bytes > 0);
+        }
+        drop(data);
+        let mut page = doc.start_page(100., 100.)?;
+        if let Some(old) = stale {
+            assert!(page.draw_glyphs(old, 12., &[GLYPH]).is_err());
+        }
+        page.draw_glyphs(keep, 12., &[GLYPH])?;
+        page.draw_glyphs(local, 12., &[GLYPH])?;
+        page.finish()?;
+        doc.finish_fonts_from(local)?;
+        assert!(weak.upgrade().is_none());
+        assert_eq!(doc.stats().fonts, 1);
+        assert_eq!(doc.stats().glyphs, 1);
+        assert_eq!(doc.stats().font_index_bytes, 0);
+        assert!(doc.font_bytes(local).is_none());
+        assert!(doc.finish_fonts_from(local).is_err());
+        assert_eq!(doc.register_font(shared.clone(), 0, &[])?, keep);
+        stale = Some(local);
+    }
+    doc.finish_fonts()?;
+    doc.finish_fonts()?;
+    assert_eq!(Arc::strong_count(&shared), 1);
+    assert_eq!(doc.stats().fonts, 0);
+    assert_eq!(doc.stats().glyphs, 0);
+    let bytes = doc.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 4);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn finish_fonts_keeps_acroform_names_unique_and_checks_cached_widgets() -> Test {
+    use yuba::{ChoiceItem, ChoiceOptions, ChoiceValue, FieldFont, PageBox};
+    let cmap = words(&[0, 1, 3, 1, 0, 12, 6, 16, 0, 65, 3, 1, 2, 1]);
+    let data = fixture(vec![(b"cmap", cmap)]);
+    let mut doc = Document::new(Vec::new())?;
+    let items = [ChoiceItem::new("A")];
+    let font = FieldFont::Embedded(doc.register_font(data.clone(), 0, &[])?);
+    let text = doc.text_field(None, "text", "Text", "A", font, 12.)?;
+    let choice = doc.choice_field(
+        None,
+        "pick",
+        "Pick",
+        font,
+        12.,
+        ChoiceOptions {
+            items: &items,
+            value: ChoiceValue::Index(0),
+            ..Default::default()
+        },
+    )?;
+    let area = PageBox::new(5., 5., 50., 30.);
+    let other = PageBox::new(5., 50., 50., 75.);
+    let mut page = doc.start_page(100., 100.)?;
+    page.text_field(&text, area, None)?;
+    page.choice_field(&choice, other, None)?;
+    page.finish()?;
+    doc.finish_fonts()?;
+    let font = FieldFont::Embedded(doc.register_font(data, 0, &[])?);
+    let next = doc.text_field(None, "next", "Next", "B", font, 12.)?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(page.text_field(&text, area, None).is_err());
+    assert!(page.choice_field(&choice, other, None).is_err());
+    assert!(
+        page.choice_field(&choice, PageBox::new(10., 10., 80., 60.), None)
+            .is_err()
+    );
+    page.text_field(&next, area, None)?;
+    page.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let fonts = pdf
+        .root_handle()?
+        .try_get_key(b"/AcroForm")?
+        .try_get_key(b"/DR")?
+        .try_get_key(b"/Font")?;
+    let first = fonts.try_get_key(b"/F0")?.object_ref().unwrap();
+    let second = fonts.try_get_key(b"/F1")?.object_ref().unwrap();
+    assert_ne!(first, second);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn finish_fonts_propagates_io_failure_and_invalidates_document() -> Test {
+    use std::{cell::Cell, io};
+    struct Output<'a>(&'a Cell<bool>);
+    impl Write for Output<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.get() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let fail = Cell::new(false);
+    let mut doc = Document::new(Output(&fail))?;
+    let data = fixture(vec![]);
+    let mut page = doc.start_page(100., 100.)?;
+    for i in 0..150 {
+        let id = page.register_font(data.clone(), 0, &[(*b"wght", i as f32)])?;
+        page.draw_glyphs(id, 12., &[GLYPH])?;
+    }
+    page.finish()?;
+    doc.flush()?;
+    fail.set(true);
+    assert_eq!(
+        doc.finish_fonts().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(doc.stats().font_index_bytes, 0);
+    fail.set(false);
+    assert!(doc.finish().is_err());
     Ok(())
 }

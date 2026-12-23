@@ -2,57 +2,55 @@ use super::{Diagnostic, Location, PdfA::*, Profile, Targets};
 use crate::font::Font;
 
 #[derive(Default)]
-pub(super) struct Issues {
+pub(crate) struct Issues {
     notdef: Option<(String, Location)>,
     missing: Option<(String, Location)>,
     invalid: Option<(String, Location)>,
 }
 
-pub(super) fn inspect(fonts: &[Font]) -> Issues {
-    let mut issues = Issues::default();
-    for font in fonts {
-        if let Some(site) = font.notdef
-            && issues.notdef.is_none()
-        {
-            issues.notdef = Some((format!("{} shows .notdef", font.key), site.into()));
-        }
-        // Empty entries track text operators without a mapping. Never emit
-        // them as empty destination strings in a ToUnicode CMap.
-        for (code, mapping) in &font.text {
-            let location = || Location {
-                source: mapping.source,
-                object: font.object_for_code(*code),
-                page: None,
-            };
-            let text = &mapping.value;
-            if text.is_empty() {
-                issues.missing.get_or_insert_with(|| {
-                    (
-                        format!("{} subset index {code} has no Unicode mapping", font.key),
-                        location(),
-                    )
-                });
-                continue;
-            }
-            if issues.invalid.is_none()
-                && let Some(ch) = text
-                    .chars()
-                    .find(|ch| matches!(ch, '\0' | '\u{feff}' | '\u{fffe}'))
+impl Issues {
+    pub(crate) fn inspect(&mut self, fonts: &[Font]) {
+        for font in fonts {
+            if let Some(site) = font.notdef
+                && self.notdef.is_none()
             {
-                issues.invalid = Some((
-                    format!(
-                        "{} subset index {code} maps to forbidden U+{:04X}",
-                        font.key, ch as u32
-                    ),
-                    location(),
-                ));
+                self.notdef = Some((format!("{} shows .notdef", font.key), site.into()));
+            }
+            // Empty entries track text operators without a mapping. Never emit
+            // them as empty destination strings in a ToUnicode CMap.
+            for (code, mapping) in &font.text {
+                let location = || Location {
+                    source: mapping.source,
+                    object: font.object_for_code(*code),
+                    page: None,
+                };
+                let text = &mapping.value;
+                if text.is_empty() {
+                    self.missing.get_or_insert_with(|| {
+                        (
+                            format!("{} subset index {code} has no Unicode mapping", font.key),
+                            location(),
+                        )
+                    });
+                    continue;
+                }
+                if self.invalid.is_none()
+                    && let Some(ch) = text
+                        .chars()
+                        .find(|ch| matches!(ch, '\0' | '\u{feff}' | '\u{fffe}'))
+                {
+                    self.invalid = Some((
+                        format!(
+                            "{} subset index {code} maps to forbidden U+{:04X}",
+                            font.key, ch as u32
+                        ),
+                        location(),
+                    ));
+                }
             }
         }
     }
-    issues
-}
 
-impl Issues {
     pub(super) fn report(self, targets: Targets, emit: &mut super::Emit<'_>) {
         use Profile::{Archive, Ua1};
         for profile in targets.profiles() {

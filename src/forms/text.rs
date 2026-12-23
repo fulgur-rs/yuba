@@ -25,6 +25,18 @@ pub enum FieldFont {
     Embedded(crate::FontId),
 }
 
+impl FieldFont {
+    pub(super) fn check_active(self, _doc: &Document<impl Write>) -> Result<()> {
+        #[cfg(feature = "text")]
+        if let Self::Embedded(id) = self
+            && _doc.font_glyph_count(id).is_none()
+        {
+            return Err(invalid("unknown field font"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Spec {
     value: Box<str>,
@@ -136,6 +148,7 @@ impl<W: Write> Page<'_, W> {
         tag: Option<&TagId>,
     ) -> Result<Ref> {
         let spec = &field.1;
+        spec.font.check_active(self.doc)?;
         self.variable_widget(&field.0, area, tag, &spec.key, |form, [_, h]| {
             let (size, font, value) = (spec.size, spec.font, spec.value.as_ref());
             let origin = [2., (h - size * 0.7) * 0.5];

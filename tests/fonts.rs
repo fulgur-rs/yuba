@@ -13,6 +13,11 @@ fn reject_invalid_font() {
 #[test]
 #[ignore = "requires Noto Sans CJK JP, pdftotext and qpdf"]
 fn japanese() {
+    check_japanese(false);
+    check_japanese(true);
+}
+
+fn check_japanese(release: bool) {
     let raw = Arc::new(
         std::fs::read(
             std::env::var("YUBA_TEST_FONT")
@@ -22,11 +27,19 @@ fn japanese() {
     );
     let face = ttf_parser::Face::parse(&raw, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
-    let font = doc.register_font(raw.clone(), 0, &[]).unwrap();
+    let mut font = doc.register_font(raw.clone(), 0, &[]).unwrap();
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
     assert!(std::ptr::eq(doc.font_bytes(font).unwrap(), raw.as_slice()));
     doc.compress_content(true);
     for s in ["日本", "語末", "日"] {
+        if release && s == "語末" {
+            doc.finish_fonts().unwrap();
+            doc.flush().unwrap();
+            assert_eq!(Arc::strong_count(&raw), 1);
+            let next = doc.register_font(raw.clone(), 0, &[]).unwrap();
+            assert_ne!(font, next);
+            font = next;
+        }
         let mut page = doc.start_page(300., 500.).unwrap();
         let mut x = 10.;
         for c in s.chars() {
@@ -51,7 +64,10 @@ fn japanese() {
         page.finish().unwrap();
     }
     let stats = doc.stats();
-    assert_eq!((stats.pages, stats.fonts, stats.glyphs), (3, 1, 4));
+    assert_eq!(
+        (stats.pages, stats.fonts, stats.glyphs),
+        (3, 1, if release { 3 } else { 4 })
+    );
     let pdf = doc.finish().unwrap();
     let postscript = face
         .names()
@@ -60,22 +76,26 @@ fn japanese() {
         .find_map(|n| n.to_string())
         .unwrap();
     let suffix = format!("+{postscript}");
+    let subsets = if release { 2 } else { 1 };
     assert_eq!(
         pdf.windows(suffix.len())
             .filter(|s| *s == suffix.as_bytes())
             .count(),
-        3
+        3 * subsets
     );
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("japanese.pdf");
     std::fs::write(&path, &pdf).unwrap();
     let result = Command::new("qpdf")
-        .arg("--check")
+        .args(["--suppress-recovery", "--check"])
         .arg(&path)
         .status()
         .unwrap();
     std::fs::remove_file(path).unwrap();
     assert!(result.success());
-    assert_eq!(pdf.windows(10).filter(|b| *b == b"/FontFile3").count(), 1);
+    assert_eq!(
+        pdf.windows(10).filter(|b| *b == b"/FontFile3").count(),
+        subsets
+    );
     let mut child = Command::new("pdftotext")
         .args(["-", "-"])
         .stdin(Stdio::piped())

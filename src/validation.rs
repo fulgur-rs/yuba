@@ -11,6 +11,7 @@ use xmp_writer::XmpWriter;
 mod content;
 pub(crate) use content::Object as ContentObject;
 mod fonts;
+pub(crate) use fonts::Issues as FontIssues;
 mod headings;
 mod siblings;
 mod tables;
@@ -620,7 +621,12 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         {
             checks.form_child = checks.form_child.or_else(|| tree.invalid_open_form());
         }
-        let fonts = fonts::inspect(&self.fonts);
+        let mut fonts = self
+            .font_issues
+            .take()
+            .map(|issues| *issues)
+            .unwrap_or_default();
+        fonts.inspect(&self.fonts);
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {

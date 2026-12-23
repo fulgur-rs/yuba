@@ -329,6 +329,7 @@ impl<W: Write> Page<'_, W> {
         tag: Option<&TagId>,
     ) -> Result<Ref> {
         let spec = &field.1;
+        spec.font.check_active(self.doc)?;
         let size = spec.size;
         self.variable_widget(&field.0, area, tag, &spec.key, |form, [w, h]| {
             let resource = match spec.font {

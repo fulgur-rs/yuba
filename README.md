@@ -48,6 +48,12 @@ With the low-level API, assign the return value of `doc.write_content_stream(con
 
 Call `Document::register_font` with an `Arc` containing the original OpenType font, a face index and variation axes. You can also call `page.register_font(data, index, axes)?` after writing part of a page. Both methods share a document-wide registry. Yuba reuses fonts across pages and subsets them to the glyphs used when finalizing the document.
 
+### Releasing fonts between sections
+
+By default, later pages can introduce new glyphs until the document ends. To release font buffers earlier, register shared faces first, then register faces specific to a section. Once its pages and widgets are complete, call `doc.finish_fonts_from(first_section_font)?`. This embeds and releases every face starting at that handle in **original registration order**. Registering an existing face again returns its original handle. To release every active embedded font, call `doc.finish_fonts()?`. Call `doc.flush()?` to send buffered objects to the output.
+
+Released handles are invalid for further drawing and widget placement. Previously emitted pages, forms and fields keep their PDF font references. Re-registering a released face creates a separate subset, which can increase file size. The `fonts`, `glyphs` and `font_index_bytes` statistics cover only active faces. Other owners of the original `Arc` keep their data.
+
 ### Color glyphs
 
 COLR uses the first CPAL palette by default. Pass a zero-based palette index as the last argument to `doc.register_font_with_palette(data, index, axes, palette)?` or `page.register_font_with_palette(data, index, axes, palette)?` to select another. Monochrome foreground layers inherit the current fill. Set the foreground for gradient stops with `page.set_glyph_foreground([r, g, b])`. It defaults to black. Yuba emits a form on first use and reuses it for each glyph and palette combination. Gradients containing the foreground color get a separate form per foreground color. Layers can share the same outline. Use `doc.set_color_glyph_layer_limit(Some(n))` to limit layers per glyph. Yuba records the original glyphs as invisible text for extraction. Some extractors interpret form boundaries as line breaks. `draw_glyph_outlines` draws shapes only. `stroke_glyph_outlines` strokes the original outlines.

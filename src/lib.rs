@@ -129,7 +129,8 @@ pub struct DocumentStats {
     pub bytes_written: u64,
     pub pending_bytes: usize,
     pub index_bytes: usize,
-    /// Registered embedded fonts, including faces not yet used.
+    /// Active embedded fonts, including faces not yet used.
+    /// Excludes fonts released by [Document::finish_fonts].
     pub fonts: usize,
     /// Heap storage for matching font instances, excluding the font list itself.
     pub font_index_bytes: usize,
@@ -141,7 +142,7 @@ pub struct DocumentStats {
     pub widgets: usize,
     /// Distinct registered images, excluding auxiliary masks.
     pub images: usize,
-    /// Distinct glyphs per registered face, excluding the implicit .notdef.
+    /// Distinct glyphs per active face, excluding the implicit .notdef.
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
@@ -185,6 +186,8 @@ pub struct Document<W: Write> {
     transparency_checks: validation::TransparencyChecks,
     ua_checks: Option<Box<validation::UaChecks>>,
     fonts: Vec<font::Font>,
+    retired_fonts: usize,
+    font_issues: Option<Box<validation::FontIssues>>,
     font_index: Option<Box<font::Index>>,
     standard_fonts: std::collections::BTreeMap<StandardFont, Ref>,
     glyph_image_limits: ImageLimits,
@@ -247,6 +250,8 @@ impl<W: Write> Document<W> {
             transparency_checks: Default::default(),
             ua_checks: None,
             fonts: Vec::new(),
+            retired_fonts: 0,
+            font_issues: None,
             font_index: None,
             standard_fonts: Default::default(),
             glyph_image_limits: Default::default(),

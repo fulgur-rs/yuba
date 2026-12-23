@@ -2494,3 +2494,47 @@ fn diagnostic_locations_follow_logical_heading_order() -> io::Result<()> {
     assert_eq!(seen.unwrap().source, SourceId::new(7));
     Ok(())
 }
+
+#[test]
+fn early_font_subsets_preserve_first_issue_and_source() -> io::Result<()> {
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, Accept(io::sink()))?;
+    for source in 1..=3 {
+        let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+        let mut page = doc.start_page(50., 50.)?;
+        page.set_source(SourceId::new(source));
+        page.draw_glyphs(
+            font,
+            12.,
+            &[yuba::Glyph {
+                id: 1,
+                x: 5.,
+                y: 5.,
+                text: if source == 3 { "A" } else { "" },
+            }],
+        )?;
+        page.finish()?;
+        if source != 3 {
+            doc.finish_fonts()?;
+        }
+    }
+    let mut sites = Vec::new();
+    let (_, issues) = doc.finish_checked_with_locations(
+        &Metadata::default(),
+        Mode::Report,
+        |_| {},
+        |issue, site| {
+            if issue.rule == "yuba.missing-unicode" {
+                sites.push(site);
+            }
+        },
+    )?;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].source, SourceId::new(1));
+    assert!(sites[0].object.is_some());
+    assert!(
+        issues
+            .iter()
+            .any(|d| d.rule == "yuba.missing-unicode" && d.message.starts_with("F0 "))
+    );
+    Ok(())
+}

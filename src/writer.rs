@@ -339,22 +339,28 @@ fn write_index(
         return Err(invalid("unresolved PDF object or xref overflow"));
     }
     let mut out = io::BufWriter::with_capacity(BATCH_BYTES, out);
-    write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
-    for offset in &offsets[1..] {
-        let offset = offset & !PAGE;
-        write!(out, "{offset:010} 00000 n\r\n")?;
-    }
-    let info = info
-        .map(|r| format!(" /Info {} 0 R", r.get()))
-        .unwrap_or_default();
-    let ids = id.map(|v| format!(" /ID [<{v}><{v}>]")).unwrap_or_default();
-    write!(
-        out,
-        "trailer\n<< /Size {n} /Root {} 0 R{info}{ids} >>\nstartxref\n{}\n%%EOF\n",
-        root.get(),
-        pos
-    )?;
-    out.flush()
+    let result = (|| {
+        write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
+        for offset in &offsets[1..] {
+            let offset = offset & !PAGE;
+            write!(out, "{offset:010} 00000 n\r\n")?;
+        }
+        let info = info
+            .map(|r| format!(" /Info {} 0 R", r.get()))
+            .unwrap_or_default();
+        let ids = id.map(|v| format!(" /ID [<{v}><{v}>]")).unwrap_or_default();
+        write!(
+            out,
+            "trailer\n<< /Size {n} /Root {} 0 R{info}{ids} >>\nstartxref\n{}\n%%EOF\n",
+            root.get(),
+            pos
+        )?;
+        out.flush()
+    })();
+    // Drop would retry any remaining bytes after a partial write failure,
+    // potentially publishing a complete trailer despite returning an error.
+    let _ = out.into_parts();
+    result
 }
 
 #[test]
@@ -369,4 +375,40 @@ fn stream_limit_rejects_the_first_excess_write() -> Result<()> {
     assert!(output.write_all(b"4").is_err());
     assert_eq!(writer.out.len() as u64, limit);
     Ok(())
+}
+
+#[test]
+fn index_failure_never_retries_buffered_bytes_on_drop() {
+    #[derive(Default)]
+    struct FailOnce {
+        accepted: Vec<u8>,
+        failed: bool,
+    }
+    impl Write for FailOnce {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            if self.accepted.is_empty() {
+                let n = bytes.len().min(5);
+                self.accepted.extend_from_slice(&bytes[..n]);
+                return Ok(n);
+            }
+            if !self.failed {
+                self.failed = true;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.accepted.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // Cover the final flush and a full buffer in the middle of the table.
+    for count in [3, 4096] {
+        let mut out = FailOnce::default();
+        let offsets: Vec<_> = (0..count).map(|i| i * 32).collect();
+        let err = write_index(&mut out, &offsets, Ref::new(1), None, count * 32, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(out.accepted.len(), 5, "index entries: {count}");
+    }
 }

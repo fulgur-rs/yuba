@@ -8,6 +8,8 @@ pub use navigation::{Destination, LinkTarget};
 mod color;
 pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;
+mod standard;
+pub use standard::StandardFont;
 mod gradient;
 mod image;
 #[cfg(feature = "pdf")]
@@ -100,6 +102,7 @@ pub struct Document<W: Write> {
     pages: u32,
     compress: bool,
     fonts: Vec<font::Font>,
+    standard_fonts: std::collections::BTreeMap<StandardFont, Ref>,
     glyph_image_limits: ImageLimits,
     color_glyph_layer_limit: Option<usize>,
     #[cfg(feature = "svg")]
@@ -148,6 +151,7 @@ impl<W: Write> Document<W> {
             pages: 0,
             compress: false,
             fonts: Vec::new(),
+            standard_fonts: Default::default(),
             glyph_image_limits: Default::default(),
             color_glyph_layer_limit: None,
             #[cfg(feature = "svg")]

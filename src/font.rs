@@ -21,6 +21,8 @@ use std::{
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId, Tag};
 
+pub(crate) const SEGMENT_GLYPHS: usize = 1024;
+
 /// Stroke paint for glyph outlines.
 #[derive(Clone, Copy, Debug)]
 pub enum GlyphStroke<'a> {
@@ -193,7 +195,7 @@ impl<W: Write> Page<'_, W> {
     }
 
     fn before_glyph(&mut self, g: &Glyph<'_>, count: u16) -> Result<()> {
-        if self.drawing.segment_glyphs == Some(1024) {
+        if self.drawing.segment_glyphs == Some(SEGMENT_GLYPHS) {
             self.flush_content()?;
         }
         if let Some(count) = &mut self.drawing.segment_glyphs {

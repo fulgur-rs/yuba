@@ -66,6 +66,12 @@ SVG 字形の外部ファイル参照と SVG 画像の入れ子は無効です�
 cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > target/text.pdf
 ```
 
+### 標準 14 書体
+
+PDF 1.x で欧文を描く場合は `page.draw_standard_text(yuba::StandardFont::Helvetica, 12., [20., 40.], "Résumé")?` を使えます。WinAnsi で表現できない文字は描画前にエラーを返します。`page.draw_standard_codes(yuba::StandardFont::Symbol, 12., [20., 60.], b"abg")?` は Symbol の文字コードで αβγ を描きます。ZapfDingbats も固有の文字コードで指定します。どちらの API も左下原点の PDF 座標でベースラインの開始位置を指定します。
+
+標準書体は閲覧環境のフォントを使うため、表示や文字幅が環境によって変わります。日本語、PDF 2.0、PDF/A、PDF/UA や書体の再現性が重要な文書ではフォントを登録して埋め込んでください。
+
 ## ページと図形
 
 `start_page_with` で印刷用の各ボックスを設定できます。`PageSettings::with_rotation(Some(90))` は表示と印刷を時計回りに 90 度回転します。角度は 90 度の倍数で指定し、負の値も使えます。ページの描画座標やボックスは変わりません。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。

@@ -5,6 +5,7 @@ use crate::{
 };
 use std::io::{Result, Write};
 pub use usvg;
+mod filter;
 mod path;
 mod text;
 
@@ -15,6 +16,11 @@ pub struct Options {
     pub outline_text: bool,
     pub image_limits: crate::ImageLimits,
     pub max_nodes: Option<usize>,
+    /// Opt in to resvg for filtered subtrees of trusted documents.
+    /// Pixels per SVG unit. The output pixmap respects image_limits.
+    /// Temporary filter buffers and resvg's own recursion are not bounded
+    /// by this setting. None rejects filters before rasterization.
+    pub filter_scale: Option<f32>,
 }
 
 /// Heap-backed traversal. Keep a cursor per active group, not one task per sibling.
@@ -22,13 +28,22 @@ enum Task<'a> {
     Enter(&'a usvg::Group, bool),
     Children(std::slice::Iter<'a, usvg::Node>, bool),
     Finish(&'a usvg::Group, bool),
-    Composite(&'a usvg::Group, Group, bool),
-    EndMask(&'a usvg::Group, Group, MaskType, bool),
-    EndSoftMask(&'a usvg::Group, Group, MaskType),
+    Apply(Layer<'a>),
+    EndMask(Layer<'a>, MaskType),
     Restore(&'a usvg::fontdb::Database),
     Path(&'a usvg::Path),
     Pattern(&'a usvg::Pattern),
     EndPattern(&'a usvg::Pattern),
+}
+
+// PDF has one active soft mask. Intersect a chain of masks by wrapping
+// intermediate results in isolated groups, then composite only once.
+struct Layer<'a> {
+    source: &'a usvg::Group,
+    content: Group,
+    opacity: f32,
+    clip: Option<&'a usvg::ClipPath>,
+    mask: Option<&'a usvg::Mask>,
 }
 
 fn bounds(r: usvg::NonZeroRect) -> PageBox {
@@ -88,6 +103,9 @@ impl<W: Write> Page<'_, W> {
                     }
                     tasks.push(Task::Children(children, clip));
                     match node {
+                        usvg::Node::Group(g) if !g.filters().is_empty() && !clip => {
+                            filter::draw(self, node, g, options, &mut left)?;
+                        }
                         usvg::Node::Group(g) => tasks.push(Task::Enter(g, clip)),
                         usvg::Node::Text(t) => {
                             if clip || options.outline_text || !fonts.draw(self, db, t)? {
@@ -171,51 +189,50 @@ impl<W: Write> Page<'_, W> {
                         isolated: g.should_isolate(),
                         knockout: false,
                     })?;
-                    if let Some(c) = g.clip_path() {
-                        if c.clip_path().is_some() {
-                            return Err(invalid("unsupported nested SVG clip reference"));
-                        }
-                        self.begin_group(bounds(g.layer_bounding_box()))?;
+                    tasks.push(Task::Apply(Layer {
+                        source: g,
+                        content,
+                        opacity: if clip { 1. } else { g.opacity().get() },
+                        clip: g.clip_path(),
+                        mask: g.mask(),
+                    }));
+                }
+                Task::Apply(mut layer) => {
+                    if let Some(c) = layer.clip {
+                        layer.clip = c.clip_path();
+                        self.begin_group(bounds(layer.source.layer_bounding_box()))?;
                         self.content().transform(paint::matrix(c.transform()));
-                        tasks.push(Task::EndMask(g, content, MaskType::Alpha, clip));
+                        tasks.push(Task::EndMask(layer, MaskType::Alpha));
                         tasks.push(Task::Enter(c.root(), true));
-                    } else {
-                        tasks.push(Task::Composite(g, content, clip));
-                    }
-                }
-                Task::EndMask(g, group, kind, clip) => {
-                    let mask = self.end_group(GroupOptions::default())?;
-                    self.begin_group(bounds(g.layer_bounding_box()))?;
-                    self.with_transparency(
-                        Transparency {
-                            mask: Some((mask, kind)),
-                            ..Default::default()
-                        },
-                        |page| page.draw_group(&group),
-                    )?;
-                    let masked = self.end_group(GroupOptions::default())?;
-                    tasks.push(Task::Composite(g, masked, clip));
-                }
-                Task::Composite(g, group, clip) => {
-                    let opacity = if clip { 1. } else { g.opacity().get() };
-                    if let Some(mask) = g.mask() {
-                        if mask.mask().is_some() {
-                            return Err(invalid("unsupported nested SVG mask reference"));
-                        }
-                        self.begin_group(bounds(mask.rect()))?;
-                        let kind = match mask.kind() {
+                    } else if let Some(m) = layer.mask {
+                        layer.mask = m.mask();
+                        self.begin_group(bounds(m.rect()))?;
+                        let kind = match m.kind() {
                             usvg::MaskType::Alpha => MaskType::Alpha,
                             usvg::MaskType::Luminance => MaskType::Luminosity,
                         };
-                        tasks.push(Task::EndSoftMask(g, group, kind));
-                        tasks.push(Task::Enter(mask.root(), false));
+                        tasks.push(Task::EndMask(layer, kind));
+                        tasks.push(Task::Enter(m.root(), false));
                     } else {
-                        composite(self, g, &group, opacity, None)?;
+                        composite(self, layer, None)?;
                     }
                 }
-                Task::EndSoftMask(g, group, kind) => {
+                Task::EndMask(mut layer, kind) => {
                     let mask = self.end_group(GroupOptions::default())?;
-                    composite(self, g, &group, g.opacity().get(), Some((mask, kind)))?;
+                    if layer.clip.is_none() && layer.mask.is_none() {
+                        composite(self, layer, Some((mask, kind)))?;
+                    } else {
+                        self.begin_group(bounds(layer.source.layer_bounding_box()))?;
+                        self.with_transparency(
+                            Transparency {
+                                mask: Some((mask, kind)),
+                                ..Default::default()
+                            },
+                            |p| p.draw_group(&layer.content),
+                        )?;
+                        layer.content = self.end_group(GroupOptions::default())?;
+                        tasks.push(Task::Apply(layer));
+                    }
                 }
             }
         }
@@ -225,11 +242,12 @@ impl<W: Write> Page<'_, W> {
 
 fn composite(
     page: &mut Page<'_, impl Write>,
-    g: &usvg::Group,
-    group: &Group,
-    opacity: f32,
+    layer: Layer<'_>,
     mask: Option<(Group, MaskType)>,
 ) -> Result<()> {
+    let opacity = layer.opacity;
+    let g = layer.source;
+    let group = &layer.content;
     if opacity == 1. && mask.is_none() && g.blend_mode() == usvg::BlendMode::Normal {
         page.draw_group(group)?;
     } else {

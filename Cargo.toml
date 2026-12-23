@@ -8,10 +8,11 @@ publish = false
 [features]
 default = ["text"]
 text = ["dep:rustybuzz"]
-svg = ["dep:usvg"]
+svg = ["dep:usvg", "dep:resvg"]
 verapdf = ["dep:roxmltree", "dep:tempfile"]
 
 [dependencies]
+resvg = { version = "0.45.1", optional = true, default-features = false, features = ["text", "raster-images"] }
 usvg = { version = "0.45.1", optional = true, default-features = false, features = ["text"] }
 roxmltree = { version = "0.21", optional = true }
 tempfile = { version = "3", optional = true }
@@ -36,3 +37,7 @@ required-features = ["text"]
 [[example]]
 name = "tagged"
 required-features = ["text"]
+
+[[example]]
+name = "svg"
+required-features = ["svg"]

@@ -117,6 +117,19 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 `Document::register_image` で JPEG、PNG、GIF、WebP を登録できます。アニメーションは先頭フレームのみ、復号結果は 8 ビットのサンプルに対応しています。8 ビットのグレーまたは YCbCr の JPEG はヘッダーと末尾マーカーを確認し、復号せずに埋め込みます。圧縮データ全体の検証や ICC の反映は行いません。`ImageLimits` の幅と高さは厳格に検査し、デコーダーのメモリ制限は実装が対応する範囲で適用します。再描画には登録時の ID を渡すと繰り返しの復号を省けます。
 
+## SVG
+
+`svg` feature を有効にすると、`yuba::svg::usvg::Tree` を `page.draw_svg(&tree, bounds, &options)?` で PDF の矩形に描画できます。座標は PDF の左下原点です。SVG 全体を指定した幅と高さに合わせ、矩形からはみ出した部分を切り取ります。元の縦横比を保つ場合は同じ比率の矩形を渡します。
+
+```sh
+cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > target/svg.pdf
+```
+
+- フォントはツリーの構築前に `usvg::Options::fontdb_mut` で登録します。バイナリの原本は共有します。通常の単色文字は PDF テキスト、輪郭線などを伴う文字はアウトラインと選択用の不可視テキストで描画します。`outline_text` でアウトラインだけにもできます。ビットマップのみのフォントとフィルター内の文字は抽出対象外です。
+- パス、グラデーション、タイル、クリップ、マスク、透明グループはベクターで出力します。結合方法の miter-clip は未対応です。繰り返す放射グラデーションには Yuba の円の包含条件が適用されます。
+- `svg::Options::max_nodes` で描画時のノード数、`image_limits` で画像の寸法やデコードに使うメモリの目安を設定できます。SVG 自体の解析や外部ファイル解決は呼び出し側で制御してください。サンプルではファイル名による画像の読み込みを無効にしています。
+- フィルターは既定でエラーになります。信頼できる入力に対して `filter_scale: Some(2.0)` のように指定すると、フィルター対象のグループだけを SVG の単位長さあたり2画素で画像化します。出力画像には `image_limits` を適用します。resvg の作業バッファと再帰の深さはこの制限の対象外です。
+
 ## 大きなページと使用量
 
 テキストの多いページでは `page.stream_text()` を有効にすると、1,024 字形を超えるたびに本文を分割して順次送ります。`draw_glyphs_iter` は配置済み字形をイテレータから直接受け取ります。分割位置でテキストオブジェクトは閉じません。図形は描画命令の区切りで `page.flush_content()?` を呼び、同じページの描画を続けられます。どちらも Form XObject には使えません。

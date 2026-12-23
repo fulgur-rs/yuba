@@ -155,3 +155,109 @@ fn japanese_svg_text() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(bytes.windows(10).filter(|w| *w == b"/FontFile3").count(), 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn intersect_referenced_clips_and_masks() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+ <defs>
+ <clipPath id="left"><rect width="75" height="100"/></clipPath>
+ <clipPath id="right" clip-path="url(#left)"><rect x="25" width="75" height="100"/></clipPath>
+ <mask id="top"><rect fill="white" width="100" height="75"/></mask>
+ <mask id="bottom" mask="url(#top)" mask-type="alpha"><rect fill="black" y="25" width="100" height="75"/></mask>
+ </defs>
+ <rect width="100" height="100" fill="red" clip-path="url(#right)" mask="url(#bottom)"/>
+ </svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 100., 100.), &Options::default())?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (10, 50, [255; 3]),
+            (50, 10, [255; 3]),
+            (50, 50, [255, 0, 0]),
+            (90, 50, [255; 3]),
+            (50, 90, [255; 3]),
+        ],
+        3,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn filter_is_local_and_respects_dimensions() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+ <defs><filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3"/></filter></defs>
+ <g transform="translate(40,10)"><rect x="0" y="10" width="30" height="30" fill="blue"/>
+ <rect x="40" y="10" width="30" height="30" fill="red" filter="url(#blur)"/></g>
+ </svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let render = |options: &Options| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(160., 100.)?;
+        page.draw_svg(&tree, PageBox::new(0., 0., 160., 100.), options)?;
+        page.finish()?;
+        doc.finish()
+    };
+    let mut opt = Options {
+        filter_scale: Some(2.),
+        ..Default::default()
+    };
+    opt.image_limits.max_image_width = Some(119);
+    assert!(render(&opt).is_err());
+    opt.image_limits.max_image_width = Some(120);
+    let pdf = render(&opt)?;
+    let syntax = String::from_utf8_lossy(&pdf);
+    assert!(syntax.contains("/Width 120"));
+    assert!(syntax.contains("0 0 1 rg"));
+    common::check_pixels(
+        pdf,
+        160,
+        100,
+        &[
+            (30, 35, [255; 3]),
+            (50, 35, [0, 0, 255]),
+            (95, 35, [255, 0, 0]),
+            (120, 35, [255; 3]),
+        ],
+        4,
+    )
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn embedded_png_is_upright_and_shared() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="40">
+ <image width="20" height="40" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=="/>
+ </svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(40., 40.)?;
+    for x in [0., 20.] {
+        page.draw_svg(
+            &tree,
+            PageBox::new(x, 0., x + 20., 40.),
+            &Options::default(),
+        )?;
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().images, 1);
+    common::check_pixels(
+        doc.finish()?,
+        40,
+        40,
+        &[(10, 4, [255, 0, 0]), (30, 35, [0, 0, 255])],
+        3,
+    )
+}

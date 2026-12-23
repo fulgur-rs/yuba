@@ -329,6 +329,17 @@ impl<W: Write> Page<'_, W> {
             .register_pixels_with_options(width, height, format, data, options)
     }
 
+    /// Register an encoded image while drawing and obtain its pixel dimensions
+    /// without a separate decoding pass. See [Document::register_sized_image].
+    pub fn register_sized_image(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<(ImageId, u32, u32)> {
+        self.doc.register_sized_image(data, limits, options)
+    }
+
     /// Draw a registered image in a rectangle in the current PDF coordinate system.
     pub fn draw_image(&mut self, image: ImageId, bounds: PageBox) -> Result<()> {
         let id = *self
@@ -373,7 +384,9 @@ impl<W: Write> Document<W> {
         self.register_sized_image(data, limits, options)
             .map(|(id, _, _)| id)
     }
-    pub(crate) fn register_sized_image(
+    /// Register encoded data and return the image ID, width and height in pixels.
+    /// This uses the same decoder and limits as [Document::register_image_with_options].
+    pub fn register_sized_image(
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,

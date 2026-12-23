@@ -79,14 +79,26 @@ fn encoded_rasters_and_limits() {
                 .is_err()
         );
         assert_eq!(doc.stats().objects, n);
-        let id = doc.register_image(&bytes, ImageLimits::default()).unwrap();
+        let mut page = doc.start_page(30., 30.).unwrap();
+        page.content().rect(0., 0., 1., 1.).fill_nonzero();
+        page.flush_content().unwrap();
+        let (id, width, height) = page
+            .register_sized_image(&bytes, ImageLimits::default(), Default::default())
+            .unwrap();
+        assert_eq!((width, height), (5, 7));
+        let mut limits = ImageLimits::default();
+        limits.max_image_height = Some(6);
+        assert!(
+            page.register_sized_image(&bytes, limits, Default::default())
+                .is_err()
+        );
+        page.draw_image(id, PageBox::new(0., 0., 30., 30.)).unwrap();
+        page.finish().unwrap();
         assert_eq!(
             id,
             doc.register_image(&bytes, ImageLimits::default()).unwrap()
         );
-        let mut page = doc.start_page(30., 30.).unwrap();
-        page.draw_image(id, PageBox::new(0., 0., 30., 30.)).unwrap();
-        page.finish().unwrap();
+
         let pdf = doc.finish().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&pdf)

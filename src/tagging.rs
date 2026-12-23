@@ -632,6 +632,9 @@ impl<W: Write> Document<W> {
             tree.roles.insert(name.clone(), tag.role);
         }
         tree.checks.observe(id, &tag);
+        if let Some(headings) = &mut self.headings {
+            headings.insert(id, (id != tree.document).then_some(parent), tag.role);
+        }
         let mut children = Vec::new();
         if let Some(slot) = reserved {
             for (page, object) in slot.first.into_iter().chain(slot.more) {
@@ -707,6 +710,9 @@ impl<W: Write> Document<W> {
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
         self.check_tag(tag)?;
+        if let Some(headings) = &mut self.headings {
+            headings.close(tag.id);
+        }
         self.tags
             .as_mut()
             .unwrap()

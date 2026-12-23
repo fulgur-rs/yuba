@@ -987,3 +987,87 @@ fn transparency_policy_distinguishes_plain_pdf14_from_pdfa1() -> io::Result<()> 
     }
     Ok(())
 }
+
+fn heading_issues(roles: &[yuba::Role], verifier: impl Verifier) -> Vec<Diagnostic> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let first = doc.tag(Some(&root), Tag::new(Role::Sect)).unwrap();
+    let second = doc.tag(Some(&root), Tag::new(Role::Sect)).unwrap();
+    doc.close_tag(&root).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    // Paint the second section before populating the first.
+    for (parent, slice, close) in [(&second, &roles[1..], true), (&first, &roles[..1], false)] {
+        for &role in slice {
+            let mut tag = Tag::new(role);
+            tag.title = Some("Title".into());
+            tag.custom = Some(format!("Mapped{role:?}"));
+            let id = page.tag(parent, tag).unwrap();
+            page.begin_tag(&id).unwrap();
+            page.content().rect(5., 5., 4., 4.).fill_nonzero();
+            page.end_mark().unwrap();
+            page.close_tag(&id).unwrap();
+        }
+        if close {
+            page.close_tag(parent).unwrap();
+        }
+    }
+    page.finish().unwrap();
+    let metadata = Metadata {
+        title: Some("Report"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    issues
+}
+
+#[test]
+fn ua_heading_checks_follow_structure_order() {
+    use yuba::Role::{H1, H2, H3, StructuredHeading as H};
+    for valid in [&[H1, H2, H3, H1, H1][..], &[H, H]] {
+        assert!(heading_issues(valid, Accept(io::sink())).is_empty());
+    }
+    for (invalid, rule) in [
+        (&[H2, H1][..], "yuba.heading-level"),
+        (&[H1, H3], "yuba.heading-level"),
+        (&[H1, H], "yuba.heading-style"),
+        (&[H, H, H], "yuba.heading-count"),
+    ] {
+        let issues = heading_issues(invalid, Accept(io::sink()));
+        assert_eq!(issues.len(), 1, "{invalid:?} {issues:?}");
+        assert_eq!(issues[0].rule, rule);
+        assert_eq!(issues[0].profile, Profile::Ua1);
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_headings() {
+    use yuba::Role::{H1, H2, H3, StructuredHeading as H};
+    for (roles, rule) in [
+        (&[H1, H2, H3, H1][..], None),
+        (&[H, H], None),
+        (&[H2, H1], Some("7.4.2-1")),
+        (&[H1, H3], Some("7.4.2-1")),
+        (&[H1, H], Some("7.4.4-2")),
+        (&[H, H, H], Some("7.4.4-1")),
+    ] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = heading_issues(roles, verifier);
+        if let Some(rule) = rule {
+            assert!(
+                issues.iter().any(|d| d.rule == rule),
+                "{roles:?}: {issues:?}"
+            );
+        } else {
+            assert!(issues.is_empty(), "{roles:?}: {issues:?}");
+        }
+    }
+}

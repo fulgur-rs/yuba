@@ -5,9 +5,22 @@ use crate::{Role, Tag};
 use pdf_writer::Ref;
 use std::collections::{BTreeMap, LinkedList};
 
+// Explicit links are validated by the document's header index, including
+// forward references and table ownership. No IDs need to be copied here.
+enum Association {
+    Specified,
+    UnscopedHeader,
+    UnlinkedData,
+}
+
 enum Event {
     Row(Ref),
-    Cell { id: Ref, rows: u32, cols: u32 },
+    Cell {
+        id: Ref,
+        rows: u32,
+        cols: u32,
+        association: Association,
+    },
 }
 
 #[derive(Default)]
@@ -15,6 +28,7 @@ struct Errors {
     overlap: Option<Ref>,
     width: Option<Ref>,
     span: Option<Ref>,
+    headers: Option<Ref>,
 }
 
 #[derive(Default)]
@@ -30,6 +44,8 @@ struct Grid {
     expires: BTreeMap<(u64, u64), (u64, Ref)>,
     occupied: u64,
     invalid: bool,
+    unscoped: bool,
+    unlinked: Option<Ref>,
 }
 
 impl Grid {
@@ -83,7 +99,12 @@ impl Grid {
                 self.column = 0;
                 self.width = self.occupied;
             }
-            Event::Cell { id, rows, cols } => {
+            Event::Cell {
+                id,
+                rows,
+                cols,
+                association,
+            } => {
                 if self.occupied != 0 {
                     if self.column == 0 {
                         self.column = self.intervals.get(&0).copied().unwrap_or(0);
@@ -100,6 +121,16 @@ impl Grid {
                     self.invalid = true;
                     return;
                 }
+                // PDF/UA-1 validation follows the table-wide Scope or
+                // Headers/ID alternatives. The top-left corner may be a
+                // placeholder at the intersection of two header axes.
+                match association {
+                    Association::UnscopedHeader => self.unscoped = true,
+                    Association::UnlinkedData if self.number != 1 || self.column != 0 => {
+                        self.unlinked.get_or_insert(id);
+                    }
+                    _ => {}
+                }
                 if rows > 1 {
                     self.occupy(end, rows, id);
                 }
@@ -112,6 +143,11 @@ impl Grid {
     fn finish(mut self, errors: &mut Errors) {
         if !self.invalid {
             self.end_row(errors);
+            if self.unscoped
+                && let Some(id) = self.unlinked
+            {
+                errors.headers.get_or_insert(id);
+            }
             if let Some((_, &(_, id))) = self.expires.first_key_value() {
                 errors.span.get_or_insert(id);
             }
@@ -163,6 +199,17 @@ impl Tables {
                 id,
                 rows: tag.row_span as u32,
                 cols: tag.col_span as u32,
+                association: match tag.role {
+                    TH if tag.scope.is_none() => Association::UnscopedHeader,
+                    TD if tag
+                        .table_headers
+                        .as_ref()
+                        .is_none_or(|links| links.headers.is_empty()) =>
+                    {
+                        Association::UnlinkedData
+                    }
+                    _ => Association::Specified,
+                },
             }),
             THead | TBody | TFoot | Part | NonStruct | Div => None,
             _ => return,
@@ -239,6 +286,11 @@ impl Tables {
                 "row width differs from the first row",
             ),
             (
+                self.errors.headers,
+                "yuba.table-headers",
+                "TD needs Headers because a TH in this table lacks Scope",
+            ),
+            (
                 self.errors.span,
                 "yuba.row-span",
                 "cell extends past the final row",
@@ -269,6 +321,7 @@ mod tests {
             tables.insert(row, table, &Tag::new(Role::TR));
             if n % 2 == 0 {
                 let mut wide = Tag::new(Role::TH);
+                wide.scope = Some(crate::TableHeaderScope::Column);
                 wide.col_span = i32::MAX;
                 wide.row_span = 2;
                 for offset in [1, 2] {
@@ -331,6 +384,7 @@ mod tests {
                         id: Ref::new(id),
                         rows,
                         cols: 1,
+                        association: Association::Specified,
                     },
                     &mut errors,
                 );

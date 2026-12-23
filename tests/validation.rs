@@ -1678,3 +1678,116 @@ fn external_ua_spans() {
         }
     }
 }
+
+fn header_checks(verifier: impl Verifier, rows: &[&str]) -> Vec<Diagnostic> {
+    use yuba::{Role, TableHeaderScope as Scope, TableHeaders, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    let table = page.tag(&root, Tag::new(Role::Table)).unwrap();
+    for line in rows {
+        let row = page.tag(&table, Tag::new(Role::TR)).unwrap();
+        for c in line.chars() {
+            let mut tag = Tag::new(if matches!(c, 'd' | 'D' | 'v' | 'x') {
+                Role::TD
+            } else {
+                Role::TH
+            });
+            tag.scope = match c {
+                'r' | 'R' => Some(Scope::Row),
+                'c' | 'C' => Some(Scope::Column),
+                'b' => Some(Scope::Both),
+                'h' | 'd' | 'D' | 'v' | 'i' | 'x' => None,
+                _ => unreachable!(),
+            };
+            if matches!(c, 'D' | 'C') {
+                tag.col_span = 2;
+            }
+            if matches!(c, 'v' | 'R') {
+                tag.row_span = 2;
+            }
+            if c == 'i' || c == 'x' {
+                tag.table_headers = Some(Box::new(TableHeaders {
+                    id: (c == 'i').then(|| "col".to_owned()),
+                    headers: if c == 'x' {
+                        vec!["col".to_owned()]
+                    } else {
+                        vec![]
+                    },
+                }));
+            }
+            let cell = page.tag(&row, tag).unwrap();
+            page.begin_tag(&cell).unwrap();
+            page.content().rect(5., 5., 5., 5.).fill_nonzero();
+            page.end_mark().unwrap();
+            page.close_tag(&cell).unwrap();
+        }
+        page.close_tag(&row).unwrap();
+    }
+    page.close_tag(&table).unwrap();
+    page.finish().unwrap();
+    let meta = Metadata {
+        title: Some("Headers"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    issues
+}
+
+// Lowercase d is data, h is an unscoped header, c/r/b are column/row/both.
+// Uppercase C/D span two columns, R/v span two rows. x references header i.
+const HEADER_CASES: &[(&[&str], bool)] = &[
+    (&["d"], true),
+    (&["hd"], false),
+    (&["rd"], true),
+    (&["dr"], true),
+    (&["cd"], true),
+    (&["c", "d"], true),
+    (&["d", "c"], true),
+    (&["hxi"], true),
+    (&["i", "x"], true),
+    (&["ixd"], false),
+    (&["C", "dd"], true),
+    (&["ch", "D"], false),
+    (&["hc", "D"], false),
+    (&["Rd", "d"], true),
+    (&["vh", "r"], true),
+    (&["bd", "dd"], true),
+    (&["h", "d"], false),
+    (&["cc", "dd", "dd"], true),
+    (&["dd", "hh"], false),
+];
+
+#[test]
+fn ua_headers_check_scope_or_explicit_links() {
+    for &(rows, valid) in HEADER_CASES {
+        let issues = header_checks(Accept(io::sink()), rows);
+        assert_eq!(issues.is_empty(), valid, "{rows:?} {issues:?}");
+        if !valid {
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].rule, "yuba.table-headers");
+        }
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_headers() {
+    for &(rows, valid) in HEADER_CASES {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = header_checks(verifier, rows);
+        assert_eq!(issues.is_empty(), valid, "{rows:?} {issues:?}");
+        assert_eq!(
+            issues.iter().any(|d| d.rule == "7.5-1"),
+            !valid,
+            "{rows:?} {issues:?}"
+        );
+    }
+}

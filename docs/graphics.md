@@ -1,0 +1,79 @@
+# Graphics and color
+
+[All guides](../README.md#guides) · [Pages and shapes](#pages-and-shapes) · [Gradients](#gradients) · [Pattern fills and strokes](#pattern-fills-and-strokes) · [Transparency and compositing](#transparency-and-compositing) · [Color management](#color-management) · [Spot colors](#spot-colors)
+
+## Pages and shapes
+
+Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
+
+## Gradients
+
+Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.
+
+Use `Document::register_gradient_with_spread(shape, stops, spread, bounds)` for repeating linear or radial gradients. `GradientSpread::Repeat` repeats in the same direction and `Reflect` reverses each cycle. Give `bounds` in gradient coordinates, including stroke width. Radial radii must be nonnegative. Equal radii require distinct centers and a positive radius. The last circle passing through a point determines its color. The focus may lie inside, on or outside the end circle. Internally tangent circles paint only the swept half-plane. PDF calculator functions compute colors without storing definitions per cycle.
+
+Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle.
+
+Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path.
+
+### Paint caches
+
+Yuba reuses the latest interpolation function in each color space across different axes and radii. On documents with many unique gradients or transparency settings, call `doc.set_paint_cache_limit(Some(256))` to keep up to 256 entries **per index** for gradient definitions, gradient pattern transforms and transparency states. Each index starts a fresh batch at the next distinct entry after it fills. Use `None` for document-wide indexing (default) or `Some(0)` to skip these indexes while retaining the latest functions.
+
+Call `doc.clear_paint_cache()` between pages to release all three indexes and recent functions. Gradient, pattern and group handles remain usable in the same document. Re-registering evicted resources may increase file size. `doc.stats().paint_index_bytes` reports heap storage for the three indexes. Image deduplication is configured separately.
+
+## Pattern fills and strokes
+
+`Page::gradient_pattern(gradient, transform)` converts a gradient into a pattern. `Page::stroke_pattern` preserves stroke width and dashes. Like `Page::fill_pattern`, it accepts tiles and gradients. Pattern matrices use default PDF coordinates. Include local transforms when aligning patterns with local drawing coordinates. Sweep gradients have unit radius before transformation.
+
+### Tiling patterns
+
+`Page::finish_as_pattern(x_step, y_step, transform)` uses the MediaBox as the tile bounds and repeats tile origins at the given intervals. The matrix maps tile coordinates into default PDF coordinates. Tiles support images, fonts, transparency and gradients. Reuse patterns across pages with `Page::fill_pattern`. Tiles do not count as pages and cannot split content into chunks.
+
+For sequential drawing commands, start a tile with `page.begin_group(bounds)?` and finish with `page.end_group_as_pattern([x_step, y_step], transform)?`. This avoids an intermediate Form XObject. Tag the pattern draw in the parent because repeating tiles cannot contain structure tags.
+
+Use `page.create_pattern(bounds, [x_step, y_step], transform, draw)` within a page or transparency group. The callback receives a dedicated drawing surface. Discard the document on callback errors because resources may already have been written.
+
+## Transparency and compositing
+
+Use `Page::with_transparency` to set fill and stroke opacity, blend mode and soft mask. Omitted values inherit the outer settings. Drawing errors restore graphics state but cannot undo emitted commands.
+
+To apply opacity to overlapping shapes together, combine them with `finish_as_group` first. Groups are reusable across pages, do not count as pages and cannot split content into chunks.
+
+Call `page.begin_group(bounds)?` with bounds in current coordinates, draw, then use the group returned by `page.end_group(options)?`. Close nested groups from the inside out. Closing restores parent graphics state and resources. Open groups retain their content in memory.
+
+```rust
+fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<()> {
+    let mut drawing = doc.start_page(200., 120.)?;
+    for x in [20., 80.] {
+        drawing.content().rect(x, 20., 100., 80.).fill_nonzero();
+    }
+    let group = drawing.finish_as_group(yuba::GroupOptions::default())?;
+    let mut page = doc.start_page(200., 120.)?;
+    page.with_transparency(yuba::Transparency::opacity(0.5), |p| p.draw_group(&group))?;
+    page.finish()
+}
+```
+
+Call `Transparency::mask` with a group and either `MaskType::Alpha` or `MaskType::Luminosity`. Luminosity masks require an isolated group with an explicit color space. Isolated groups default to DeviceRGB.
+
+## Color management
+
+Call `doc.use_srgb()?` before drawing or registering images to use built-in ICC profiles for RGB and gray. Pages, forms and patterns share profiles. Alpha stays outside color conversion.
+
+Register custom Gray, RGB or CMYK profiles with `let id = doc.register_icc_profile(&bytes)?;`. Yuba checks header and tag bounds and rejects duplicate signatures and partial overlaps. Tags may share identical data ranges. Verify color transform accuracy with the profile provider. Release the buffer after registration.
+
+Assigning a profile leaves pixel values unchanged. Labeling Adobe RGB data as sRGB can change its appearance. For sRGB delivery, convert the pixels before registration and assign the destination profile. Output intents also leave pixel values unchanged.
+
+To mix profiles on a page, use `page.set_fill_icc(id, color)?` for fills and `page.set_stroke_icc(id, color)?` for strokes. For `color`, supply a matching `yuba::paint::Color`. Then draw with commands such as `page.content().rect(10., 10., 40., 20.).fill_nonzero();`. Settings persist until you change the color or restore a saved graphics state.
+
+- `doc.set_default_profile(id)?` sets the default for the corresponding color space.
+- For individual images, pass `ImageOptions { profile: Some(id), interpolate: true }` to `register_pixels_with_options` or `register_image_with_options`. Match the profile to the color components excluding alpha. Pixel values are preserved.
+- Set rendering intent with `page.set_rendering_intent(yuba::RenderingIntent::RelativeColorimetric)`. Alternatives include `AbsoluteColorimetric`, `Perceptual` and `Saturation`. The viewer or print system performs ICC conversion.
+- Specify the print or display target with `doc.set_output_intent(id, subtype, identifier, info)?`. Output intent alone does not declare PDF/A or PDF/X conformance.
+
+## Spot colors
+
+Register a print ink name and display fallback with `let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), yuba::paint::Color::Rgb(255, 0, 0))?;`. Use one fallback per name across the document. Set default ICC profiles first if applicable.
+
+Use `page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` for a 50% tint. Use `stroke_spot` for strokes and `set_fill_spot` or `set_stroke_spot` for current colors, including text. Tints range from 0 to 1. `Colorant::All` marks every plate and `Colorant::None` deposits no ink.

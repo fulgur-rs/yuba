@@ -14,7 +14,27 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-See [Development and testing](README.md#development-and-testing) for PDF checks that require external tools and fonts.
+### External PDF checks
+
+Generate a sample PDF and check it with qpdf.
+
+```sh
+cargo run --example shapes > shapes.pdf
+qpdf --check shapes.pdf
+```
+
+Run `cargo test --all-features -- --include-ignored` for the full suite. Some tests need additional tools or fonts.
+
+| Tests | Requirements |
+| --- | --- |
+| Japanese text | NotoSansCJK-Regular.ttc (override with `YUBA_TEST_FONT`), pdftotext, pdfinfo and qpdf |
+| Multilingual text | Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`) |
+| CMYK | Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK` |
+| Transparency, gradients and tiles | pdftoppm and Ghostscript |
+| Spot tints | Ghostscript's tiffsep and ImageMagick |
+| PDF/A and PDF/UA | [veraPDF](docs/accessibility.md#using-verapdf) (override with `VERAPDF`) |
+
+Verification also uses flpdf. See [benchmark setup and results](docs/performance.md) (Japanese).
 
 ## Pull requests
 

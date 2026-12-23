@@ -1,0 +1,72 @@
+# Document structure and navigation
+
+[All guides](../README.md#guides) · [Metadata](#metadata) · [Named destinations and links](#named-destinations-and-links) · [Bookmarks](#bookmarks) · [Attachments](#attachments) · [Importing PDF pages](#importing-pdf-pages)
+
+## Metadata
+
+`Document::start_label_range` applies labels starting on the next page. Call `doc.start_label_range(yuba::PageLabel { style: Some(yuba::NumberingStyle::LowerRoman), ..Default::default() })?;` before the front matter and `doc.start_label_range(Default::default())?;` before the main text to restart at Arabic numeral 1. Yuba writes the label index in batches of 32.
+
+`Document::set_viewer_preferences` controls page layout, initial panel, spread direction, title display and window settings. Two-page views and the layers panel require PDF 1.5 or later. The attachments panel requires PDF 1.6 or later.
+
+`finish_with_metadata` uses the final page count and writes the information dictionary and optional XMP directly at the end. PDF 2.0 stores title and author only in XMP. Call `doc.enable_content_ids()?` immediately after document creation to compute unspecified XMP identifiers incrementally from emitted objects and metadata. Missing date components default to January, the first day of the month and midnight UTC.
+
+Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
+
+For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 * 1024))`. Before generating XML, Yuba counts namespace declarations, opening and closing tags, escaped values and descriptions. Standard properties are excluded. Only descriptions count for PDF/A extension schemas. There is no user limit by default. Existing exhaustive `Metadata` literals need `xmp_schemas: &[]` or `..Default::default()`.
+
+## Named destinations and links
+
+Create a forward link with `page.link(rect, yuba::LinkTarget::Named("Chapter 2"), Some("Go to Chapter 2"), None)?` and call `page.destination("Chapter 2", yuba::Destination::Fit)?` on a later page. Duplicate destinations fail at registration and unresolved destinations fail at finalization. `LinkTarget::Uri` supports HTTP, HTTPS and mailto. Pass a link structure element as the final argument to associate the annotation. Attachments and named destinations share a `Names` dictionary.
+
+## Bookmarks
+
+Get a completed page reference with `let id = page.finish_with(|_| {})?;` and add bookmarks in reading order with `doc.bookmark(1, "Chapter 1", false, id, yuba::Destination::Fit)?;`. The parent is the most recent preceding bookmark with a smaller level. Pass `true` as the third argument to collapse children. Yuba retains only unfinished branches and emits completed items incrementally. Use references from the same document. Yuba manages the catalog's `Outlines` entry when bookmarks are present.
+
+Add a bookmark before writing its target with `doc.bookmark_named(1, "Chapter 2", false, "chapter-2")?;`. Call `page.destination("chapter-2", yuba::Destination::Fit)?;` on a later page. Bookmarks targeting the same name share a destination array. Use `doc.named_destination_ref("chapter-2")?` to reference that array through the low-level API.
+
+## Attachments
+
+`doc.attach(yuba::Attachment::new("data.csv"), csv_bytes)?` borrows the bytes and embeds the file immediately. Use unique filenames without path separators and PDF 1.7 or later for Japanese names. Set compression, MIME type, description and modification time as needed. Setting `relationship` also registers a document-associated file. For associated files in PDF 1.7, target PDF/A-3. Leave the catalog's `Names` and `AF` entries to Yuba when using attachments.
+
+For large attachments, call `doc.attach_reader(yuba::Attachment::new("input.bin"), reader)?`. The `reader` can be a file or pipe implementing `std::io::Read`. Yuba embeds data as it reads and finalizes the original size and encoded length at EOF. Compression and ASCII85 operate in chunks. Each length is limited to 2,147,483,647 bytes. Discard output on read or write failure.
+
+```sh
+cargo run --release --example attach -- --compress < input.bin > report.pdf
+```
+
+## Importing PDF pages
+
+Enable `pdf` to import page graphics from trusted, unencrypted PDFs.
+The [import example](../examples/import.rs) writes a thumbnail of the first page followed by all original pages to stdout.
+
+```sh
+cargo run --features pdf --example import -- input.pdf > output.pdf
+```
+
+### Appending and drawing pages
+
+Call `Document::pdf_source` with a parsed `yuba::import::lopdf::Document`.
+Pages are zero-based. Reuse the same `Source` to share indirectly referenced fonts and images.
+`append_pdf_page` preserves page boxes and rotation.
+With `append_pdf_page_with`, use `import::AppendOptions` to override rotation, add a background form or defer annotations.
+For a deferred background, call `Document::reserve_form` and pass the reservation and a unique XObject name to `underlay`.
+Write the page without decompressing its original content streams, then complete the background with `Page::finish_deferred_form`.
+For a background from another PDF, pass the reservation to `Document::finish_imported_form`. Previously imported pages from the same `Source` reuse their forms.
+Avoid cyclic references between forms.
+With `defer_annotations` enabled, finalize the returned list with `Document::finish_annotations`.
+`import_page` returns a reusable form respecting the visible area and rotation.
+`Page::draw_pdf_page` scales each axis independently to fit the rectangle.
+Once imported, the form remains usable after you release the source PDF.
+
+### Input handling and limits
+
+Output streams incrementally. With `pdf_source`, keep the parsed input in memory during import.
+Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
+It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
+It disables automatic repair and rejects encrypted input.
+With this feature enabled, `Source` is single-threaded for both input types.
+Combining multiple content streams into a form requires extra memory for page decompression.
+`import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
+These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
+When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85 or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
+Import skips annotations, bookmarks and document tags. It does not sanitize unsafe content.

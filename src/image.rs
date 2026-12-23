@@ -734,7 +734,7 @@ impl<W: Write> Document<W> {
             None
         } else {
             match encoded {
-                Some(ImageFormat::WebP) => webp_profile(data)?.map(Cow::Borrowed),
+                Some(ImageFormat::WebP) => webp_chunk(data, b"ICCP")?.map(Cow::Borrowed),
                 Some(ImageFormat::Png) if png_source::declares_profile(data) => Some(Cow::Owned(
                     decoder
                         .icc_profile()
@@ -783,7 +783,7 @@ impl<W: Write> Document<W> {
 
 // Borrow WebP metadata from the input. Do not allocate a second buffer
 // based on a RIFF chunk length before checking that it fits the file.
-fn webp_profile(data: &[u8]) -> Result<Option<&[u8]>> {
+fn webp_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>> {
     let bad = || invalid("invalid WebP chunk");
     let size = u32::from_le_bytes(
         *data
@@ -793,13 +793,35 @@ fn webp_profile(data: &[u8]) -> Result<Option<&[u8]>> {
     ) as usize;
     let riff = data[8..].get(..size).ok_or_else(bad)?;
     let mut rest = riff.get(4..).ok_or_else(bad)?;
-    while let Some(header) = rest.first_chunk::<8>() {
+    let mut found = None;
+    while !rest.is_empty() {
+        let header = rest.first_chunk::<8>().ok_or_else(bad)?;
         let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         let payload = &rest[8..];
-        if &header[..4] == b"ICCP" {
-            return Ok(Some(payload.get(..n).ok_or_else(bad)?));
+        if &header[..4] == name {
+            if found.is_some() {
+                return Err(invalid("duplicate WebP metadata chunk"));
+            }
+            found = Some(payload.get(..n).ok_or_else(bad)?);
         }
         rest = payload.get(n.saturating_add(n % 2)..).ok_or_else(bad)?;
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// Read Exif orientation from a JPEG, PNG or WebP without decoding pixels.
+/// Returns `None` for absent or unreadable orientation, and an error for
+/// unsupported formats or malformed chunk framing. This does not validate
+/// the image data. Pass the result to [Page::draw_image_oriented] and swap
+/// width and height for quarter turns.
+pub fn image_orientation(data: &[u8]) -> Result<Option<crate::ImageOrientation>> {
+    if data.starts_with(&[0xff, 0xd8]) {
+        Ok(jpeg_metadata(data)?.orientation)
+    } else if let Some(chunks) = data.strip_prefix(b"\x89PNG\r\n\x1a\n") {
+        png_source::orientation(chunks)
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        Ok(webp_chunk(data, b"EXIF")?.and_then(exif_orientation))
+    } else {
+        Err(invalid("expected JPEG, PNG or WebP"))
+    }
 }

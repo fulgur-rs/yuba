@@ -1136,3 +1136,54 @@ fn jpeg_big_endian_orientation_requires_one_bounded_short() -> std::io::Result<(
     }
     Ok(())
 }
+
+#[test]
+fn image_orientation_reads_exif_without_decoding_pixels() -> std::io::Result<()> {
+    let tiff = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, body) in [
+        (b"IDAT", b"eXIf".as_slice()),
+        (b"eXIf", tiff),
+        (b"IEND", &[]),
+    ] {
+        png.extend((body.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend(name);
+        png.extend(body);
+        png.extend(crc32fast::hash(&png[start..]).to_be_bytes());
+    }
+    let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+    for (name, body) in [(b"ICCP", b"xEXIF".as_slice()), (b"EXIF", tiff)] {
+        webp.extend(name);
+        webp.extend((body.len() as u32).to_le_bytes());
+        webp.extend(body);
+        if body.len() % 2 != 0 {
+            webp.push(0);
+        }
+    }
+    let len = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&len.to_le_bytes());
+    let mut corrupt = png.clone();
+    corrupt[png.len() - 13] ^= 1;
+    assert!(yuba::image_orientation(&corrupt).is_err());
+    let mut duplicate = webp.clone();
+    duplicate.extend_from_slice(&webp[webp.len() - tiff.len() - 8..]);
+    let len = (duplicate.len() - 8) as u32;
+    duplicate[4..8].copy_from_slice(&len.to_le_bytes());
+    assert!(yuba::image_orientation(&duplicate).is_err());
+
+    for data in [png, webp] {
+        assert_eq!(
+            yuba::image_orientation(&data)?,
+            Some(yuba::ImageOrientation::Rotate90)
+        );
+        for n in 0..data.len() {
+            assert!(
+                yuba::image_orientation(&data[..n]).is_err(),
+                "truncated at {n}"
+            );
+        }
+    }
+    assert_eq!(yuba::image_orientation(INKS[0])?, None);
+    Ok(())
+}

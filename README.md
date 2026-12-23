@@ -201,7 +201,7 @@ JPEG、PNG、WebP に埋め込まれた ICC プロファイルを読み取り、
 
 8 ビットのグレーまたは YCbCr の JPEG はヘッダーと末尾マーカーを確認し、復号せずに埋め込みます。圧縮データ全体の検証は行いません。Adobe APP14 で CMYK または YCCK を指定した 8 ビット JPEG は、画像に CMYK プロファイルがあれば文書の RGB 既定値と併用できます。画像に RGB プロファイルを明示した場合や、画像のプロファイルがなく文書に RGB のみ設定した場合は RGB に復号します。この復号では ICC 色変換を行いません。
 
-`draw_image` は画像の保存時の向きで描画します。Exif に従うには `yuba::jpeg_metadata(&bytes)?.orientation` で向きを調べ、`page.draw_image_oriented` に渡します。回転・反転した後の矩形を指定してください。[JPEG を 1 枚ずつ読み込んで PDF にする例](examples/jpeg.rs) は、画像の原本を登録後に解放し、ページごとに標準出力へ書き出します。
+`draw_image` は画像の保存時の向きで描画します。JPEG・PNG・WebP の Exif に従うには `yuba::image_orientation(&bytes)?` で向きを調べ、`page.draw_image_oriented` に渡します。回転・反転した後の矩形を指定してください。[JPEG を 1 枚ずつ読み込んで PDF にする例](examples/jpeg.rs) は、画像の原本を登録後に解放し、ページごとに標準出力へ書き出します。
 
 `ImageLimits` の幅と高さは厳格に検査し、デコーダーのメモリ制限は実装が対応する範囲で適用します。再描画には登録時の ID を渡すと繰り返しの復号を省けます。
 

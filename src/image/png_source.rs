@@ -4,6 +4,32 @@ use crate::{Document, ImageLimits, writer::invalid};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io::{self, Cursor, Read, Result, Write};
 
+// eXIf can follow IDAT. Skip pixel data without inflating it.
+pub(super) fn orientation(mut rest: &[u8]) -> Result<Option<crate::ImageOrientation>> {
+    let bad = || invalid("invalid PNG metadata chunk");
+    let mut exif = None;
+    loop {
+        let header = rest.first_chunk::<8>().ok_or_else(bad)?;
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let (body, tail) = rest[8..].split_at_checked(size).ok_or_else(bad)?;
+        let (checksum, next) = tail.split_at_checked(4).ok_or_else(bad)?;
+        match &header[4..] {
+            b"eXIf" => {
+                let mut crc = flate2::Crc::new();
+                crc.update(b"eXIf");
+                crc.update(body);
+                if exif.is_some() || crc.sum().to_be_bytes() != checksum {
+                    return Err(bad());
+                }
+                exif = Some(body);
+            }
+            b"IEND" if body.is_empty() => return Ok(exif.and_then(super::exif_orientation)),
+            _ => {}
+        }
+        rest = next;
+    }
+}
+
 // The decoder treats undecodable and over-budget iCCP chunks as absent.
 // Detect the declaration separately so we never silently change color space.
 pub(super) fn declares_profile(data: &[u8]) -> bool {

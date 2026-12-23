@@ -36,6 +36,7 @@ impl IccProfileId {
 pub(crate) struct Profiles {
     entries: HashMap<IccProfileId, (Ref, bool)>,
     pub(crate) intent: Option<Ref>,
+    pub(crate) rgb_archive_intent: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -370,6 +371,9 @@ impl<W: Write> Document<W> {
             }
         })?;
         self.profiles.intent = Some(id);
+        self.profiles.rgb_archive_intent = profile.channels() == 3
+            && (subtype == OutputIntentSubtype::PDFA
+                || subtype == OutputIntentSubtype::Custom(Name(b"GTS_PDFA1")));
         Ok(())
     }
 }

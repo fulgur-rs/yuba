@@ -611,6 +611,10 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let version = self.version();
         let pages = self.pages;
         let transparency = self.transparency_checks;
+        let link_without_rgb = self
+            .destinations
+            .first_colored_link
+            .filter(|_| !self.profiles.rgb_archive_intent);
         let files = self.files.associations();
         let mut ua_checks = self.ua_checks.take();
         if let Some(checks) = &mut ua_checks {
@@ -670,6 +674,19 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         }
         if let Some(profile @ (PdfA::A1a | PdfA::A1b)) = targets.archive {
             transparency.report(profile, &mut emit);
+            if let Some(site) = link_without_rgb {
+                emit(
+                    Diagnostic {
+                        profile: Profile::Archive(profile),
+                        rule: "yuba.link-color-intent".into(),
+                        message: format!(
+                            "PDF/A-1 requires an RGB output intent for annotation colors (first link {})",
+                            site.number()
+                        ),
+                    },
+                    site.into(),
+                );
+            }
         }
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;

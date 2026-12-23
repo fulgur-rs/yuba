@@ -129,6 +129,15 @@ mod external {
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
             let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            if matches!(archive, A1a | A1b) {
+                let rgb = doc.register_icc_profile(yuba::SRGB)?;
+                doc.set_output_intent(
+                    rgb,
+                    yuba::OutputIntentSubtype::PDFA,
+                    "sRGB IEC61966-2.1",
+                    Some("sRGB"),
+                )?;
+            }
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;
             let para = doc.tag(Some(&root), Tag::new(Role::P))?;
@@ -175,7 +184,8 @@ mod external {
                 page.end_mark()?;
                 if i == 0 {
                     page.link(
-                        yuba::PageBox::new(24., 126., 144., 145.),
+                        yuba::LinkArea::from(yuba::PageBox::new(24., 126., 144., 145.))
+                            .with_border(1., yuba::paint::Color::Rgb(0, 60, 180)),
                         yuba::LinkTarget::Named("鶴"),
                         Some(line),
                         Some(&link),
@@ -1135,8 +1145,13 @@ fn ua_links(verifier: impl Verifier, wrong_owner: bool, missing_text: bool) -> V
         None,
     )
     .unwrap();
-    page.link(rect, LinkTarget::Named("next"), text, &mut owner)
-        .unwrap();
+    page.link(
+        yuba::LinkArea::from(rect).with_border(1., yuba::paint::Color::Gray(0)),
+        LinkTarget::Named("next"),
+        text,
+        &mut owner,
+    )
+    .unwrap();
     page.finish().unwrap();
     let mut page = doc.start_page(100., 100.).unwrap();
     page.destination("next", yuba::Destination::Fit).unwrap();
@@ -2642,6 +2657,79 @@ fn mixed_writing_diagnostics_identify_the_font_that_introduced_the_issue() -> io
             if second == WritingMode::Vertical {
                 assert!(issue.message.starts_with(&format!("V{id} ")), "{issue:?}");
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pdfa1_colored_link_checks_the_final_intent() -> io::Result<()> {
+    use yuba::{LinkArea, LinkTarget, OutputIntentSubtype, PageBox, paint::Color};
+    for (archive, intent, width, rejected) in [
+        (PdfA::A1b, None, 1., true),
+        (PdfA::A1b, None, 0., false),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFX, yuba::SRGB)),
+            1.,
+            true,
+        ),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFA, yuba::SGRAY)),
+            1.,
+            true,
+        ),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFA, yuba::SRGB)),
+            1.,
+            false,
+        ),
+        (PdfA::A2b, None, 1., false),
+    ] {
+        let targets = Targets {
+            archive: Some(archive),
+            ua1: false,
+        };
+        let mut doc = Document::new_checked(Vec::new(), targets, Accept(io::sink()))?;
+        let area =
+            LinkArea::from(PageBox::new(10., 10., 50., 30.)).with_border(width, Color::Gray(0));
+        let mut page = doc.start_page(100., 100.)?;
+        let mut list = page.defer_annotations()?;
+        page.finish()?;
+        doc.flush()?;
+        doc.set_source(SourceId::new(1));
+        let first = doc.deferred_link(&mut list, None, area, None, None, |a| {
+            a.pair(pdf_writer::Name(b"Dest"), pdf_writer::TextStr("next"));
+        })?;
+        doc.finish_annotations(list)?;
+        doc.set_source(SourceId::new(2));
+        let mut page = doc.start_page(100., 100.)?;
+        page.destination("next", yuba::Destination::Fit)?;
+        page.link(area, LinkTarget::Named("next"), None, None)?;
+        page.finish()?;
+        if let Some((kind, bytes)) = intent {
+            let profile = doc.register_icc_profile(bytes)?;
+            doc.set_output_intent(profile, kind, "Custom", None)?;
+        }
+        let mut sites = Vec::new();
+        let (pdf, issues) = doc.finish_checked_with_locations(
+            &Metadata::default(),
+            Mode::Report,
+            |_| {},
+            |d, site| {
+                if d.rule == "yuba.link-color-intent" {
+                    sites.push(site);
+                }
+            },
+        )?;
+        assert_eq!(issues.len(), usize::from(rejected), "{issues:?}");
+        assert_eq!(sites.len(), issues.len());
+        if rejected {
+            assert_eq!(sites[0].object, Some(first));
+            assert_eq!(sites[0].source, SourceId::new(1));
+            assert!(!String::from_utf8_lossy(&pdf).contains("pdfaid:part"));
         }
     }
     Ok(())

@@ -656,6 +656,9 @@ impl<W: Write> Document<W> {
         }
         tree.checks.observe(id, &tag);
         if let Some(checks) = &mut self.ua_checks {
+            if let Some(value) = &tag.language {
+                checks.tag_language(id, value);
+            }
             if tag.role != Role::Link
                 && let Some(link) = reserved.as_ref().and_then(|slot| slot.visible_link)
             {

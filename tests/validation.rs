@@ -1791,3 +1791,77 @@ fn external_ua_headers() {
         );
     }
 }
+
+fn language_candidate(verifier: impl Verifier, catalog: &str, element: &str) -> Vec<Diagnostic> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    for i in 0..3 {
+        let mut tag = Tag::new(Role::P);
+        tag.language = Some(element.to_owned());
+        let id = page.tag(&root, tag).unwrap();
+        page.begin_tag(&id).unwrap();
+        page.content()
+            .rect(10., 10. + i as f32 * 10., 20., 4.)
+            .fill_nonzero();
+        page.end_mark().unwrap();
+        page.close_tag(&id).unwrap();
+    }
+    page.finish().unwrap();
+    let meta = Metadata {
+        title: Some("Report"),
+        language: Some(catalog),
+        ..Default::default()
+    };
+    let (pdf, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&pdf).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    issues
+}
+
+#[test]
+fn ua_language_syntax_survives_tag_close() {
+    for lang in ["ja", "es-419", "zh-Hant-TW", "x-abcdefgh", "i-klingon"] {
+        assert!(language_candidate(Accept(io::sink()), lang, lang).is_empty());
+    }
+    for lang in [
+        "en_US",
+        "en--US",
+        "en-",
+        "-en",
+        "9en",
+        "日本語",
+        "en-123456789",
+        "abcdefghi",
+        " en",
+    ] {
+        let issues = language_candidate(Accept(io::sink()), lang, lang);
+        assert_eq!(issues.len(), 2, "{lang}: {issues:?}");
+        assert_eq!(issues[0].rule, "yuba.language");
+        assert_eq!(issues[1].rule, "yuba.tag-language");
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_language_syntax() {
+    for (catalog, element, rule) in [
+        ("ja", "es-419", None),
+        ("ja_JP", "en", Some("yuba.language")),
+        ("en", "zh--Hans", Some("yuba.tag-language")),
+    ] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = language_candidate(verifier, catalog, element);
+        if let Some(rule) = rule {
+            assert!(issues.iter().any(|d| d.rule == "7.2-29"), "{issues:?}");
+            assert_eq!(issues.last().unwrap().rule, rule);
+        } else {
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+}

@@ -14,6 +14,7 @@ mod siblings;
 mod tables;
 #[derive(Default)]
 pub(crate) struct UaChecks {
+    invalid_language: Option<Ref>,
     pub headings: headings::Headings,
     pub siblings: siblings::Siblings,
     pub tables: tables::Tables,
@@ -21,8 +22,31 @@ pub(crate) struct UaChecks {
     pub link_contents: Option<Ref>,
 }
 
+// PDF/UA-1 §7.2, RFC 3066 §2.1. Check syntax only, not the registry.
+fn language_syntax(value: &str) -> bool {
+    value.split('-').enumerate().all(|(i, part)| {
+        (1..=8).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+    })
+}
+
 impl UaChecks {
+    pub(crate) fn tag_language(&mut self, id: Ref, value: &str) {
+        if self.invalid_language.is_none() && !language_syntax(value) {
+            self.invalid_language = Some(id);
+        }
+    }
+
     fn report(self, diagnostics: &mut Vec<Diagnostic>) {
+        if let Some(id) = self.invalid_language {
+            diagnostics.push(Diagnostic {
+                profile: Profile::Ua1,
+                rule: "yuba.tag-language".into(),
+                message: format!("invalid language tag on structure element {}", id.get()),
+            });
+        }
         self.headings.report(diagnostics);
         self.siblings.report(diagnostics);
         self.tables.report(diagnostics);
@@ -238,9 +262,11 @@ impl Targets {
                     report("yuba.title", "missing document title in XMP");
                 }
                 // Yuba emits the XMP title and description with xml:lang=x-default.
-                if (metadata.title.is_some() || metadata.description.is_some())
-                    && metadata.language.is_none_or(|lang| lang.trim().is_empty())
-                {
+                if let Some(value) = metadata.language {
+                    if !language_syntax(value) {
+                        report("yuba.language", "invalid document language tag");
+                    }
+                } else if metadata.title.is_some() || metadata.description.is_some() {
                     report(
                         "yuba.language",
                         "default XMP text requires a document language",
@@ -422,7 +448,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Validate the exact candidate. Validator I/O errors abort both modes.
     /// Diagnostics from the verifier come first. Yuba also checks its structure
     /// tree for tagged profiles. UA-1 checks include the title, language of
-    /// default XMP text, title display and the first Figure and Formula missing
+    /// default XMP text, catalog and structure language tag syntax,
+    /// title display and the first Figure and Formula missing
     /// alternative text or replacement text. The first invalid parent-child
     /// relationship in each of lists, tables and tables of contents is reported.
     /// UA-1 checks heading levels in structure order, mixed H and H1–H6

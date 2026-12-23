@@ -865,3 +865,71 @@ fn default_composite_depth_keeps_innermost_layer() -> Test {
     page.finish()?;
     common::check_pixels(doc.finish()?, 100, 100, &[(10, 50, [0; 3])], 3)
 }
+
+fn color_line(kind: u8, coords: &[u16], extend: u8, stops: &[[u16; 3]]) -> Arc<Vec<u8>> {
+    let mut paint = vec![10, 0, 0, 6, 0, 3, kind, 0, 0, (4 + coords.len() * 2) as u8];
+    paint.extend(words(coords));
+    paint.push(extend);
+    paint.extend(words(&[stops.len() as u16]));
+    for stop in stops {
+        paint.extend(words(stop));
+    }
+    layered(&paint)
+}
+
+fn line_pixels(data: Arc<Vec<u8>>, probes: &[(usize, usize, [u8; 3])]) -> Test {
+    yuba::check_colr_v1(&data, 0, 0, [1], None)?;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(doc.finish()?, 100, 100, probes, 10)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn coincident_color_line_preserves_first_and_last() -> Test {
+    let stops = [[0x2000, 0, 0x4000], [0x2000, 1, 0], [0x2000, 1, 0x2000]];
+    for (kind, coords, points) in [
+        (4, &[400, 0, 700, 0, 400, 1000][..], [(45, 50), (65, 50)]),
+        (6, &[550, 500, 0, 550, 500, 400][..], [(55, 40), (55, 80)]),
+        (8, &[550, 500, 0xc000, 0x4000][..], [(55, 20), (55, 80)]),
+    ] {
+        for extend in 0..=2 {
+            let expected = if extend == 0 {
+                [[255, 0, 0], [127, 127, 255]]
+            } else {
+                [[255; 3]; 2]
+            };
+            let probes =
+                std::array::from_fn::<_, 2, _>(|i| (points[i].0, points[i].1, expected[i]));
+            line_pixels(color_line(kind, coords, extend, &stops), &probes)?;
+        }
+    }
+    line_pixels(
+        color_line(4, &[400, 0, 700, 0, 400, 1000], 0, &stops[2..]),
+        &[(45, 50, [127, 127, 255]), (65, 50, [127, 127, 255])],
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn padded_sweep_samples_only_one_turn() -> Test {
+    let stops = [[0, 0, 0x4000], [0x4000, 1, 0x4000]];
+    // -90 to 450 degrees. At 90 and 270 degrees the color line is
+    // one third and two thirds through the transition, respectively.
+    for (angles, top, bottom) in [
+        ([0xa000, 0x6000], [213, 0, 156], [156, 0, 213]),
+        ([0x6000, 0xa000], [156, 0, 213], [213, 0, 156]),
+        ([0xa000, 0xb000], [0, 0, 255], [0, 0, 255]),
+        ([0x5000, 0x6000], [255, 0, 0], [255, 0, 0]),
+        ([0, 0], [255, 0, 0], [0, 0, 255]),
+    ] {
+        line_pixels(
+            color_line(8, &[550, 500, angles[0], angles[1]], 0, &stops),
+            &[(55, 20, top), (55, 80, bottom)],
+        )?;
+    }
+    Ok(())
+}

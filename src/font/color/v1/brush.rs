@@ -1,4 +1,5 @@
 use super::*;
+mod line;
 use crate::{Gradient, GradientSpread, paint::Color};
 use read_fonts::tables::colr::{ColorLine, Extend, VarColorLine};
 
@@ -210,24 +211,18 @@ pub(super) fn resolve<'a>(
     if stops.iter().all(|s| s.alpha == 0.) {
         return Ok(None);
     }
-    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-    let lo = stops[0].offset;
-    let hi = stops.last().unwrap().offset;
-    if lo == hi {
-        return Err(unsupported("unsupported constant COLR color line"));
-    }
-    for stop in &mut stops {
-        stop.offset = (stop.offset - lo) / (hi - lo);
-    }
+    let mut period = None;
+    let Some(range) = line::prepare(&mut stops, spread, angles, left)? else {
+        return Ok(None);
+    };
     let remap = |coords: &mut [f32]| {
         let (start, end) = coords.split_at_mut(coords.len() / 2);
         for (x, y) in start.iter_mut().zip(end) {
             let delta = *y - *x;
-            *y = *x + hi * delta;
-            *x += lo * delta;
+            *y = *x + range.end * delta;
+            *x += range.start * delta;
         }
     };
-    let mut period = None;
     match &mut shape {
         Gradient::Linear(v) => remap(v),
         Gradient::Radial(v) => {
@@ -239,49 +234,20 @@ pub(super) fn resolve<'a>(
                 positive_radii(v, spread, &mut stops)?;
             }
         }
-        Gradient::Sweep(_) => {
-            // OpenType stores half-turns biased by -1. PDF samples one turn.
-            let mut arc = angles.unwrap().map(|v| (v + 1.) * 0.5);
-            remap(&mut arc);
-            if arc[0] > arc[1] {
-                arc.reverse();
-                stops.reverse();
-                for stop in &mut stops {
-                    stop.offset = 1. - stop.offset;
-                }
-            }
-            if spread == GradientSpread::Pad {
-                if arc[0] < 0. || arc[1] > 1. {
-                    return Err(unsupported("unsupported COLR sweep outside one turn"));
-                }
-                for stop in &mut stops {
-                    stop.offset = arc[0] + stop.offset * (arc[1] - arc[0]);
-                }
-                *left = left
-                    .checked_sub(usize::from(arc[0] > 0.) + usize::from(arc[1] < 1.))
-                    .ok_or_else(|| invalid("COLR padding exceeds stop budget"))?;
-                if arc[0] > 0. {
-                    stops.insert(
-                        0,
-                        Stop {
-                            offset: 0.,
-                            ..stops[0]
-                        },
-                    );
-                }
-                if arc[1] < 1. {
-                    stops.push(Stop {
-                        offset: 1.,
-                        ..*stops.last().unwrap()
-                    });
-                }
-            } else if arc[0] == arc[1] {
-                return Ok(None);
-            } else {
-                period = Some(arc[0]..arc[1]);
-            }
-        }
+        Gradient::Sweep(_) if spread != GradientSpread::Pad => period = Some(range),
+        Gradient::Sweep(_) => {}
     }
+    // Keep the colors immediately before and after each hard edge.
+    // Intervening stops at exactly the same position are invisible.
+    let mut n = 0;
+    for i in 0..stops.len() {
+        if n >= 2 && stops[n - 2].offset == stops[i].offset {
+            n -= 1;
+        }
+        stops[n] = stops[i];
+        n += 1;
+    }
+    stops.truncate(n);
     let alpha = if stops.iter().all(|s| s.alpha == stops[0].alpha) {
         Opacity::Uniform(stops[0].alpha)
     } else {
@@ -501,15 +467,7 @@ fn normalize_radii(v: &mut [f32; 6], spread: GradientSpread, stops: &mut Vec<Sto
     let a = stops[i - 1];
     let b = stops[i];
     let t = ((apex - f64::from(a.offset)) / f64::from(b.offset - a.offset)) as f32;
-    let (p, q) = ((1. - t) * a.alpha, t * b.alpha);
-    let alpha = p + q;
-    let rgb = if alpha == 0. {
-        if dr < 0. { a.rgb } else { b.rgb }
-    } else {
-        let from = decode(a.rgb);
-        let to = decode(b.rgb);
-        encode(std::array::from_fn(|k| (from[k] * p + to[k] * q) / alpha))
-    };
+    let Stop { rgb, alpha, .. } = line::mix(a, b, t, 0.);
     if dr < 0. {
         stops.truncate(i + 1);
         for stop in &mut stops[..i] {

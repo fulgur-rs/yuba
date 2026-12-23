@@ -509,6 +509,22 @@ fn charge_replays(start: usize, left: usize, extra_visits: usize) -> Result<usiz
         .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))
 }
 
+// A renderer may fall back for unsupported paints. Validate the rest
+// of the graph before allowing that, including all sibling operands.
+// Only applied to brush resolution and preflight, never writer errors.
+fn defer_unsupported<T: Default>(
+    result: Result<T>,
+    pending: &mut Option<std::io::Error>,
+) -> Result<T> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            pending.get_or_insert(e);
+            Ok(T::default())
+        }
+        other => other,
+    }
+}
+
 fn walk<'a>(
     colr: &mut Instance<'a>,
     palette: &mut Palette<'a>,
@@ -521,6 +537,7 @@ fn walk<'a>(
     limits: ColrLimits,
     mut emit: impl FnMut(Event<'a>, Rect) -> Result<()>,
 ) -> Result<Rect> {
+    let mut pending = None;
     let explicit = clip.is_some();
     let mut bounds = clip.unwrap_or(outlines);
     let mut stack = vec![Step::Visit(root, Transform::default())];
@@ -750,7 +767,10 @@ fn walk<'a>(
                     left = left
                         .checked_sub(1)
                         .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
-                    if let Some(brush) = brush::resolve(child, colr, palette, &mut left)? {
+                    if let Some(brush) = defer_unsupported(
+                        brush::resolve(child, colr, palette, &mut left),
+                        &mut pending,
+                    )? {
                         send(Event::Layer(key, t, brush))?;
                     }
                 } else {
@@ -769,11 +789,16 @@ fn walk<'a>(
                 }
             }
             leaf if is_brush(&leaf) => {
-                if let Some(brush) = brush::resolve(leaf, colr, palette, &mut left)? {
+                if let Some(brush) =
+                    defer_unsupported(brush::resolve(leaf, colr, palette, &mut left), &mut pending)?
+                {
                     if discarded != 0 {
                         continue;
                     }
-                    let area = clip.ok_or_else(|| unsupported("unbounded COLR brush"))?;
+                    let Some(area) = clip else {
+                        pending.get_or_insert_with(|| unsupported("unbounded COLR brush"));
+                        continue;
+                    };
                     let inverse = t
                         .invert()
                         .ok_or_else(|| invalid("singular COLR brush transform"))?;
@@ -791,7 +816,7 @@ fn walk<'a>(
         }
     }
 
-    Ok(bounds)
+    pending.map_or(Ok(bounds), Err)
 }
 
 /// Check the COLR v1 paints used by a run before committing a page to a
@@ -879,6 +904,7 @@ impl ColrLimits {
             };
             colr.remaining = self.max_variation_work;
             let clip = clip_box(&mut colr, gid)?;
+            let mut pending = None;
             let bounds = walk(
                 &mut colr,
                 &mut palette,
@@ -889,13 +915,19 @@ impl ColrLimits {
                     clip,
                 },
                 self,
-                |event, _| match event {
-                    Event::Fill(_, area, brush) => brush.check(area),
-                    Event::Layer(_, _, brush) => brush.check(outlines),
-                    _ => Ok(()),
+                |event, _| {
+                    defer_unsupported(
+                        match event {
+                            Event::Fill(_, area, brush) => brush.check(area),
+                            Event::Layer(_, _, brush) => brush.check(outlines),
+                            _ => Ok(()),
+                        },
+                        &mut pending,
+                    )
                 },
             )?;
-            crate::PageSettings::new(bounds).validate()
+            crate::PageSettings::new(bounds).validate()?;
+            pending.map_or(Ok(()), Err)
         };
         for gid in glyphs {
             if seen.insert(gid)

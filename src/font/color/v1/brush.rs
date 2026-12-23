@@ -57,7 +57,7 @@ pub(super) fn resolve<'a>(
     left: &mut usize,
 ) -> Result<Option<Brush<'a>>> {
     let mut angles = None;
-    let (mut shape, line) = match paint {
+    let (shape, line) = match paint {
         Paint::VarSolid(s) => {
             let [delta] = colr.deltas(s.var_index_base())?;
             let c = palette.color(s.palette_index())?;
@@ -72,11 +72,11 @@ pub(super) fn resolve<'a>(
         Paint::SweepGradient(g) => {
             angles = Some([g.start_angle().to_f32(), g.end_angle().to_f32()]);
             (
-                Gradient::Sweep([
+                Some(Gradient::Sweep([
                     g.center_x().to_i16().into(),
                     g.center_y().to_i16().into(),
                     0.,
-                ]),
+                ])),
                 Line::Static(g.color_line().map_err(bad)?),
             )
         }
@@ -87,68 +87,64 @@ pub(super) fn resolve<'a>(
                 g.end_angle().apply_float_delta(end),
             ]);
             (
-                Gradient::Sweep([
+                Some(Gradient::Sweep([
                     g.center_x().apply_float_delta(x),
                     g.center_y().apply_float_delta(y),
                     0.,
-                ]),
+                ])),
                 Line::Variable(g.color_line().map_err(bad)?),
             )
         }
         Paint::LinearGradient(g) => {
-            let Some(shape) = linear(
+            let shape = linear(
                 [g.x0(), g.y0(), g.x1(), g.y1(), g.x2(), g.y2()].map(|v| f32::from(v.to_i16())),
-            ) else {
-                return Ok(None);
-            };
+            );
             (shape, Line::Static(g.color_line().map_err(bad)?))
         }
         Paint::VarLinearGradient(g) => {
             let [a, b, c, d, e, f] = colr.deltas(g.var_index_base())?;
-            let Some(shape) = linear([
+            let shape = linear([
                 g.x0().apply_float_delta(a),
                 g.y0().apply_float_delta(b),
                 g.x1().apply_float_delta(c),
                 g.y1().apply_float_delta(d),
                 g.x2().apply_float_delta(e),
                 g.y2().apply_float_delta(f),
-            ]) else {
-                return Ok(None);
-            };
+            ]);
             (shape, Line::Variable(g.color_line().map_err(bad)?))
         }
         Paint::RadialGradient(g) => (
-            Gradient::Radial([
+            Some(Gradient::Radial([
                 g.x0().to_i16().into(),
                 g.y0().to_i16().into(),
                 g.radius0().to_u16().into(),
                 g.x1().to_i16().into(),
                 g.y1().to_i16().into(),
                 g.radius1().to_u16().into(),
-            ]),
+            ])),
             Line::Static(g.color_line().map_err(bad)?),
         ),
         Paint::VarRadialGradient(g) => {
             let [a, b, c, d, e, f] = colr.deltas(g.var_index_base())?;
             (
-                Gradient::Radial([
+                Some(Gradient::Radial([
                     g.x0().apply_float_delta(a),
                     g.y0().apply_float_delta(b),
                     g.radius0().apply_float_delta(c),
                     g.x1().apply_float_delta(d),
                     g.y1().apply_float_delta(e),
                     g.radius1().apply_float_delta(f),
-                ]),
+                ])),
                 Line::Variable(g.color_line().map_err(bad)?),
             )
         }
         _ => return Err(unsupported("unsupported COLR glyph brush")),
     };
-    if let Gradient::Radial(v) = shape
-        && (v[..3] == v[3..] || (v[2] <= 0. && v[2] == v[5]))
-    {
-        return Ok(None);
-    }
+    // Degenerate gradients paint nothing, but their color line and
+    // variation references still need validation and budget accounting.
+    let shape = shape.filter(
+        |shape| !matches!(shape, Gradient::Radial(v) if v[..3] == v[3..] || (v[2] <= 0. && v[2] == v[5])),
+    );
     let (extend, count) = match &line {
         Line::Static(l) => (l.extend(), l.num_stops()),
         Line::Variable(l) => (l.extend(), l.num_stops()),
@@ -163,10 +159,16 @@ pub(super) fn resolve<'a>(
     *left = left
         .checked_sub(count)
         .ok_or_else(|| invalid("COLR glyph exceeds stop budget"))?;
-    let mut stops = Vec::with_capacity(count);
+    let mut stops = Vec::with_capacity(if shape.is_some() { count } else { 0 });
+    let mut seen = 0;
     let mut push = |index, offset, alpha: f32| -> Result<()> {
+        let color = palette.color(index)?;
+        seen += 1;
+        if shape.is_none() {
+            return Ok(());
+        }
         let alpha = alpha.clamp(0., 1.);
-        let (rgb, opacity) = if let Some(c) = palette.color(index)? {
+        let (rgb, opacity) = if let Some(c) = color {
             ([c.red(), c.green(), c.blue()], f32::from(c.alpha()) / 255.)
         } else if alpha == 0. {
             ([0; 3], 0.)
@@ -202,9 +204,12 @@ pub(super) fn resolve<'a>(
             }
         }
     }
-    if stops.len() != count {
+    if seen != count {
         return Err(invalid("truncated COLR color line"));
     }
+    let Some(mut shape) = shape else {
+        return Ok(None);
+    };
     if stops.iter().all(|s| s.alpha == 0.) {
         return Ok(None);
     }

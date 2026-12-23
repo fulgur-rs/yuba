@@ -1404,15 +1404,15 @@ fn discarded_composites_leave_only_source_pixels() -> Test {
 fn xor_and_plus_use_premultiplied_channels() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let mut ids = vec![];
-    for alpha in [64, 32, 16] {
+    for (source, backdrop) in [(64, 64), (32, 32), (16, 16), (16, 48), (48, 16)] {
         for mode in [11, 12] {
             let mut p = composite(mode);
-            p[17] = alpha;
-            p[36] = alpha;
+            p[17] = source;
+            p[36] = backdrop;
             ids.push(doc.register_font(layered(&p), 0, &[])?);
         }
     }
-    let mut page = doc.start_page(360., 100.)?;
+    let mut page = doc.start_page(600., 100.)?;
     for (i, id) in ids.into_iter().enumerate() {
         page.draw_glyphs(
             id,
@@ -1428,7 +1428,7 @@ fn xor_and_plus_use_premultiplied_channels() -> Test {
     assert!(!String::from_utf8_lossy(&pdf).contains("/Subtype /Image"));
     common::check_pixels(
         pdf,
-        360,
+        600,
         100,
         &[
             (10, 50, [0, 0, 255]),
@@ -1440,6 +1440,11 @@ fn xor_and_plus_use_premultiplied_channels() -> Test {
             (205, 50, [128, 0, 128]),
             (265, 50, [207, 80, 128]),
             (325, 50, [191, 64, 128]),
+            // Swapping the two alphas exchanges Xor weights 1/16 and 9/16.
+            (385, 50, [239, 48, 64]),
+            (445, 50, [191, 0, 64]),
+            (505, 50, [112, 48, 191]),
+            (565, 50, [64, 0, 191]),
         ],
         4,
     )
@@ -1488,4 +1493,72 @@ fn arithmetic_composites_keep_inherited_foreground() -> Test {
         ],
         4,
     )
+}
+
+fn invalid_composite(paint: &[u8]) -> Test {
+    let data = layered(paint);
+    let check = yuba::check_colr_v1(&data, 0, 0, [1], None).unwrap_err();
+    assert_eq!(check.kind(), std::io::ErrorKind::InvalidData, "{check}");
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let error = page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err();
+    assert_eq!(error.kind(), check.kind(), "{error}");
+    Ok(())
+}
+
+#[test]
+fn composite_validation_checks_degenerate_color_lines() -> Test {
+    for (mode, cost) in [(11, 24), (12, 19)] {
+        for format in 4..=7 {
+            let mut p = composite(mode);
+            p.truncate(19);
+            let variable = format % 2 != 0;
+            let line = p.len() + 9;
+            p.extend([
+                10,
+                0,
+                0,
+                6,
+                0,
+                3,
+                format,
+                0,
+                0,
+                if variable { 20 } else { 16 },
+            ]);
+            p.extend([0; 12]);
+            if variable {
+                p.extend([255; 4]);
+            }
+            let index = p.len() + 6;
+            p.extend([0, 0, 1, 0, 0, 0, 1, 0x40, 0]);
+            if variable {
+                p.extend([255; 4]);
+            }
+            let data = layered(&p);
+            yuba::check_colr_v1(&data, 0, 0, [1], Some(cost))?;
+            let error = yuba::check_colr_v1(&data, 0, 0, [1], Some(cost - 1)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            p[index] = 9;
+            invalid_composite(&p)?;
+            p[index] = 1;
+            p[line] = 255;
+            invalid_composite(&p)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn composite_validation_prioritizes_invalid_siblings() -> Test {
+    for mode in [11, 12] {
+        let mut p = composite(mode);
+        p[7] = 14; // The unbounded backdrop is visited before the source.
+        let e = yuba::check_colr_v1(&layered(&p), 0, 0, [1], None).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+        p[13] = 255;
+        invalid_composite(&p)?;
+    }
+    Ok(())
 }

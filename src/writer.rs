@@ -2,7 +2,7 @@ use pdf_writer::{Chunk, Ref};
 use std::io::{self, Result, Write};
 
 const BATCH: usize = 128;
-const LIMIT: usize = 65536;
+pub(crate) const BATCH_BYTES: usize = 64 * 1024;
 const MAX_OFFSET: u64 = 9_999_999_999;
 // Classic xref offsets use at most 34 bits. Keeping the page marker here
 // avoids allocating a second index for navigation.
@@ -144,7 +144,7 @@ impl<W: Write> Writer<W> {
             return Err(invalid("object ID mismatch"));
         }
         self.failed = false;
-        if self.count >= BATCH || self.chunk.len() >= LIMIT {
+        if self.count >= BATCH || self.chunk.len() >= BATCH_BYTES {
             self.drain()?;
         }
         Ok(())
@@ -339,7 +339,7 @@ fn write_index(
     if offsets[1..].contains(&0) || pos > MAX_OFFSET {
         return Err(invalid("unresolved PDF object or xref overflow"));
     }
-    let mut out = io::BufWriter::with_capacity(LIMIT, out);
+    let mut out = io::BufWriter::with_capacity(BATCH_BYTES, out);
     write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
     for offset in &offsets[1..] {
         let offset = offset & !PAGE;

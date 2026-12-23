@@ -3,7 +3,7 @@ use crate::writer::{Writer, invalid};
 use pdf_writer::{Name, Stream};
 use std::{
     borrow::Cow,
-    io::{Result, Write},
+    io::{self, Read, Result, Write},
 };
 
 pub(crate) struct StreamData<'a>(Cow<'a, [u8]>);
@@ -29,20 +29,45 @@ impl StreamData<'_> {
     }
 
     pub fn filters(&self, stream: &mut Stream<'_>, inner: Option<Name<'_>>) {
-        let key = Name(b"Filter");
-        let ascii = Name(b"ASCII85Decode");
-        match (&self.0, inner) {
-            (Cow::Owned(_), Some(filter)) => {
-                stream.insert(key).array().items([ascii, filter]);
-            }
-            (Cow::Owned(_), None) => {
-                stream.pair(key, ascii);
-            }
-            (_, Some(filter)) => {
-                stream.pair(key, filter);
-            }
-            (_, None) => {}
+        filters(stream, matches!(self.0, Cow::Owned(_)), inner);
+    }
+}
+
+pub(crate) fn filters(dict: &mut pdf_writer::Dict<'_>, ascii: bool, inner: Option<Name<'_>>) {
+    let key = Name(b"Filter");
+    let outer = Name(b"ASCII85Decode");
+    match (ascii, inner) {
+        (true, Some(filter)) => {
+            dict.insert(key).array().items([outer, filter]);
         }
+        (true, None) => {
+            dict.pair(key, outer);
+        }
+        (false, Some(filter)) => {
+            dict.pair(key, filter);
+        }
+        (false, None) => {}
+    }
+}
+
+pub(crate) fn copy(
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+    ascii: bool,
+    compress: bool,
+) -> Result<()> {
+    let encode = |src: &mut dyn Read, out: &mut dyn Write| {
+        if ascii {
+            copy_ascii85(src, out)
+        } else {
+            io::copy(src, out).map(|_| ())
+        }
+    };
+    if compress {
+        let mut z = flate2::read::ZlibEncoder::new(input, flate2::Compression::fast());
+        encode(&mut z, out)
+    } else {
+        encode(input, out)
     }
 }
 
@@ -74,7 +99,7 @@ fn encode_groups(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()> {
+fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()> {
     // Only pad the final partial group, irrespective of read boundaries.
     const N: usize = 32 * 1024;
     let mut bytes = vec![0; N];

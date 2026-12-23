@@ -7,7 +7,7 @@ pub use pdf_writer::types::AssociationKind;
 use pdf_writer::{Date, Name, Ref, Str, TextStr, writers::Catalog};
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Result, Write},
+    io::{Read, Result, Write},
 };
 
 /// A single file name without path separators. Unicode requires PDF 1.7.
@@ -81,7 +81,7 @@ impl<W: Write> Document<W> {
     /// In PDF 1.7, associations are intended for PDF/A-3.
     pub fn attach(&mut self, file: Attachment<'_>, bytes: &[u8]) -> Result<Ref> {
         let size = i32::try_from(bytes.len()).map_err(|_| invalid("attachment too large"))?;
-        if bytes.len() >= 64 * 1024 {
+        if bytes.len() >= crate::writer::BATCH_BYTES {
             return self.attach_reader(file, bytes);
         }
         let key = self.attachment_key(file)?;
@@ -124,20 +124,11 @@ impl<W: Write> Document<W> {
                 if let Some(m) = file.mime_type {
                     dict.pair(Name(b"Subtype"), Name(m.as_bytes()));
                 }
-                let ascii85 = Name(b"ASCII85Decode");
-                let flate = Name(b"FlateDecode");
-                match (ascii, file.compress) {
-                    (true, true) => {
-                        dict.insert(Name(b"Filter")).array().items([ascii85, flate]);
-                    }
-                    (true, false) => {
-                        dict.pair(Name(b"Filter"), ascii85);
-                    }
-                    (false, true) => {
-                        dict.pair(Name(b"Filter"), flate);
-                    }
-                    _ => {}
-                }
+                crate::stream_data::filters(
+                    dict,
+                    ascii,
+                    file.compress.then_some(Name(b"FlateDecode")),
+                );
                 let mut params = dict.insert(Name(b"Params")).dict();
                 params.pair(Name(b"Size"), size);
                 if let Some(t) = file.modified {
@@ -147,20 +138,7 @@ impl<W: Write> Document<W> {
             |out| {
                 const LIMIT: u64 = i32::MAX as u64 + 1;
                 let mut input = input.take(LIMIT);
-                let copy = |src: &mut dyn Read, out: &mut dyn Write| -> Result<()> {
-                    if ascii {
-                        crate::stream_data::copy_ascii85(src, out)
-                    } else {
-                        io::copy(src, out).map(|_| ())
-                    }
-                };
-                if file.compress {
-                    let mut z =
-                        flate2::read::ZlibEncoder::new(&mut input, flate2::Compression::fast());
-                    copy(&mut z, out)?;
-                } else {
-                    copy(&mut input, out)?;
-                }
+                crate::stream_data::copy(&mut input, out, ascii, file.compress)?;
                 i32::try_from(LIMIT - input.limit()).map_err(|_| invalid("attachment too large"))
             },
         )?;

@@ -81,6 +81,7 @@ pub struct PageSettings {
     bleed: Option<Rect>,
     trim: Option<Rect>,
     art: Option<Rect>,
+    rotation: Option<i32>,
 }
 impl PageSettings {
     pub fn new(media: Rect) -> Self {
@@ -90,6 +91,7 @@ impl PageSettings {
             bleed: None,
             trim: None,
             art: None,
+            rotation: None,
         }
     }
     pub fn from_wh(width: f32, height: f32) -> Option<Self> {
@@ -118,7 +120,24 @@ impl PageSettings {
         self
     }
 
+    /// Clockwise display and print rotation in degrees. The page boxes and
+    /// drawing coordinate system stay unchanged. Only multiples of 90 are
+    /// accepted by [`Document::start_page_with`]. Pass `None` to omit Rotate.
+    #[must_use]
+    pub fn with_rotation(mut self, degrees: Option<i64>) -> Self {
+        self.rotation = degrees.map(|angle| angle.rem_euclid(360) as i32);
+        self
+    }
+
+    /// Clockwise degrees normalized to 0..360, or zero if unspecified.
+    pub fn rotation(&self) -> i32 {
+        self.rotation.unwrap_or(0)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.rotation() % 90 != 0 {
+            return Err(invalid("invalid PDF rotation"));
+        }
         for r in [Some(self.media), self.crop, self.bleed, self.trim, self.art]
             .into_iter()
             .flatten()
@@ -133,6 +152,9 @@ impl PageSettings {
     }
     pub(crate) fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
         page.media_box(self.media);
+        if let Some(angle) = self.rotation {
+            page.rotate(angle);
+        }
         if let Some(r) = self.crop {
             page.crop_box(r);
         }
@@ -314,7 +336,8 @@ impl<'a, W: Write> Page<'a, W> {
     pub fn finish(self) -> Result<()> {
         self.finish_with(|_| {}).map(|_| ())
     }
-    /// Add page attributes other than Parent, Contents, MediaBox and Resources.
+    /// Add attributes not already supplied by page settings or the writer.
+    /// The writer owns Parent, Contents and Resources.
     pub fn finish_with(
         self,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),

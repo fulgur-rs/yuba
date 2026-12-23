@@ -68,7 +68,7 @@ cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > 
 
 ## ページと図形
 
-`start_page_with` で印刷用の各ボックスを設定できます。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。
+`start_page_with` で印刷用の各ボックスを設定できます。`PageSettings::with_rotation(Some(90))` は表示と印刷を時計回りに 90 度回転します。角度は 90 度の倍数で指定し、負の値も使えます。ページの描画座標やボックスは変わりません。`PageBox` と `page.content()` は PDF の座標系で、Y 軸の正方向は上です。`page.surface()` は MediaBox の左上を原点とし、右と下を正方向に取ります。塗り、線、曲線、クリップ、座標変換を扱えます。変換とクリップは `pop()` で戻し、`surface.finish()?` で対応を検査できます。
 
 ## グラデーション
 

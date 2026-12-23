@@ -148,7 +148,6 @@ impl<W: Write> Document<W> {
             .inspect_err(|_| self.writer.invalidate())?;
         self.write_page(|p| {
             data.settings.write(p);
-            p.rotate(data.rotation);
             if data.unit != 1. {
                 p.user_unit(data.unit);
             }

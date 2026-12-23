@@ -4,7 +4,6 @@ use std::borrow::Cow;
 pub(super) struct Data<'a> {
     pub settings: PageSettings,
     pub crop: PageBox,
-    pub rotation: i32,
     pub unit: f32,
     pub resources: Option<&'a Object>,
     pub group: Option<&'a Object>,
@@ -60,15 +59,11 @@ impl<'a> Data<'a> {
             .with_art_box(optional(b"ArtBox")?)
             .with_bleed_box(optional(b"BleedBox")?)
             .with_trim_box(optional(b"TrimBox")?);
-        settings.validate()?;
         let rotation = rotate
             .map(|r| resolve(pdf, r)?.as_i64().map_err(malformed))
-            .transpose()?
-            .unwrap_or(0)
-            .rem_euclid(360) as i32;
-        if rotation % 90 != 0 {
-            return Err(invalid("invalid PDF rotation"));
-        }
+            .transpose()?;
+        let settings = settings.with_rotation(rotation);
+        settings.validate()?;
         let unit = get(page, b"UserUnit")
             .map(|r| resolve(pdf, r)?.as_float().map_err(malformed))
             .transpose()?
@@ -106,7 +101,6 @@ impl<'a> Data<'a> {
         Ok(Self {
             settings,
             crop,
-            rotation,
             unit,
             resources,
             group,
@@ -151,7 +145,7 @@ impl<'a> Data<'a> {
         let PageBox { x1, y1, x2, y2 } = self.crop;
         let u = self.unit;
         let (w, h) = ((x2 - x1) * u, (y2 - y1) * u);
-        let (m, s) = match self.rotation {
+        let (m, s) = match self.settings.rotation() {
             0 => ([u, 0., 0., u, -u * x1, -u * y1], [w, h]),
             90 => ([0., -u, u, 0., -u * y1, u * x2], [h, w]),
             180 => ([-u, 0., 0., -u, u * x2, u * y2], [w, h]),

@@ -306,3 +306,20 @@ fn broken_or_oversized_flate_cannot_silently_drop_page_content() -> Test {
     assert!(doc.import_page(&mut src, 0).is_err());
     Ok(())
 }
+
+#[test]
+fn invalid_inherited_rotation_fails_before_copying_resources() -> Test {
+    let mut input = source();
+    let root = input.catalog()?.get(b"Pages")?.as_reference()?;
+    input.get_dictionary_mut(root)?.set("Rotate", -91);
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let before = doc.stats().objects;
+    assert!(doc.append_pdf_page(&mut src, 0).is_err());
+    assert!(doc.import_page(&mut src, 0).is_err());
+    assert_eq!(doc.stats().objects, before);
+    // The explicit zero on page two overrides the invalid inherited value.
+    doc.append_pdf_page(&mut src, 1)?;
+    doc.finish()?;
+    Ok(())
+}

@@ -172,3 +172,31 @@ fn stroke_in_current_coordinates_is_atomic_and_scoped() {
     }
     assert!(!ops.contains(" cm"));
 }
+
+#[test]
+fn page_rotation_is_normalized_before_opening_the_page() -> std::io::Result<()> {
+    let mut doc = yuba::Document::new(Vec::new())?;
+    let settings = yuba::PageSettings::from_wh(120., 240.).unwrap();
+    for invalid in [45, -1, i64::MIN, i64::MAX] {
+        let before = doc.stats().objects;
+        assert!(
+            doc.start_page_with(settings.with_rotation(Some(invalid)))
+                .is_err()
+        );
+        assert_eq!(doc.stats().objects, before);
+    }
+    for angle in [None, Some(360), Some(-90), Some(450), Some(180)] {
+        let mut page = doc.start_page_with(settings.with_rotation(angle))?;
+        page.surface().finish()?;
+        page.finish()?;
+    }
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/Rotate ").count(), 4);
+    for angle in [0, 90, 180, 270] {
+        assert_eq!(pdf.matches(&format!("/Rotate {angle}")).count(), 1);
+    }
+    assert_eq!(pdf.matches("/MediaBox [0 0 120 240]").count(), 5);
+    assert_eq!(pdf.matches("1 0 0 -1 0 240 cm").count(), 5);
+    Ok(())
+}

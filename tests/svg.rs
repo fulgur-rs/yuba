@@ -366,3 +366,40 @@ fn svg_decoration_survives_an_unpainted_span() -> Result<(), Box<dyn std::error:
         );
     })
 }
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="100">
+        <defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>
+        <g fill="none" stroke-linejoin="miter-clip" stroke-width="12" stroke-miterlimit="2">
+        <path d="M10 85L30 30L50 85" stroke="red"/>
+        <path d="M70 85L90 30L110 85" stroke="url(#g)" stroke-opacity=".5"/>
+        <path d="M5 95H135" stroke="blue" stroke-width="4" stroke-dasharray="10 10"/>
+        </g></svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(140., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 140., 100.), &Options::default())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("/Subtype /Image"));
+    common::check_pixels(
+        bytes,
+        140,
+        100,
+        &[
+            (30, 16, [255; 3]),
+            (30, 21, [255, 0, 0]),
+            (30, 60, [255; 3]),
+            (90, 16, [255; 3]),
+            (90, 21, [191, 127, 191]),
+            (10, 95, [0, 0, 255]),
+            (20, 95, [255; 3]),
+            (30, 95, [0, 0, 255]),
+        ],
+        6,
+    )
+}

@@ -34,6 +34,23 @@ pub(super) fn draw(
     for stroke in [stroke_first, !stroke_first] {
         if stroke {
             if let Some(s) = path.stroke().filter(|s| visible(s.paint())) {
+                let join = match s.linejoin() {
+                    usvg::LineJoin::Miter => LineJoin::Miter,
+                    usvg::LineJoin::Round => LineJoin::Round,
+                    usvg::LineJoin::Bevel => LineJoin::Bevel,
+                    usvg::LineJoin::MiterClip => {
+                        let outline = clipped_stroke(path, s)?;
+                        apply(
+                            page,
+                            path,
+                            s.paint(),
+                            s.opacity().get(),
+                            Pass::Outline(&outline),
+                            patterns,
+                        )?;
+                        continue;
+                    }
+                };
                 let dash = s.dasharray().unwrap_or_default().to_vec();
                 let period = dash.iter().sum::<f32>() * if dash.len() % 2 == 1 { 2. } else { 1. };
                 let style = Stroke {
@@ -49,14 +66,7 @@ pub(super) fn draw(
                         usvg::LineCap::Square => LineCap::Square,
                         usvg::LineCap::Round => LineCap::Round,
                     },
-                    join: match s.linejoin() {
-                        usvg::LineJoin::Miter => LineJoin::Miter,
-                        usvg::LineJoin::Round => LineJoin::Round,
-                        usvg::LineJoin::Bevel => LineJoin::Bevel,
-                        usvg::LineJoin::MiterClip => {
-                            return Err(invalid("unsupported SVG miter-clip"));
-                        }
-                    },
+                    join,
                     miter_limit: s.miterlimit().get(),
                     ..Default::default()
                 };
@@ -65,14 +75,21 @@ pub(super) fn draw(
                     path,
                     s.paint(),
                     s.opacity().get(),
-                    Some(style),
+                    Pass::Stroke(style),
                     patterns,
                 )?;
             }
         } else if let Some(f) = path.fill().filter(|f| visible(f.paint()))
             && path.data().bounds().to_non_zero_rect().is_some()
         {
-            apply(page, path, f.paint(), f.opacity().get(), None, patterns)?;
+            apply(
+                page,
+                path,
+                f.paint(),
+                f.opacity().get(),
+                Pass::Fill,
+                patterns,
+            )?;
         }
     }
     Ok(())
@@ -87,35 +104,72 @@ pub(super) fn visible(ink: &Paint) -> bool {
         if g.fx() == g.cx() && g.fy() == g.cy() && g.fr().get() == g.r().get())
 }
 
+// PDF has no clipped miter join. Expand only this stroke in local
+// coordinates, preserving the original paint space. The stroker expects
+// dashes to be applied separately to the centerline.
+fn clipped_stroke(path: &usvg::Path, stroke: &usvg::Stroke) -> Result<tiny_skia_path::Path> {
+    let style = stroke.to_tiny_skia();
+    let scale = tiny_skia_path::PathStroker::compute_resolution_scale(&path.abs_transform());
+    let dashed;
+    let center = if let Some(dash) = &style.dash {
+        dashed = path
+            .data()
+            .dash(dash, scale)
+            .ok_or_else(|| invalid("cannot expand SVG dash pattern"))?;
+        &dashed
+    } else {
+        path.data()
+    };
+    center
+        .stroke(&style, scale)
+        .ok_or_else(|| invalid("cannot expand SVG miter-clip stroke"))
+}
+
+enum Pass<'a> {
+    Fill,
+    Stroke(Stroke),
+    Outline(&'a tiny_skia_path::Path),
+}
+
 fn apply(
     page: &mut Page<'_, impl Write>,
     path: &usvg::Path,
     ink: &Paint,
     opacity: f32,
-    stroke: Option<Stroke>,
+    pass: Pass<'_>,
     patterns: &Patterns,
 ) -> Result<()> {
     if opacity != 1. {
         return page.with_transparency(Transparency::opacity(opacity), |p| {
-            apply(p, path, ink, 1., stroke, patterns)
+            apply(p, path, ink, 1., pass, patterns)
         });
     }
+    let (data, fill_rule, bounds, stroke) = match pass {
+        Pass::Outline(data) => (data, FillRule::NonZero, data.bounds(), None),
+        Pass::Fill => (path.data(), rule(path), path.bounding_box(), None),
+        Pass::Stroke(style) => (
+            path.data(),
+            rule(path),
+            path.stroke_bounding_box(),
+            Some(style),
+        ),
+    };
     let draw = |page: &mut Page<'_, _>, pattern: &Pattern| match &stroke {
-        Some(style) => page.stroke_pattern(pattern, path.data(), style),
-        None => page.fill_pattern(pattern, path.data(), rule(path)),
+        Some(style) => page.stroke_pattern(pattern, data, style),
+        None => page.fill_pattern(pattern, data, fill_rule),
     };
     let (shape, base): (_, &usvg::BaseGradient) = match ink {
         Paint::Color(c) => {
             let color = color(*c);
             if let Some(mut style) = stroke {
                 style.color = color;
-                return paint::stroke_path(page.content(), path.data(), &style);
+                return paint::stroke_path(page.content(), data, &style);
             }
             paint::fill_path(
                 page.content(),
-                path.data(),
+                data,
                 Fill {
-                    rule: rule(path),
+                    rule: fill_rule,
                     color,
                 },
             );
@@ -137,7 +191,7 @@ fn apply(
         .transform()
         .invert()
         .ok_or_else(|| invalid("singular SVG gradient"))?;
-    let Some(rect) = path.stroke_bounding_box().to_non_zero_rect() else {
+    let Some(rect) = bounds.to_non_zero_rect() else {
         return Ok(());
     };
     let bounds = rect

@@ -8,11 +8,12 @@ publish = false
 [features]
 default = ["text"]
 text = ["dep:rustybuzz"]
-svg = ["dep:usvg", "dep:resvg"]
+svg = ["dep:usvg", "dep:resvg", "dep:svgtypes"]
 pdf = ["dep:lopdf"]
 verapdf = ["dep:roxmltree", "dep:tempfile"]
 
 [dependencies]
+svgtypes = { version = "0.15.3", optional = true }
 lopdf = { version = "0.45", optional = true, default-features = false }
 resvg = { version = "0.45.1", optional = true, default-features = false, features = ["text", "raster-images"] }
 usvg = { version = "0.45.1", optional = true, default-features = false, features = ["text"] }

@@ -73,7 +73,7 @@ impl<W: Write> Page<'_, W> {
         result.inspect_err(|_| self.doc.writer.invalidate())
     }
 
-    fn render_svg(&mut self, tree: &usvg::Tree, options: &Options) -> Result<()> {
+    pub(crate) fn render_svg(&mut self, tree: &usvg::Tree, options: &Options) -> Result<()> {
         let mut tasks = vec![Task::Enter(tree.root(), false)];
         let mut left = options.max_nodes;
         let mut db = tree.fontdb().as_ref();
@@ -282,5 +282,27 @@ fn blend(b: usvg::BlendMode) -> BlendMode {
         Saturation => BlendMode::Saturation,
         Color => BlendMode::Color,
         Luminosity => BlendMode::Luminosity,
+    }
+}
+
+/// Budgets for each OpenType SVG document. These apply before SVG rendering,
+/// including when resolving references inside a compressed document.
+#[derive(Debug, Copy, Clone)]
+pub struct GlyphLimits {
+    /// Separate budgets for uncompressed XML and for expansion. Expansion counts
+    /// reference targets, inherited paints and styles, and each stylesheet per element.
+    pub max_bytes: usize,
+    /// XML nodes, expanded elements and rendered nodes, checked separately.
+    pub max_nodes: u32,
+    /// Element depth including nested references.
+    pub max_depth: usize,
+}
+impl Default for GlyphLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 8 * 1024 * 1024,
+            max_nodes: 65536,
+            max_depth: 64,
+        }
     }
 }

@@ -96,6 +96,8 @@ pub struct Document<W: Write> {
     fonts: Vec<font::Font>,
     glyph_image_limits: ImageLimits,
     color_glyph_layer_limit: Option<usize>,
+    #[cfg(feature = "svg")]
+    svg_glyph_limits: svg::GlyphLimits,
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
     gradients: std::collections::HashMap<GradientId, gradient::Shading>,
@@ -140,6 +142,8 @@ impl<W: Write> Document<W> {
             fonts: Vec::new(),
             glyph_image_limits: Default::default(),
             color_glyph_layer_limit: None,
+            #[cfg(feature = "svg")]
+            svg_glyph_limits: Default::default(),
             owner: Default::default(),
             states: Default::default(),
             gradients: Default::default(),

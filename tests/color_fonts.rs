@@ -566,3 +566,7 @@ fn cbdt_alongside_outlines() -> Test {
         2,
     )
 }
+
+#[cfg(feature = "svg")]
+#[path = "color_fonts/svg.rs"]
+mod svg;

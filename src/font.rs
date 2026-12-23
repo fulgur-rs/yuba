@@ -3,6 +3,8 @@ mod bitmap;
 mod color;
 mod outline;
 mod sbix;
+#[cfg(feature = "svg")]
+mod svg;
 use crate::{
     Document, Page,
     writer::{Writer, invalid},

@@ -10,6 +10,8 @@ pub(super) struct Glyphs {
     colr_v0: bool,
     pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
+    #[cfg(feature = "svg")]
+    svg_groups: HashMap<(u16, [u8; 3]), Group>,
     outlines: HashMap<u16, Option<Group>>,
     upem: f32,
 }
@@ -22,7 +24,8 @@ impl Glyphs {
             .is_some_and(|v| v.starts_with(&[0, 0]));
         let sbix = face.tables().sbix.is_some();
         let mixed = face.tables().cbdt.is_some() && !bitmap::supported(face);
-        if !v0 && !sbix && !mixed && palette == 0 {
+        let svg = cfg!(feature = "svg") && face.tables().svg.is_some();
+        if !v0 && !sbix && !mixed && !svg && palette == 0 {
             return Ok(None);
         }
         if (v0 && face.color_palettes().is_none_or(|n| palette >= n.get())) || (!v0 && palette != 0)
@@ -34,6 +37,8 @@ impl Glyphs {
             colr_v0: v0,
             sbix: sbix.then(Default::default),
             groups: HashMap::new(),
+            #[cfg(feature = "svg")]
+            svg_groups: HashMap::new(),
             outlines: HashMap::new(),
             upem: f32::from(face.units_per_em()),
         })))
@@ -55,6 +60,12 @@ impl<W: Write> Page<'_, W> {
         if let Some(entry) = color.groups.get(&gid) {
             return Ok(entry.clone());
         }
+        #[cfg(feature = "svg")]
+        let svg_key = (gid, self.drawing.svg_glyph_color);
+        #[cfg(feature = "svg")]
+        if let Some(group) = color.svg_groups.get(&svg_key) {
+            return Ok(Some(group.clone()));
+        }
         let palette = color.palette;
         let has_sbix = color.sbix.is_some();
         let data = font.data.clone();
@@ -73,6 +84,23 @@ impl<W: Write> Page<'_, W> {
         } else {
             None
         };
+        #[cfg(feature = "svg")]
+        if group.is_none()
+            && let Some(svg) = face.raw_face().table(Tag::from_bytes(b"SVG "))
+            && let Some(data) = super::svg::lookup(&raw, svg, gid)?
+        {
+            let (art, contextual) = self.svg_glyph(data, gid, face.units_per_em())?;
+            if contextual {
+                self.doc.fonts[id.slot]
+                    .color
+                    .as_mut()
+                    .unwrap()
+                    .svg_groups
+                    .insert(svg_key, art.clone());
+                return Ok(Some(art));
+            }
+            group = Some(art);
+        }
         if group.is_none() && has_sbix {
             group = self.sbix_glyph(id, &raw, &face, gid)?;
         }

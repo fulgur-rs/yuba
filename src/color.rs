@@ -201,12 +201,17 @@ fn inspect(data: &[u8], version: (u8, u8)) -> Result<(u8, bool)> {
         b"CMYK" => 4,
         _ => return Err(invalid("unsupported ICC color space")),
     };
+    Ok((channels, output))
+}
+
+fn check_tags(data: &[u8]) -> Result<()> {
     let count = u32_at(data, 128);
     if count == 0 || count > (data.len() - 132) / 12 {
         return Err(invalid("invalid ICC tag directory"));
     }
     let end = 132 + 12 * count;
-    for tag in data[132..end].as_chunks::<12>().0 {
+    let tags = data[132..end].as_chunks::<12>().0;
+    for tag in tags {
         let offset = u32_at(tag, 4);
         let size = u32_at(tag, 8);
         if offset < end
@@ -217,12 +222,49 @@ fn inspect(data: &[u8], version: (u8, u8)) -> Result<(u8, bool)> {
             return Err(invalid("invalid ICC tag bounds"));
         }
     }
-    Ok((channels, output))
+    // ICC.1 §7.3.1 allows multiple signatures to share an entire element.
+    // Sort indices twice to bound work on large, unordered directories.
+    let mut local = [0u32; 32];
+    let mut extra = Vec::new();
+    let order = if count <= local.len() {
+        &mut local[..count]
+    } else {
+        extra
+            .try_reserve_exact(count)
+            .map_err(std::io::Error::other)?;
+        extra.resize(count, 0);
+        extra.as_mut_slice()
+    };
+    for (i, index) in order.iter_mut().enumerate() {
+        *index = i as u32;
+    }
+    let signature = |&i: &u32| u32_at(&tags[i as usize], 0);
+    order.sort_unstable_by_key(signature);
+    if order
+        .windows(2)
+        .any(|pair| signature(&pair[0]) == signature(&pair[1]))
+    {
+        return Err(invalid("duplicate ICC tag signature"));
+    }
+    let range = |&i: &u32| {
+        let tag = &tags[i as usize];
+        (u32_at(tag, 4), u32_at(tag, 8))
+    };
+    order.sort_unstable_by_key(range);
+    for pair in order.windows(2) {
+        let a = range(&pair[0]);
+        let b = range(&pair[1]);
+        if a != b && a.0 + a.1 > b.0 {
+            return Err(invalid("overlapping ICC tag data"));
+        }
+    }
+    Ok(())
 }
 
 impl<W: Write> Document<W> {
     /// Embed a gray, RGB or CMYK ICC profile once. The source buffer can be
-    /// released after registration. Checks header fields and tag bounds,
+    /// released after registration. Checks header fields, tag bounds,
+    /// signature uniqueness and overlapping data ranges,
     /// leaving the validity of the color transforms to the profile provider.
     pub fn register_icc_profile(&mut self, data: &[u8]) -> Result<IccProfileId> {
         self.register_profile(data, None)
@@ -244,6 +286,7 @@ impl<W: Write> Document<W> {
         if self.profiles.entries.contains_key(&key) {
             return Ok(key);
         }
+        check_tags(data)?;
         let stream = self.writer.stream_data(data)?;
         let id = self.reserve()?;
         self.object(id, |chunk| {

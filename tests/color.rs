@@ -77,6 +77,31 @@ fn profile_reuse_and_output_intent() -> std::io::Result<()> {
 }
 
 #[test]
+fn icc_tag_data_can_be_shared_only_as_a_whole() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    // The three TRC tags of sRGB legitimately share one curve.
+    doc.register_icc_profile(SRGB)?;
+    let count = doc.stats().objects;
+    let tags = SRGB[132..].as_chunks::<12>().0;
+    let entry = |name: &[u8]| 132 + 12 * tags.iter().position(|t| &t[..4] == name).unwrap();
+    let red = entry(b"rTRC");
+    let blue = entry(b"bTRC");
+    assert_eq!(SRGB[red + 4..red + 12], SRGB[blue + 4..blue + 12]);
+    for (field, delta) in [(4, 4), (8, -4)] {
+        let mut bad = SRGB.to_vec();
+        let value = &mut bad[blue + field..blue + field + 4];
+        let n = i32::from_be_bytes(value[..].try_into().unwrap());
+        value.copy_from_slice(&(n + delta).to_be_bytes());
+        assert!(doc.register_icc_profile(&bad).is_err());
+    }
+    let mut duplicate = SRGB.to_vec();
+    duplicate[blue..blue + 4].copy_from_slice(b"rTRC");
+    assert!(doc.register_icc_profile(&duplicate).is_err());
+    assert_eq!(doc.stats().objects, count);
+    Ok(())
+}
+
+#[test]
 fn invalid_profiles_are_rejected_before_reservation() -> std::io::Result<()> {
     let mut doc = Document::new(Vec::new())?;
     let n = doc.stats().objects;

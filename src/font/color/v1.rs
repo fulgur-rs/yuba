@@ -58,6 +58,8 @@ impl<W: Write> Page<'_, W> {
         // once the complete color glyph has been emitted.
         let mut forms = brush::Forms::default();
         let mut backdrops = Vec::new();
+        let mut events = 0usize;
+        let mut foreground = None;
         walk(
             colr,
             &mut palette,
@@ -69,6 +71,7 @@ impl<W: Write> Page<'_, W> {
             },
             self.doc.colr_limits,
             |event| {
+                events += 1;
                 match event {
                     Event::BeginMask(t) => {
                         if !explicit {
@@ -134,6 +137,13 @@ impl<W: Write> Page<'_, W> {
                     }
                     Event::Layer(key, t, brush) => {
                         if let Some(group) = self.layer_outline(id, face, key, outlines)? {
+                            if events == 1
+                                && !explicit
+                                && t.is_identity()
+                                && matches!(brush, brush::Brush::Solid(None, 1.))
+                            {
+                                foreground = Some(key);
+                            }
                             if !explicit && !t.is_identity() {
                                 extend_bounds(&mut bounds, outlines, t)?;
                             }
@@ -148,6 +158,14 @@ impl<W: Write> Page<'_, W> {
                 Ok(())
             },
         )?;
+        if let Some(layer) = foreground.filter(|_| events == 1) {
+            self.doc.fonts[id.slot]
+                .color
+                .as_mut()
+                .unwrap()
+                .foreground_outlines
+                .insert(gid, layer);
+        }
         self.set_group_bounds(bounds)?;
         Ok((self.end_group(Default::default())?, palette.used_foreground))
     }

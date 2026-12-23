@@ -349,6 +349,8 @@ impl<W: Write> Page<'_, W> {
 
     /// Stroke selectable glyphs, optionally filling them first with the
     /// current fill color. The text mode and stroke style are scoped to this run.
+    /// In mixed fonts, color glyphs retain their artwork in place of a
+    /// stroked base outline. Bitmap-only fonts require filled text.
     pub fn stroke_clustered_glyphs<'t>(
         &mut self,
         id: FontId,
@@ -406,7 +408,7 @@ impl<W: Write> Page<'_, W> {
             return Ok(());
         }
         let bitmap = font.bitmap.is_some();
-        let layered = !bitmap && font.color.is_some() && mode.is_none();
+        let layered = !bitmap && font.color.is_some() && !matches!(mode, Some(RunMode::Invisible));
         if bitmap && mode.is_some() {
             return Err(invalid("bitmap fonts require filled text"));
         }
@@ -438,13 +440,19 @@ impl<W: Write> Page<'_, W> {
                 .set_font(Name(font.key.as_bytes()), size);
         }
         let mut active_bank = None;
-        if let Some(mode) = mode.as_ref() {
-            use pdf_writer::types::TextRenderingMode;
-            self.drawing.content.set_text_rendering_mode(match mode {
-                RunMode::Invisible => TextRenderingMode::Invisible,
-                RunMode::Stroke(_, true) => TextRenderingMode::FillStroke,
-                RunMode::Stroke(_, false) => TextRenderingMode::Stroke,
-            });
+        use pdf_writer::types::TextRenderingMode;
+        let text_mode = match mode {
+            None => TextRenderingMode::Fill,
+            Some(RunMode::Invisible) => TextRenderingMode::Invisible,
+            Some(RunMode::Stroke(_, true)) => TextRenderingMode::FillStroke,
+            Some(RunMode::Stroke(_, false)) => TextRenderingMode::Stroke,
+        };
+        // Tr must follow BT. Layered runs start their first text object
+        // lazily, and the mode persists across subsequent BT/ET pairs.
+        let mut set_mode = mode.is_some();
+        if in_text && set_mode {
+            self.drawing.content.set_text_rendering_mode(text_mode);
+            set_mode = false;
         }
         let count = font.count;
         let mut in_cluster = false;
@@ -503,14 +511,15 @@ impl<W: Write> Page<'_, W> {
                 in_text = true;
             }
             if artwork.is_some() {
-                content.set_text_rendering_mode(pdf_writer::types::TextRenderingMode::Invisible);
+                content.set_text_rendering_mode(TextRenderingMode::Invisible);
+                set_mode = true;
+            } else if set_mode {
+                content.set_text_rendering_mode(text_mode);
+                set_mode = false;
             }
             content
                 .set_text_matrix([1., 0., 0., 1., g.x, g.y])
                 .show(Str(&code[usize::from(bitmap)..]));
-            if artwork.is_some() {
-                content.set_text_rendering_mode(pdf_writer::types::TextRenderingMode::Fill);
-            }
             if artwork.is_some() || (layered && close_mark) {
                 content.end_text();
                 in_text = false;

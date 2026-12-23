@@ -12,6 +12,7 @@ pub(super) struct Glyphs {
     groups: HashMap<u16, Option<Group>>,
     contextual_groups: HashMap<(u16, [u8; 3]), Group>,
     outlines: HashMap<u16, Option<Group>>,
+    foreground_outlines: HashMap<u16, u16>,
     upem: f32,
 }
 
@@ -39,6 +40,7 @@ impl Glyphs {
             groups: HashMap::new(),
             contextual_groups: HashMap::new(),
             outlines: HashMap::new(),
+            foreground_outlines: HashMap::new(),
             upem: f32::from(face.units_per_em()),
         })))
     }
@@ -213,6 +215,8 @@ impl<W: Write> Page<'_, W> {
             b.x_max.into(),
             b.y_max.into(),
         );
+        let base = gid;
+        let single = layers.len() == 1;
         self.begin_group(bounds)?;
         for i in layers {
             let (layer, index) = colr
@@ -227,6 +231,14 @@ impl<W: Write> Page<'_, W> {
                 continue;
             }
             if let Some(group) = self.layer_outline(id, face, gid, bounds)? {
+                if single && color.is_none() {
+                    self.doc.fonts[id.slot]
+                        .color
+                        .as_mut()
+                        .unwrap()
+                        .foreground_outlines
+                        .insert(base, gid);
+                }
                 self.paint_layer(&group, color, 1.)?;
             }
         }
@@ -307,7 +319,40 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         g: Glyph<'_>,
     ) -> Result<()> {
-        let scale = size / self.doc.fonts[id.slot].color.as_ref().unwrap().upem;
+        let font = &self.doc.fonts[id.slot];
+        let color = font.color.as_ref().unwrap();
+        let scale = size / color.upem;
+        // A pattern inherited by a Form can be evaluated in the Form's
+        // default coordinates. Keep a simple foreground outline in page
+        // space when patterns are in use, including under an opacity mask.
+        if !self.drawing.patterns.is_empty()
+            && let Some(&layer) = color.foreground_outlines.get(&g.id)
+        {
+            let face = face_instance(font.data.as_ref().as_ref(), font.index, &font.axes)?;
+            let mut outline = outline::Outline::default();
+            face.outline_glyph(GlyphId(layer), &mut outline)
+                .ok_or_else(|| invalid("missing COLR foreground outline"))?;
+            let path = outline
+                .0
+                .finish()
+                .ok_or_else(|| invalid("invalid COLR foreground path"))?;
+            let b = face.global_bounding_box();
+            let content = self
+                .content()
+                .save_state()
+                .transform([scale, 0., 0., scale, g.x, g.y])
+                .rect(
+                    b.x_min.into(),
+                    b.y_min.into(),
+                    f32::from(b.x_max) - f32::from(b.x_min),
+                    f32::from(b.y_max) - f32::from(b.y_min),
+                )
+                .clip_nonzero()
+                .end_path();
+            crate::paint::append(content, &path);
+            content.fill_nonzero().restore_state();
+            return Ok(());
+        }
         self.content()
             .save_state()
             .transform([scale, 0., 0., scale, g.x, g.y]);

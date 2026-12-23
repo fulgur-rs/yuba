@@ -23,6 +23,13 @@ impl OutlineBuilder for Outline {
     }
 }
 
+#[derive(PartialEq)]
+enum ColorPass {
+    BaseOutline,
+    Paint,
+    Skip,
+}
+
 impl<W: Write> Page<'_, W> {
     /// Fill scalable outlines with the current nonstroking color. No text
     /// operators, font resources or Unicode mappings are added. Useful for a
@@ -35,7 +42,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.outlines(id, size, glyphs, None)
+        self.outlines(id, size, glyphs, None, ColorPass::Paint)
     }
 
     /// Stroke only the outlines, leaving extraction to a subsequent text pass.
@@ -48,7 +55,34 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<()> {
         let stroke = stroke.into();
         stroke.prepare(self)?;
-        self.outlines(id, size, glyphs, Some(stroke))
+        self.outlines(id, size, glyphs, Some(stroke), ColorPass::BaseOutline)
+    }
+
+    /// Stroke monochrome outlines without tracing the base outlines of
+    /// color glyphs. Set `paint_color` for a stroke-only run. Clear it when
+    /// a separate fill pass draws the artwork, to avoid doubling its opacity.
+    /// Like [Self::stroke_glyph_outlines], this does not emit selectable text.
+    pub fn stroke_mixed_glyph_outlines<'t, 's>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        stroke: impl Into<GlyphStroke<'s>>,
+        paint_color: bool,
+    ) -> Result<()> {
+        let stroke = stroke.into();
+        stroke.prepare(self)?;
+        self.outlines(
+            id,
+            size,
+            glyphs,
+            Some(stroke),
+            if paint_color {
+                ColorPass::Paint
+            } else {
+                ColorPass::Skip
+            },
+        )
     }
 
     fn outlines<'t>(
@@ -57,6 +91,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
         stroke: Option<GlyphStroke<'_>>,
+        color: ColorPass,
     ) -> Result<()> {
         let font = self
             .doc
@@ -73,7 +108,7 @@ impl<W: Write> Page<'_, W> {
             }
             return self.bitmap_copy(id, size, glyphs);
         }
-        let layered = font.color.is_some() && stroke.is_none();
+        let layered = font.color.is_some() && color != ColorPass::BaseOutline;
         // Borrow the original bytes independently of page flushing.
         let data = font.data.clone();
         let face = face_instance(data.as_ref().as_ref(), font.index, &font.axes)?;
@@ -89,8 +124,10 @@ impl<W: Write> Page<'_, W> {
                     .color_glyph(id, g.id)
                     .inspect_err(|_| self.doc.writer.invalidate())?
             {
-                self.paint_color_glyph(id, &artwork, size, g)
-                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                if color == ColorPass::Paint {
+                    self.paint_color_glyph(id, &artwork, size, g)
+                        .inspect_err(|_| self.doc.writer.invalidate())?;
+                }
                 continue;
             }
             if face.outline_glyph(GlyphId(g.id), &mut outline).is_none() {

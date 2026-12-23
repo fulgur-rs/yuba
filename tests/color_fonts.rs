@@ -616,3 +616,118 @@ fn font_index_preserves_source_palette_and_axis_identity() -> Test {
 }
 #[path = "color_fonts/variations.rs"]
 mod variations;
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn mixed_color_strokes_restore_text_mode() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font(u16::MAX), 0, &[])?;
+    let stroke = yuba::paint::Stroke {
+        width: 8.,
+        color: yuba::paint::Color::Rgb(0, 0, 255),
+        ..Default::default()
+    };
+    let mut p = doc.start_page(200., 200.)?;
+    p.content().set_fill_rgb(0., 1., 0.);
+    for (fill, y) in [(false, 100.), (true, 0.)] {
+        p.stroke_clustered_glyphs(
+            id,
+            100.,
+            [
+                (0, Glyph { y, ..GLYPH }),
+                (
+                    1,
+                    Glyph {
+                        id: 2,
+                        x: 110.,
+                        y,
+                        text: "川",
+                    },
+                ),
+            ],
+            &stroke,
+            fill,
+        )?;
+    }
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        200,
+        &[
+            (15, 50, [255, 0, 0]),
+            (15, 150, [255, 0, 0]),
+            (35, 150, [255; 3]),
+            (110, 50, [0, 0, 255]),
+            (110, 150, [0, 0, 255]),
+            (125, 50, [255; 3]),
+            (125, 150, [0, 255, 0]),
+        ],
+        3,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn stroke_pass_can_leave_color_artwork_to_fill() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font(u16::MAX), 0, &[])?;
+    let stroke = yuba::paint::Stroke {
+        width: 8.,
+        ..Default::default()
+    };
+    let mut p = doc.start_page(200., 100.)?;
+    for (x, paint) in [(0., true), (100., false)] {
+        p.stroke_mixed_glyph_outlines(id, 100., [Glyph { x, ..GLYPH }], &stroke, paint)?;
+    }
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        100,
+        &[
+            (15, 50, [255, 0, 0]),
+            (115, 50, [255; 3]),
+            (101, 50, [255; 3]),
+        ],
+        3,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn foreground_pattern_stays_in_page_coordinates() -> Test {
+    use yuba::{Gradient, geom::Transform, paint::Color};
+    let mut cpal = words(&[0, 1, 1, 1, 0, 14, 0]);
+    cpal.extend([0, 0, 255, 255]);
+    let data = fixture(vec![
+        (b"COLR", words(&[0, 1, 0, 14, 0, 20, 1, 1, 0, 1, 2, 0xffff])),
+        (b"CPAL", cpal),
+    ]);
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data, 0, &[])?;
+    let gradient = doc.register_gradient(
+        Gradient::Linear([10., 0., 110., 0.]),
+        &[(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))],
+    )?;
+    let mut page = doc.start_page(120., 100.)?;
+    let pattern = page.gradient_pattern(gradient, Transform::identity())?;
+    page.set_fill_pattern(&pattern)?;
+    page.draw_glyphs(
+        font,
+        100.,
+        &[Glyph { x: 10., ..GLYPH }, Glyph { x: 80., ..GLYPH }],
+    )?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        100,
+        &[
+            (20, 50, [230, 0, 25]),
+            (60, 50, [255; 3]),
+            (100, 50, [25, 0, 230]),
+        ],
+        5,
+    )
+}

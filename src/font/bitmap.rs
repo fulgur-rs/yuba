@@ -21,7 +21,10 @@ pub(super) struct Bank {
 
 struct Entry {
     width: f32,
-    proc: Option<Ref>,
+    proc: Ref,
+    // A width-only program must not prevent a later visible placement
+    // from loading the image, even on a different page.
+    loaded: bool,
     image: Option<Ref>,
     bounds: [f32; 4],
 }
@@ -77,7 +80,7 @@ impl<W: Write> Document<W> {
         let slot = index / CAPACITY;
         let code = (index % CAPACITY + 1) as u8;
         let font = &mut self.fonts[id.slot];
-        let Encoding::Bitmap { banks, .. } = &mut font.encoding else {
+        let Encoding::Bitmap { banks, blanks, .. } = &mut font.encoding else {
             return Err(invalid("expected bitmap font"));
         };
         if slot == banks.len() {
@@ -100,7 +103,7 @@ impl<W: Write> Document<W> {
         };
         let pos = usize::from(code) - 1;
         if let Some(entry) = bank.entries.get(pos)
-            && (invisible || entry.proc.is_some())
+            && (invisible || entry.loaded)
         {
             return Ok((root, code));
         }
@@ -113,7 +116,8 @@ impl<W: Write> Document<W> {
         if invisible {
             bank.entries.push(Entry {
                 width,
-                proc: None,
+                proc: blank(blanks, width, &mut self.writer)?,
+                loaded: false,
                 image: None,
                 bounds: [0.; 4],
             });
@@ -149,7 +153,8 @@ impl<W: Write> Document<W> {
         bank.bounds[3] = bank.bounds[3].max(bounds[3]);
         let entry = Entry {
             width,
-            proc: Some(proc),
+            proc,
+            loaded: true,
             image,
             bounds,
         };
@@ -163,12 +168,29 @@ impl<W: Write> Document<W> {
     }
 }
 
+// Every assigned Type 3 code has a usable program as soon as it is
+// referenced. Share width-only programs across all banks of this font.
+fn blank(blanks: &mut BTreeMap<u32, Ref>, width: f32, w: &mut Writer<impl Write>) -> Result<Ref> {
+    if let Some(id) = blanks.get(&width.to_bits()) {
+        return Ok(*id);
+    }
+    let mut program = pdf_writer::Content::new();
+    program.start_color_glyph(width);
+    let bytes = w.finish_content(program)?;
+    let id = w.reserve()?;
+    w.object(id, |c| {
+        c.stream(id, &bytes);
+    })?;
+    blanks.insert(width.to_bits(), id);
+    Ok(id)
+}
+
 pub(super) fn embed(
     banks: Vec<Bank>,
+    mut blanks: BTreeMap<u32, Ref>,
     text: BTreeMap<u16, Mapping>,
     w: &mut Writer<impl Write>,
 ) -> Result<()> {
-    let mut blanks = BTreeMap::new();
     for (
         slot,
         Bank {
@@ -202,18 +224,7 @@ pub(super) fn embed(
         })?;
         if invisible.is_some() {
             for entry in &entries {
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    blanks.entry(entry.width.to_bits())
-                {
-                    let mut program = pdf_writer::Content::new();
-                    program.start_color_glyph(entry.width);
-                    let bytes = w.finish_content(program)?;
-                    let id = w.reserve()?;
-                    w.object(id, |c| {
-                        c.stream(id, &bytes);
-                    })?;
-                    slot.insert(id);
-                }
+                blank(&mut blanks, entry.width, w)?;
             }
         }
         for root in [visible, invisible].into_iter().flatten() {
@@ -233,9 +244,10 @@ pub(super) fn embed(
                 {
                     let mut procs = f.char_procs();
                     for (name, e) in names.iter().zip(&entries) {
-                        let proc = match e.proc {
-                            Some(proc) if !hidden => proc,
-                            _ => blanks[&e.width.to_bits()],
+                        let proc = if hidden {
+                            blanks[&e.width.to_bits()]
+                        } else {
+                            e.proc
                         };
                         procs.pair(Name(name.as_bytes()), proc);
                     }

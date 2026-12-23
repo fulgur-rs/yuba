@@ -927,3 +927,22 @@ fn invisible_bitmap_can_be_painted_on_a_later_page() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn invisible_bitmap_program_streams_before_the_font_dictionary() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(cbdt_fixture(1, false)?, 0, &[])?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_invisible_clustered_glyphs(font, 20., [(0, GLYPH)])?;
+        page.finish()?;
+        doc.flush()?;
+    }
+    let delivered = doc.stats().bytes_written;
+    let pdf = doc.finish()?;
+    let early = String::from_utf8_lossy(&pdf[..delivered as usize]);
+    assert_eq!(early.matches(" d0").count(), 1);
+    assert!(!early.contains("/Type3"));
+    assert_eq!(String::from_utf8_lossy(&pdf).matches(" d0").count(), 1);
+    Ok(())
+}

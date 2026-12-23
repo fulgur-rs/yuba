@@ -130,6 +130,7 @@ enum Encoding {
     Bitmap {
         codes: std::collections::HashMap<u16, u16>,
         banks: Vec<bitmap::Bank>,
+        blanks: BTreeMap<u32, Ref>,
     },
 }
 
@@ -508,6 +509,7 @@ impl<W: Write> Document<W> {
             Encoding::Bitmap {
                 codes: Default::default(),
                 banks: Vec::new(),
+                blanks: BTreeMap::new(),
             }
         } else {
             Encoding::Outline(GlyphRemapper::new())
@@ -1135,7 +1137,9 @@ impl Font {
 
     pub fn embed(self, w: &mut Writer<impl Write>, compress: bool) -> Result<()> {
         let map = match self.encoding {
-            Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
+            Encoding::Bitmap { banks, blanks, .. } => {
+                return bitmap::embed(banks, blanks, self.text, w);
+            }
             Encoding::Outline(map) => map,
         };
         let vertical = self.vertical.map(|v| v.reference);

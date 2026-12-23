@@ -1,8 +1,15 @@
 # Yuba
 
-Yuba is a Rust library for generating PDFs one page at a time. It writes to any synchronous `std::io::Write`, including a file, a pipe or an HTTP response body. It never seeks or reads back completed pages.
+Yuba is a Rust library for streaming PDFs one page at a time to any synchronous `std::io::Write`. You can start sending a report through a pipe or an HTTP response while you generate the remaining pages. Yuba never seeks or reads back completed pages.
 
 [Getting started](#getting-started) · [Cargo features](#cargo-features) · [Guides](#guides) · [Examples](examples/) · [Contributing](CONTRIBUTING.md) · [License](#license)
+
+## Highlights
+
+- **Link to pages you haven't written yet.** Write a table of contents first, then [define each destination](docs/document.md#named-destinations-and-links) as you reach the corresponding chapter.
+- **Control memory use in long documents.** Reuse a logo across pages, [limit the image cache](docs/images.md#image-reuse-and-memory) for one-off photos and [release fonts](docs/text.md#releasing-fonts-between-sections) after each section.
+- **Keep text selectable.** [Shape horizontal or vertical text](docs/text.md#text-shaping-and-extraction) or supply positioned glyphs from your own layout engine. Yuba subsets embedded fonts to keep the PDF small.
+- **Preserve reading order across pages.** [Tag a paragraph](docs/accessibility.md#tagged-pdf) once and reuse its ID when it continues on the next page. For PDF/A or PDF/UA, [validate the document](docs/accessibility.md#pdfa-and-pdfua-validation) before declaring conformance.
 
 ## Getting started
 

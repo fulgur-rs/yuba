@@ -3,6 +3,7 @@
 use super::page::resolve;
 use super::*;
 use std::borrow::Cow;
+mod simple;
 
 pub(super) fn append(
     pdf: &lopdf::Document,
@@ -41,36 +42,44 @@ pub(super) fn append(
             .transpose()
             .map_err(malformed)?;
         let last = i + 1 == filters.len();
-        if matches!(name, b"FlateDecode" | b"LZWDecode") {
-            let mut intermediate = Vec::new();
-            let target = if last { &mut *out } else { &mut intermediate };
-            let start = target.len();
-            if name == b"FlateDecode" {
-                inflate(&input, target, remaining)?;
-            } else {
-                let early = params
-                    .and_then(|d| d.get(b"EarlyChange").ok())
-                    .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
-                    .transpose()?
-                    .unwrap_or(1);
-                lzw(&input, target, remaining, early)?;
+        let mut intermediate = Vec::new();
+        let target = if last { &mut *out } else { &mut intermediate };
+        let start = target.len();
+        match name {
+            b"ASCIIHexDecode" => simple::hex(&input, target, remaining)?,
+            b"ASCII85Decode" => simple::ascii85(&input, target, remaining)?,
+            b"RunLengthDecode" => simple::run_length(&input, target, remaining)?,
+            b"FlateDecode" | b"LZWDecode" => {
+                if name == b"FlateDecode" {
+                    inflate(&input, target, remaining)?;
+                } else {
+                    let early = params
+                        .and_then(|d| d.get(b"EarlyChange").ok())
+                        .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
+                        .transpose()?
+                        .unwrap_or(1);
+                    lzw(&input, target, remaining, early)?;
+                }
+                unfilter(pdf, params, target, start)?;
             }
-            unfilter(pdf, params, target, start)?;
-            input = Cow::Owned(intermediate);
-        } else {
-            let decoded = if filters.len() == 1 && stream.filters().is_ok() && parms.is_none() {
-                stream.decompressed_content_with_limit(remaining)
-            } else {
-                let mut dict = Dictionary::new();
-                dict.set("Filter", Object::Name(name.to_vec()));
-                Stream::new(dict, input.into_owned()).decompressed_content_with_limit(remaining)
+            b"BrotliDecode" => {
+                let decoded = if filters.len() == 1 && stream.filters().is_ok() {
+                    stream.decompressed_content_with_limit(remaining)
+                } else {
+                    let mut dict = Dictionary::new();
+                    dict.set("Filter", Object::Name(name.to_vec()));
+                    Stream::new(dict, input.into_owned()).decompressed_content_with_limit(remaining)
+                }
+                .map_err(malformed)?;
+                if last {
+                    out.extend_from_slice(&decoded);
+                }
+                input = Cow::Owned(decoded);
+                continue;
             }
-            .map_err(malformed)?;
-            if last {
-                out.extend_from_slice(&decoded);
-            }
-            input = Cow::Owned(decoded);
+            _ => return Err(invalid("unsupported segmented content filter")),
         }
+        input = Cow::Owned(intermediate);
     }
     Ok(())
 }

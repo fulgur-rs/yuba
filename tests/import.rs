@@ -969,3 +969,33 @@ fn lzw_end_marker_and_budget_are_required_for_both_width_switches() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn damaged_ascii_and_run_length_segments_never_become_partial_forms() -> Test {
+    for (filter, payload) in [
+        ("ASCIIHexDecode", &b"7120"[..]),
+        ("ASCII85Decode", b"!!~"),
+        ("ASCII85Decode", b"!!v!!~>"),
+        ("ASCII85Decode", b"!~>"),
+        ("ASCII85Decode", b"z!z~>"),
+        ("ASCII85Decode", b"uuuuu~>"),
+        ("RunLengthDecode", b"\x01q "),
+        ("RunLengthDecode", b"\x05q \x80"),
+        ("RunLengthDecode", b"\xff"),
+    ] {
+        let mut input = source();
+        let page = input.page_iter().next().unwrap();
+        let first = input.get_dictionary(page)?.get(b"Contents")?.as_array()?[0].as_reference()?;
+        *input.get_object_mut(first)?.as_stream_mut()? =
+            Stream::new(dictionary! {"Filter"=>filter}, payload.to_vec());
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(&input, Limits::default())?;
+        let before = doc.stats().objects;
+        assert!(
+            doc.import_page(&mut src, 0).is_err(),
+            "{filter} {payload:?}"
+        );
+        assert_eq!(doc.stats().objects, before);
+    }
+    Ok(())
+}

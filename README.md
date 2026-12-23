@@ -261,7 +261,7 @@ With this feature enabled, `Source` is single-threaded for both input types.
 Combining multiple content streams into a form requires extra memory for page decompression.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
 These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
-When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Truncated Flate or LZW data and incomplete predictor rows return errors.
+When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85 or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
 Import skips annotations, bookmarks and document tags. It does not sanitize unsafe content.
 
 ## SVG

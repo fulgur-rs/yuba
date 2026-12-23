@@ -248,3 +248,63 @@ fn deferred_forms_reject_foreign_unfinished_and_recursive_drawings() -> std::io:
     assert!(form.finish_deferred_form(pending).is_err());
     Ok(())
 }
+
+mod common;
+
+#[test]
+fn rectangle_subpaths_share_one_paint_operation() -> std::io::Result<()> {
+    use yuba::{geom::Rect, paint::*};
+    let mut c = pdf_writer::Content::new();
+    fill_rects(&mut c, &[], Color::Gray(0).into());
+    let bounds = Rect::from_xywh(1., 2., 30., 40.).unwrap();
+    let hole = bounds.inset(5., 5.).unwrap();
+    fill_rects(
+        &mut c,
+        &[bounds, hole],
+        Fill {
+            color: Color::Gray(0),
+            rule: FillRule::EvenOdd,
+        },
+    );
+    let bytes = c.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).trim(),
+        "q\n0 g\n1 2 30 40 re\n6 7 20 30 re\nf*\nQ"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn scoped_rectangle_ring_and_stroke() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{geom::Rect, paint::*};
+    let mut doc = yuba::Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let outer = Rect::from_xywh(10., 10., 80., 60.).unwrap();
+    let inner = outer.inset(10., 10.).unwrap();
+    let mut surface = page.surface();
+    surface.set_fill(Some(Fill {
+        color: Color::Rgb(255, 0, 0),
+        rule: FillRule::EvenOdd,
+    }));
+    surface.set_stroke(Some(Stroke {
+        color: Color::Rgb(0, 0, 255),
+        width: 4.,
+        ..Default::default()
+    }))?;
+    surface.draw_rects(&[outer, inner]);
+    surface.finish()?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (15, 40, [255, 0, 0]),
+            (40, 40, [255; 3]),
+            (40, 20, [0, 0, 255]),
+            (40, 80, [255; 3]),
+        ],
+        1,
+    )
+}

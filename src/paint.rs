@@ -201,7 +201,43 @@ pub fn stroke_path(content: &mut Content, path: &Path, stroke: &Stroke) -> Resul
     Ok(())
 }
 
+/// Fill one compound path of rectangles without allocating a path buffer.
+/// With [FillRule::EvenOdd], an inner rectangle cuts a hole in the outer one.
+/// Restores the graphics state and emits nothing for an empty slice.
+pub fn fill_rects(content: &mut Content, rects: &[crate::geom::Rect], fill: Fill) {
+    if rects.is_empty() {
+        return;
+    }
+    content.save_state();
+    draw_rects(content, rects, Some(fill), None);
+    content.restore_state();
+}
+
+fn draw_rects(
+    c: &mut Content,
+    rects: &[crate::geom::Rect],
+    fill: Option<Fill>,
+    stroke: Option<&Stroke>,
+) {
+    if !rects.is_empty() {
+        paint(c, fill, stroke, |c| {
+            for rect in rects {
+                c.rect(rect.x(), rect.y(), rect.width(), rect.height());
+            }
+        });
+    }
+}
+
 fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke>) {
+    paint(c, fill, stroke, |c| append(c, path));
+}
+
+fn paint(
+    c: &mut Content,
+    fill: Option<Fill>,
+    stroke: Option<&Stroke>,
+    geometry: impl FnOnce(&mut Content),
+) {
     if fill.is_none() && stroke.is_none() {
         return;
     }
@@ -211,7 +247,7 @@ fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke
     if let Some(s) = stroke {
         s.apply(c);
     }
-    append(c, path);
+    geometry(c);
     match (fill.map(|f| f.rule), stroke.is_some()) {
         (None, _) => c.stroke(),
         (Some(FillRule::NonZero), false) => c.fill_nonzero(),
@@ -260,6 +296,11 @@ impl<'a> Surface<'a> {
     }
     pub fn draw_path(&mut self, path: &Path) {
         draw(self.content, path, self.fill, self.stroke.as_ref());
+    }
+    /// Draw the rectangles together using the current fill and stroke.
+    /// Overlaps follow the current fill rule.
+    pub fn draw_rects(&mut self, rects: &[crate::geom::Rect]) {
+        draw_rects(self.content, rects, self.fill, self.stroke.as_ref());
     }
     pub fn ctm(&self) -> Transform {
         self.ctm

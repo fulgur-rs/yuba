@@ -30,6 +30,12 @@ enum ColorPass {
     Skip,
 }
 
+enum OutlinePaint<'a> {
+    Fill,
+    Stroke(GlyphStroke<'a>),
+    Expanded(&'a crate::geom::Stroke, f32),
+}
+
 impl<W: Write> Page<'_, W> {
     /// Fill scalable outlines with the current nonstroking color. No text
     /// operators, font resources or Unicode mappings are added. Useful for a
@@ -42,7 +48,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.outlines(id, size, glyphs, None, ColorPass::Paint)
+        self.outlines(id, size, glyphs, OutlinePaint::Fill, ColorPass::Paint)
     }
 
     /// Stroke only the outlines, leaving extraction to a subsequent text pass.
@@ -55,7 +61,13 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<()> {
         let stroke = stroke.into();
         stroke.prepare(self)?;
-        self.outlines(id, size, glyphs, Some(stroke), ColorPass::BaseOutline)
+        self.outlines(
+            id,
+            size,
+            glyphs,
+            OutlinePaint::Stroke(stroke),
+            ColorPass::BaseOutline,
+        )
     }
 
     /// Stroke monochrome outlines without tracing the base outlines of
@@ -76,7 +88,35 @@ impl<W: Write> Page<'_, W> {
             id,
             size,
             glyphs,
-            Some(stroke),
+            OutlinePaint::Stroke(stroke),
+            if paint_color {
+                ColorPass::Paint
+            } else {
+                ColorPass::Skip
+            },
+        )
+    }
+
+    /// Expand each monochrome glyph stroke in page-local coordinates and
+    /// fill it with the current nonstroking paint. This supports clipped
+    /// miters and patterned strokes. The transform sets curve precision.
+    /// Color glyphs are painted only when `paint_color` is set. Supply a
+    /// separate visible or invisible text pass for extraction.
+    pub fn fill_expanded_glyph_strokes<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        style: &crate::geom::Stroke,
+        transform: Transform,
+        paint_color: bool,
+    ) -> Result<()> {
+        let scale = crate::geom::stroke_scale(style, transform)?;
+        self.outlines(
+            id,
+            size,
+            glyphs,
+            OutlinePaint::Expanded(style, scale),
             if paint_color {
                 ColorPass::Paint
             } else {
@@ -90,7 +130,7 @@ impl<W: Write> Page<'_, W> {
         id: FontId,
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
-        stroke: Option<GlyphStroke<'_>>,
+        paint: OutlinePaint<'_>,
         color: ColorPass,
     ) -> Result<()> {
         let font = self
@@ -103,7 +143,7 @@ impl<W: Write> Page<'_, W> {
             return Err(invalid("invalid font size"));
         }
         if font.bitmap_only() {
-            if stroke.is_some() {
+            if !matches!(paint, OutlinePaint::Fill) {
                 return Err(invalid("cannot stroke bitmap glyphs"));
             }
             return self.bitmap_copy(id, size, glyphs);
@@ -114,7 +154,7 @@ impl<W: Write> Page<'_, W> {
         let face = face_instance(data.as_ref().as_ref(), font.index, &font.axes)?;
         let scale = size / f32::from(face.units_per_em());
         let mut outline = Outline::default();
-        if let Some(style) = stroke {
+        if let OutlinePaint::Stroke(style) = paint {
             style.apply(self.drawing.content.save_state());
         }
         for g in glyphs {
@@ -139,15 +179,23 @@ impl<W: Write> Page<'_, W> {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid transformed glyph outline"));
             };
-            crate::paint::append(&mut self.drawing.content, &path);
-            if stroke.is_some() {
+            let expanded;
+            let shape = if let OutlinePaint::Expanded(style, scale) = paint {
+                expanded = crate::geom::expand_stroke(&path, style, scale)
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                &expanded
+            } else {
+                &path
+            };
+            crate::paint::append(&mut self.drawing.content, shape);
+            if matches!(paint, OutlinePaint::Stroke(_)) {
                 self.drawing.content.stroke();
             } else {
                 self.drawing.content.fill_nonzero();
             }
             outline.0 = path.clear();
         }
-        if stroke.is_some() {
+        if matches!(paint, OutlinePaint::Stroke(_)) {
             self.drawing.content.restore_state();
         }
         Ok(())

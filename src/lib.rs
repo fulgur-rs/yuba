@@ -75,16 +75,11 @@ pub mod geom {
         style: &Stroke,
         transform: Transform,
     ) -> std::io::Result<Path> {
+        expand_stroke(path, style, stroke_scale(style, transform)?)
+    }
+
+    pub(crate) fn expand_stroke(path: &Path, style: &Stroke, scale: f32) -> std::io::Result<Path> {
         use crate::writer::invalid;
-        if !transform.is_finite()
-            || !style.width.is_finite()
-            || style.width <= 0.
-            || !style.miter_limit.is_finite()
-            || style.miter_limit < 1.
-        {
-            return Err(invalid("invalid stroke geometry"));
-        }
-        let scale = tiny_skia_path::PathStroker::compute_resolution_scale(&transform);
         // The stroker expects dashes to be applied separately to the centerline.
         let dashed;
         let center = if let Some(dash) = &style.dash {
@@ -98,6 +93,21 @@ pub mod geom {
         center
             .stroke(style, scale)
             .ok_or_else(|| invalid("cannot expand stroke"))
+    }
+
+    pub(crate) fn stroke_scale(style: &Stroke, transform: Transform) -> std::io::Result<f32> {
+        use crate::writer::invalid;
+        if !transform.is_finite()
+            || !style.width.is_finite()
+            || style.width <= 0.
+            || !style.miter_limit.is_finite()
+            || style.miter_limit < 1.
+        {
+            return Err(invalid("invalid stroke geometry"));
+        }
+        Ok(tiny_skia_path::PathStroker::compute_resolution_scale(
+            &transform,
+        ))
     }
 }
 use pdf_writer::{Ref, writers::Catalog};

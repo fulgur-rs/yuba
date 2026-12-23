@@ -499,3 +499,45 @@ fn patterned_glyphs_share_resources_and_keep_text() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP and pdftotext"]
+fn expanded_glyph_stroke_keeps_only_one_text_copy() -> std::io::Result<()> {
+    use yuba::geom::{LineJoin, Stroke, Transform};
+    let data = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data.clone(), 0, &[])?;
+    let mut page = doc.start_page(120., 100.)?;
+    let glyph = Glyph {
+        id: face.glyph_index('日').unwrap().0,
+        x: 15.,
+        y: 30.,
+        text: "日",
+    };
+    let style = Stroke {
+        width: 3.,
+        line_join: LineJoin::MiterClip,
+        ..Default::default()
+    };
+    page.content().set_fill_rgb(1., 0., 0.);
+    page.fill_expanded_glyph_strokes(font, 60., [glyph], &style, Transform::identity(), false)?;
+    page.content().set_fill_rgb(0., 0., 0.);
+    page.draw_glyphs(font, 60., &[glyph])?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(String::from_utf8_lossy(&pdf).contains("\nf\n"));
+    let mut child = Command::new("pdftotext")
+        .args(["-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&pdf)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "日");
+    Ok(())
+}

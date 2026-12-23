@@ -7,21 +7,77 @@ use std::{
 };
 use usvg::fontdb::{Database, ID, Source};
 
-#[derive(Clone, Copy)]
 struct Font {
-    id: FontId,
+    data: FontData,
+    index: u32,
+    axes: Vec<ttf_parser::VariationAxis>,
+    default: Option<FontId>,
     upem: f32,
     color: bool,
     bitmap: bool,
 }
+fn coordinates(
+    axes: &[ttf_parser::VariationAxis],
+    variations: &[usvg::FontVariation],
+    optical_size: Option<f32>,
+) -> Result<Vec<([u8; 4], f32)>> {
+    // usvg supplies CSS axes even for static faces. Keep only non-default
+    // coordinates supported by this face, in the order of its fvar table.
+    let mut coords = Vec::new();
+    for axis in axes {
+        let tag = axis.tag.to_bytes();
+        let value = variations
+            .iter()
+            .rev()
+            .find(|v| v.tag == tag)
+            .map(|v| v.value)
+            .or(if tag == *b"opsz" { optical_size } else { None });
+        if let Some(value) = value {
+            if !value.is_finite() {
+                return Err(invalid("invalid SVG font variation"));
+            }
+            let value = value.max(axis.min_value).min(axis.max_value);
+            if value != axis.def_value {
+                coords.push((tag, value));
+            }
+        }
+    }
+    Ok(coords)
+}
+
+impl Font {
+    fn instance(
+        &mut self,
+        page: &mut Page<'_, impl Write>,
+        span: &usvg::layout::Span,
+        size: f32,
+    ) -> Result<FontId> {
+        let auto = span.font_optical_sizing == usvg::FontOpticalSizing::Auto;
+        let coords = coordinates(&self.axes, &span.variations, auto.then_some(size))?;
+        if coords.is_empty()
+            && let Some(id) = self.default
+        {
+            return Ok(id);
+        }
+        let id = page
+            .doc
+            .register_font(self.data.clone(), self.index, &coords)?;
+        if coords.is_empty() {
+            self.default = Some(id);
+        }
+        Ok(id)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Fonts(HashMap<(*const Database, ID), Font>);
 impl Fonts {
-    fn resolve(&mut self, page: &mut Page<'_, impl Write>, db: &Database, id: ID) -> Result<Font> {
+    fn resolve(&mut self, db: &Database, id: ID) -> Result<&mut Font> {
         let key = (std::ptr::from_ref(db), id);
-        if let Some(font) = self.0.get(&key) {
-            return Ok(*font);
-        }
+        let slot = match self.0.entry(key) {
+            std::collections::hash_map::Entry::Occupied(font) => return Ok(font.into_mut()),
+            std::collections::hash_map::Entry::Vacant(slot) => slot,
+        };
         let (source, index) = db
             .face_source(id)
             .ok_or_else(|| invalid("unknown SVG font"))?;
@@ -46,13 +102,15 @@ impl Fonts {
             || tables.sbix.is_some()
             || tables.cbdt.is_some();
         let font = Font {
-            id: page.doc.register_font(data, index, &[])?,
+            axes: face.variation_axes().into_iter().collect(),
+            data,
+            index,
+            default: None,
             upem,
             color,
             bitmap,
         };
-        self.0.insert(key, font);
-        Ok(font)
+        Ok(slot.insert(font))
     }
 
     /// Painted spans can use native PDF text directly. When a node needs
@@ -64,7 +122,13 @@ impl Fonts {
         db: &Database,
         node: &usvg::Text,
     ) -> Result<bool> {
-        let mut direct = true;
+        // Decorations inherit their paint separately. Even a span with
+        // no visible glyph paint can contribute a flattened underline.
+        let mut direct = node
+            .layouted()
+            .iter()
+            .filter(|s| s.visible)
+            .all(|s| s.underline.is_none() && s.overline.is_none() && s.line_through.is_none());
         let visible = node.layouted().iter().filter(|s| {
             s.visible
                 && (s
@@ -77,78 +141,106 @@ impl Fonts {
         });
         for span in visible.clone() {
             direct &= span.stroke.is_none()
-                && span.underline.is_none()
-                && span.overline.is_none()
-                && span.line_through.is_none()
                 && span.fill.as_ref().is_some_and(|f| {
                     matches!(f.paint(), usvg::Paint::Color(_)) && f.opacity().get() == 1.
                 });
-            for g in &span.positioned_glyphs {
-                if g.id.0 > u32::from(u16::MAX) {
+            for face in span.positioned_glyphs.chunk_by(|a, b| a.font == b.font) {
+                if face.iter().any(|g| g.id.0 > u32::from(u16::MAX)) {
                     return Err(invalid("SVG glyph ID exceeds the PDF font range"));
                 }
-                direct &= !self.resolve(page, db, g.font)?.color;
+                direct &= !self.resolve(db, face[0].font)?.color;
             }
         }
         for span in visible {
-            let size = span.font_size.get();
-            // A change in translation only needs another text matrix.
-            // Keep the font and the linear part of the transform for the run.
-            let mut remaining = span.positioned_glyphs.as_slice();
-            while let Some(first) = remaining.first() {
-                let font = self.0[&(std::ptr::from_ref(db), first.font)];
-                let base = first.outline_transform();
-                let count = 1 + remaining[1..]
-                    .iter()
-                    .take_while(|g| {
-                        if first.font != g.font {
-                            return false;
-                        }
-                        let t = g.outline_transform();
-                        [base.sx, base.ky, base.kx, base.sy] == [t.sx, t.ky, t.kx, t.sy]
-                    })
-                    .count();
-                let (run, rest) = remaining.split_at(count);
-                remaining = rest;
+            for face in span
+                .positioned_glyphs
+                .chunk_by(|a, b| a.font == b.font && a.font_size() == b.font_size())
+            {
+                let font = self.resolve(db, face[0].font)?;
                 if font.bitmap {
                     continue;
                 }
+                let size = face[0].font_size();
+                let id = font.instance(page, span, size)?;
                 let scale = font.upem / size;
-                let transform = base.pre_scale(scale, scale);
-                if !transform.is_finite() {
-                    return Err(invalid("invalid SVG glyph transform"));
-                }
-                page.content().save_state().transform(matrix(transform));
-                let inverse = transform
-                    .invert()
-                    .ok_or_else(|| invalid("singular SVG glyph transform"))?;
-                let glyphs = run.iter().map(|g| {
-                    let t = g.outline_transform();
-                    let mut point = crate::geom::Point::from_xy(t.tx, t.ty);
-                    inverse.map_point(&mut point);
-                    Glyph {
-                        id: g.id.0 as u16, // checked before emitting text
-                        x: point.x,
-                        y: point.y,
-                        text: &g.text,
+                // Rotated glyphs can use the same font instance. Only a
+                // change in the linear transform needs a new text matrix.
+                for run in face.chunk_by(|a, b| {
+                    let a = a.outline_transform();
+                    let b = b.outline_transform();
+                    [a.sx, a.ky, a.kx, a.sy] == [b.sx, b.ky, b.kx, b.sy]
+                }) {
+                    let base = run[0].outline_transform();
+                    let transform = base.pre_scale(scale, scale);
+                    if !transform.is_finite() {
+                        return Err(invalid("invalid SVG glyph transform"));
                     }
-                });
-                if direct {
-                    let usvg::Paint::Color(c) = span.fill.as_ref().unwrap().paint() else {
-                        unreachable!()
-                    };
-                    page.content().set_fill_rgb(
-                        f32::from(c.red) / 255.,
-                        f32::from(c.green) / 255.,
-                        f32::from(c.blue) / 255.,
-                    );
-                    page.draw_glyphs_iter(font.id, size, glyphs)?;
-                } else {
-                    page.draw_invisible_clustered_glyphs(font.id, size, glyphs.enumerate())?;
+                    page.content().save_state().transform(matrix(transform));
+                    let inverse = transform
+                        .invert()
+                        .ok_or_else(|| invalid("singular SVG glyph transform"))?;
+                    let glyphs = run.iter().map(|g| {
+                        let t = g.outline_transform();
+                        let mut point = crate::geom::Point::from_xy(t.tx, t.ty);
+                        inverse.map_point(&mut point);
+                        Glyph {
+                            id: g.id.0 as u16, // checked before emitting text
+                            x: point.x,
+                            y: point.y,
+                            text: &g.text,
+                        }
+                    });
+                    if direct {
+                        let usvg::Paint::Color(c) = span.fill.as_ref().unwrap().paint() else {
+                            unreachable!()
+                        };
+                        page.content().set_fill_rgb(
+                            f32::from(c.red) / 255.,
+                            f32::from(c.green) / 255.,
+                            f32::from(c.blue) / 255.,
+                        );
+                        page.draw_glyphs_iter(id, size, glyphs)?;
+                    } else {
+                        page.draw_invisible_clustered_glyphs(id, size, glyphs.enumerate())?;
+                    }
+                    page.content().restore_state();
                 }
-                page.content().restore_state();
             }
         }
         Ok(direct)
     }
+}
+
+#[test]
+fn svg_axes_follow_the_face_and_explicit_optical_size_wins() {
+    use usvg::FontVariation as V;
+    let axis = |tag, min_value, def_value, max_value| ttf_parser::VariationAxis {
+        tag: ttf_parser::Tag::from_bytes(tag),
+        min_value,
+        def_value,
+        max_value,
+        name_id: 0,
+        hidden: false,
+    };
+    let axes = [axis(b"wght", 100., 400., 900.), axis(b"opsz", 8., 12., 72.)];
+    let v = [
+        V::new(*b"opsz", 26.),
+        V::new(*b"wght", 1000.),
+        V::new(*b"wdth", 50.),
+    ];
+    assert_eq!(
+        coordinates(&axes, &v, Some(40.)).unwrap(),
+        [(*b"wght", 900.), (*b"opsz", 26.)]
+    );
+    assert_eq!(
+        coordinates(&axes, &[], Some(80.)).unwrap(),
+        [(*b"opsz", 72.)]
+    );
+    assert!(
+        coordinates(&axes, &[V::new(*b"wght", 400.)], Some(12.))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(coordinates(&axes, &[], None).unwrap().is_empty());
+    assert!(coordinates(&axes, &[V::new(*b"wght", f32::NAN)], None).is_err());
 }

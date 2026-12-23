@@ -298,3 +298,71 @@ fn svg_radial_focal_radius_and_coincident_circles() -> Result<(), Box<dyn std::e
         10,
     )
 }
+
+#[test]
+#[ignore = "requires Adwaita Sans, Poppler and Ghostscript"]
+fn svg_variable_text_reuses_each_weight_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+    let mut options = usvg::Options::default();
+    options.fontdb_mut().load_font_data(std::fs::read(
+        std::env::var_os("YUBA_TEST_VARIABLE_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf".into()),
+    )?);
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140">
+    <g font-family="Adwaita Sans" font-size="54">
+    <text x="8" y="55" font-weight="100">HHHH</text>
+    <text x="8" y="125" font-weight="900">HHHH</text>
+    </g></svg>"#,
+        &options,
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(240., 140.)?;
+        page.draw_svg(&tree, PageBox::new(0., 0., 240., 140.), &Options::default())?;
+        page.finish()?;
+    }
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/FontFile2")
+            .count(),
+        2
+    );
+    common::check_first_page(bytes, 240, 140, 2, |program, pixels| {
+        let (thin, heavy) = pixels.split_at(240 * 70 * 3);
+        let ink = |row: &[u8]| row.iter().map(|&x| u64::from(255 - x)).sum::<u64>();
+        assert!(ink(thin) > 0 && ink(heavy) > 2 * ink(thin), "{program}");
+    })
+}
+
+#[test]
+#[ignore = "requires Adwaita Sans, Ghostscript and Poppler"]
+fn svg_decoration_survives_an_unpainted_span() -> Result<(), Box<dyn std::error::Error>> {
+    let mut options = usvg::Options::default();
+    options.fontdb_mut().load_font_data(std::fs::read(
+        std::env::var_os("YUBA_TEST_VARIABLE_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf".into()),
+    )?);
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80">
+    <defs><radialGradient id="g" fr="50%"><stop stop-color="black"/><stop offset="1" stop-color="green"/></radialGradient></defs>
+    <text x="8" y="50" fill="red" text-decoration="underline" font-family="Adwaita Sans" font-size="42"><tspan fill="url(#g)">HHHH</tspan></text></svg>"#,
+        &options,
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(240., 80.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 240., 80.), &Options::default())?;
+    page.finish()?;
+    common::check_first_page(doc.finish()?, 240, 80, 1, |program, raster| {
+        assert!(
+            raster
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|[r, g, b]| *r > 240 && *g < 40 && *b < 40)
+                .count()
+                > 80,
+            "{program}"
+        );
+    })
+}

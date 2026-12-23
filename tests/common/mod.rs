@@ -5,6 +5,28 @@ pub fn check_pixels(
     probes: &[(usize, usize, [u8; 3])],
     tolerance: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_first_page(bytes, width, height, 1, |cmd, raster| {
+        for &(x, y, expected) in probes {
+            let offset = 3 * (y * width + x);
+            let actual = &raster[offset..offset + 3];
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= tolerance),
+                "{cmd} at {x},{y}: {actual:?}"
+            );
+        }
+    })
+}
+
+pub fn check_first_page(
+    bytes: Vec<u8>,
+    width: usize,
+    height: usize,
+    pages: usize,
+    check: impl Fn(&str, &[u8]),
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::{
         io::{Cursor, Write},
         process::{Command, Stdio},
@@ -16,7 +38,7 @@ pub fn check_pixels(
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), pages);
     assert!(!pdf.any_warnings());
     for (cmd, args) in [
         ("pdftoppm", &["-r", "72", "-singlefile", "-"][..]),
@@ -25,6 +47,7 @@ pub fn check_pixels(
             &[
                 "-q",
                 "-dSAFER",
+                "-dLastPage=1",
                 "-dBATCH",
                 "-dNOPAUSE",
                 "-sDEVICE=ppmraw",
@@ -44,17 +67,7 @@ pub fn check_pixels(
         assert!(out.status.success());
         assert!(out.stdout.starts_with(b"P6"));
         let raster = &out.stdout[out.stdout.len() - width * height * 3..];
-        for &(x, y, expected) in probes {
-            let offset = 3 * (y * width + x);
-            let actual = &raster[offset..offset + 3];
-            assert!(
-                actual
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.abs_diff(b) <= tolerance),
-                "{cmd} at {x},{y}: {actual:?}"
-            );
-        }
+        check(cmd, raster);
     }
     Ok(())
 }

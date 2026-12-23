@@ -1594,3 +1594,87 @@ fn external_ua_siblings() {
         }
     }
 }
+
+fn span_checks(verifier: impl Verifier, malformed: bool) -> Vec<Diagnostic> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    for rows in [
+        [
+            vec![(1, 1), (2, 1), (1, 1)],
+            if malformed {
+                vec![(1, 2)]
+            } else {
+                vec![(1, 1), (1, 1)]
+            },
+        ],
+        [vec![(1, 2)], vec![(1, if malformed { 1 } else { 2 })]],
+        [
+            vec![(if malformed { 3 } else { 2 }, 1), (1, 1)],
+            vec![(1, 1)],
+        ],
+    ] {
+        let table = page.tag(&root, Tag::new(Role::Table)).unwrap();
+        let body = page.tag(&table, Tag::new(Role::TBody)).unwrap();
+        let first = page.tag(&body, Tag::new(Role::TR)).unwrap();
+        let second = page.tag(&body, Tag::new(Role::TR)).unwrap();
+        page.close_tag(&table).unwrap();
+        page.close_tag(&body).unwrap();
+        for (row, cells) in [first, second].into_iter().zip(rows).rev() {
+            let wrapper = page.tag(&row, Tag::new(Role::Div)).unwrap();
+            page.close_tag(&row).unwrap();
+            for (row_span, col_span) in cells {
+                let mut cell = Tag::new(Role::TH);
+                cell.custom = Some("MyHeader".into());
+                cell.scope = Some(yuba::TableHeaderScope::Both);
+                cell.row_span = row_span;
+                cell.col_span = col_span;
+                let cell = page.tag(&wrapper, cell).unwrap();
+                page.begin_tag(&cell).unwrap();
+                page.content().rect(5., 5., 5., 5.).fill_nonzero();
+                page.end_mark().unwrap();
+                page.close_tag(&cell).unwrap();
+            }
+            page.close_tag(&wrapper).unwrap();
+        }
+    }
+    page.finish().unwrap();
+    let meta = Metadata {
+        title: Some("Cell spans"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        !malformed,
+        "{issues:?}"
+    );
+    issues
+}
+
+#[test]
+fn ua_spans_follow_logical_rows() {
+    assert!(span_checks(Accept(io::sink()), false).is_empty());
+    let issues = span_checks(Accept(io::sink()), true);
+    for rule in ["yuba.cell-overlap", "yuba.row-width", "yuba.row-span"] {
+        assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_spans() {
+    for malformed in [false, true] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = span_checks(verifier, malformed);
+        if malformed {
+            for rule in ["7.2-15", "7.2-43"] {
+                assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+            }
+        }
+    }
+}

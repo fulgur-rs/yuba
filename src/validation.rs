@@ -11,10 +11,12 @@ use xmp_writer::XmpWriter;
 mod fonts;
 mod headings;
 mod siblings;
+mod tables;
 #[derive(Default)]
 pub(crate) struct UaChecks {
     pub headings: headings::Headings,
     pub siblings: siblings::Siblings,
+    pub tables: tables::Tables,
     pub link_owner: Option<Ref>,
     pub link_contents: Option<Ref>,
 }
@@ -23,6 +25,7 @@ impl UaChecks {
     fn report(self, diagnostics: &mut Vec<Diagnostic>) {
         self.headings.report(diagnostics);
         self.siblings.report(diagnostics);
+        self.tables.report(diagnostics);
         for (object, rule, message) in [
             (
                 self.link_owner,

@@ -226,3 +226,64 @@ fn pattern_rectangle_is_scoped_and_rejects_foreign_resources() -> std::io::Resul
     assert!(String::from_utf8_lossy(&doc.finish()?).contains("7 8 20 30 re\nf\nQ"));
     Ok(())
 }
+
+#[test]
+fn close_nested_drawing_as_a_tile_after_flush() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let bounds = PageBox::new(0., 0., 10., 10.);
+    let matrix = Transform::from_translate(3., 4.);
+    assert!(page.end_group_as_pattern([10., 12.], matrix).is_err());
+    page.content().rect(0., 0., 1., 1.).fill_nonzero();
+    page.flush_content()?;
+    page.begin_group(bounds)?;
+    page.content().rect(0., 0., 5., 10.).fill_nonzero();
+    assert!(page.end_group_as_pattern([0., 12.], matrix).is_err());
+    let tile = page.end_group_as_pattern([10., 12.], matrix)?;
+    page.fill_pattern_rect(&tile, Rect::from_xywh(0., 0., 100., 100.).unwrap())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/PatternType 1").count(), 1);
+    assert!(text.contains("/Matrix [1 0 0 1 3 4]"));
+    assert!(!text.contains("/Subtype /Form"));
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn repeated_tiles_reject_structural_content_at_any_depth() -> std::io::Result<()> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let bounds = PageBox::new(0., 0., 10., 10.);
+    page.begin_group(bounds)?;
+    page.begin_group(bounds)?;
+    page.begin_tag(&root)?;
+    page.content().rect(0., 0., 1., 1.).fill_nonzero();
+    page.end_mark()?;
+    assert!(
+        page.end_group_as_pattern([10.; 2], Transform::identity())
+            .is_err()
+    );
+    let inner = page.end_group(Default::default())?;
+    page.draw_group(&inner)?;
+    assert!(
+        page.end_group_as_pattern([10.; 2], Transform::identity())
+            .is_err()
+    );
+    let outer = page.end_group(Default::default())?;
+    page.draw_group(&outer)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}

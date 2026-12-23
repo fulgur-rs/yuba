@@ -38,6 +38,33 @@ impl<W: Write> Page<'_, W> {
             .inspect_err(|_| self.doc.writer.invalidate())
     }
 
+    /// Close the drawing opened by [Self::begin_group] as a tiling pattern.
+    /// The group's bounds clip the tile. The transform maps tile coordinates
+    /// into default user space. No intermediate form is created.
+    ///
+    /// Invalid geometry and structural tags leave the group open. Tag the
+    /// placement in the parent instead of the repeated contents.
+    pub fn end_group_as_pattern(
+        &mut self,
+        step: [f32; 2],
+        transform: Transform,
+    ) -> Result<Pattern> {
+        validate(step, transform)?;
+        self.check_tile()?;
+        self.take_group()?
+            .write_tile(step, transform)
+            .inspect_err(|_| self.doc.writer.invalidate())
+    }
+
+    fn check_tile(&self) -> Result<()> {
+        let marks = &self.drawing.marks;
+        marks.validate(false, false)?;
+        if marks.tagged_child {
+            return Err(invalid("tagged group cannot be repeated in a pattern"));
+        }
+        Ok(())
+    }
+
     /// Write a single tile clipped to the media box, without creating a page.
     /// Steps specify the nonzero spacing between tile origins in pattern space.
     /// The matrix maps pattern space into default user space.
@@ -47,13 +74,19 @@ impl<W: Write> Page<'_, W> {
         y_step: f32,
         transform: Transform,
     ) -> Result<Pattern> {
-        validate([x_step, y_step], transform)?;
+        let step = [x_step, y_step];
+        validate(step, transform)?;
+        self.check_tile()?;
+        self.write_tile(step, transform)
+    }
+
+    fn write_tile(self, step: [f32; 2], transform: Transform) -> Result<Pattern> {
         let id = self.doc.reserve()?;
         let owner = self.doc.owner.clone();
         self.emit(
             Target::Tile {
                 id,
-                step: [x_step, y_step],
+                step,
                 matrix: paint::matrix(transform),
             },
             |_| {},

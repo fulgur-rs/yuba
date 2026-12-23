@@ -135,6 +135,8 @@ PDF 1.x で欧文を描く場合は `page.draw_standard_text(yuba::StandardFont:
 
 `Page::finish_as_pattern(x_step, y_step, transform)` は MediaBox をタイルの描画範囲とし、タイルの原点を指定した間隔で繰り返します。変換行列はタイルの座標を既定の PDF 座標に移します。タイル内で画像、フォント、透過、グラデーションを使えます。`Page::fill_pattern` に同じパターンを渡して複数のページを塗れます。タイルはページ数に含まれず、タイル内部では本文を分割できません。
 
+描画命令を順に受け取る場合は `page.begin_group(bounds)?` でタイルを開始し、`page.end_group_as_pattern([x_step, y_step], transform)?` で確定できます。中間の Form XObject は作成しません。繰り返すタイルの内部には構造タグを置けないため、親側でパターンの描画をタグ付けしてください。
+
 ページや透過グループの途中では `page.create_pattern(bounds, [x_step, y_step], transform, draw)` でタイルを作成できます。描画関数には専用の描画領域が渡されます。資源は描画中に出力される場合があるため、描画関数がエラーを返した文書は破棄してください。
 
 ## 透過と合成

@@ -254,7 +254,8 @@ impl<'a, W: Write> Page<'a, W> {
         }
     }
 
-    /// Begin a nested Form in local PDF coordinates, saving the parent drawing.
+    /// Begin a nested drawing in local PDF coordinates, saving the parent.
+    /// Close it with [Self::end_group] or [Self::end_group_as_pattern].
     /// The group must be closed before the page can finish.
     pub fn begin_group(&mut self, bounds: Rect) -> Result<()> {
         let settings = PageSettings::new(bounds);
@@ -275,20 +276,23 @@ impl<'a, W: Write> Page<'a, W> {
         Ok(())
     }
 
-    /// Write the nested form and restore the parent. Use draw_group to paint it.
-    pub fn end_group(&mut self, options: crate::GroupOptions) -> Result<crate::Group> {
+    pub(crate) fn take_group(&mut self) -> Result<Page<'_, W>> {
         if self.drawing.scopes != 0 {
             return Err(invalid("active transparency scope"));
         }
         let parent = self.parents.pop().ok_or_else(|| invalid("no open group"))?;
         let drawing = std::mem::replace(&mut self.drawing, parent);
-        let group = Page {
+        Ok(Page {
             doc: self.doc,
             drawing,
             parents: Vec::new(),
             nested: true,
-        }
-        .finish_as_group(options);
+        })
+    }
+
+    /// Write the nested form and restore the parent. Use draw_group to paint it.
+    pub fn end_group(&mut self, options: crate::GroupOptions) -> Result<crate::Group> {
+        let group = self.take_group()?.finish_as_group(options);
         let group = group.inspect_err(|_| self.doc.writer.invalidate())?;
         if group.tagged {
             self.drawing.marks.pending_groups.insert(group.id);

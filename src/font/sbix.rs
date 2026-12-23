@@ -7,31 +7,80 @@ use read_fonts::{
     tables::sbix::{GlyphData, HeaderFlags, Strike},
     types::GlyphId as Id,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-fn resolve<'a>(strike: &Strike<'a>, mut data: GlyphData<'a>) -> Result<GlyphData<'a>> {
-    let mut seen = HashSet::new();
-    while data.graphic_type().to_be_bytes() == *b"dupe" {
-        let id = u16::from_be_bytes(
-            data.data()
-                .try_into()
-                .map_err(|_| invalid("invalid sbix duplicate"))?,
-        );
-        if !seen.insert(id) {
-            return Err(invalid("cyclic sbix duplicate"));
-        }
-        data = strike
-            .glyph_data(Id::new(u32::from(id)))
-            .ok()
-            .flatten()
-            .ok_or_else(|| invalid("missing sbix duplicate target"))?;
+type Image = (crate::ImageId, u32, u32);
+pub(super) type Cache = HashMap<(usize, u16), Image>;
+
+impl<W: Write> Document<W> {
+    fn strike_cache(&mut self, font: FontId) -> &mut Cache {
+        self.fonts[font.slot]
+            .color
+            .as_mut()
+            .unwrap()
+            .sbix
+            .as_mut()
+            .unwrap()
     }
-    Ok(data)
+    // Cache all links to the final image. Aliases retain their own origin
+    // and may point at different image data in each strike.
+    fn strike_image<'a>(
+        &mut self,
+        font: FontId,
+        slot: usize,
+        strike: &Strike<'a>,
+        mut gid: u16,
+        mut data: GlyphData<'a>,
+    ) -> Result<Image> {
+        let mut seen = HashSet::new();
+        let image = loop {
+            if let Some(image) = self.strike_cache(font).get(&(slot, gid)) {
+                break *image;
+            }
+            if data.graphic_type().to_be_bytes() != *b"dupe" {
+                let format = match &data.graphic_type().to_be_bytes() {
+                    b"png " => image::ImageFormat::Png,
+                    b"jpg " => image::ImageFormat::Jpeg,
+                    _ => return Err(invalid("unsupported sbix image format")),
+                };
+                let bytes = data.data();
+                if image::guess_format(bytes).ok() != Some(format) {
+                    return Err(invalid("invalid sbix image header"));
+                }
+                let image = self.register_sized_image(
+                    bytes,
+                    self.glyph_image_limits.clone(),
+                    Default::default(),
+                )?;
+                self.strike_cache(font).insert((slot, gid), image);
+                break image;
+            }
+            if !seen.insert(gid) {
+                return Err(invalid("cyclic sbix duplicate"));
+            }
+            gid = u16::from_be_bytes(
+                data.data()
+                    .try_into()
+                    .map_err(|_| invalid("invalid sbix duplicate"))?,
+            );
+            data = strike
+                .glyph_data(Id::new(u32::from(gid)))
+                .ok()
+                .flatten()
+                .ok_or_else(|| invalid("missing sbix duplicate target"))?;
+        };
+        let cache = self.strike_cache(font);
+        for alias in seen {
+            cache.insert((slot, alias), image);
+        }
+        Ok(image)
+    }
 }
 
 impl<W: Write> Page<'_, W> {
     pub(super) fn sbix_glyph(
         &mut self,
+        font: FontId,
         raw: &FontRef<'_>,
         face: &Face<'_>,
         gid: u16,
@@ -39,7 +88,7 @@ impl<W: Write> Page<'_, W> {
         let table = raw.sbix().map_err(|_| invalid("invalid sbix table"))?;
         let mut best = None;
         // A font may omit the requested glyph in its largest strike.
-        for strike in table.strikes().iter() {
+        for (slot, strike) in table.strikes().iter().enumerate() {
             let strike = strike.map_err(|_| invalid("invalid sbix strike"))?;
             if strike.ppem() == 0 {
                 return Err(invalid("zero sbix ppem"));
@@ -49,12 +98,12 @@ impl<W: Write> Page<'_, W> {
                 .map_err(|_| invalid("invalid sbix offsets"))?
                 && best
                     .as_ref()
-                    .is_none_or(|(s, _): &(Strike<'_>, _)| s.ppem() < strike.ppem())
+                    .is_none_or(|(_, s, _): &(_, Strike<'_>, _)| s.ppem() < strike.ppem())
             {
-                best = Some((strike, data));
+                best = Some((slot, strike, data));
             }
         }
-        let Some((strike, glyph)) = best else {
+        let Some((slot, strike, glyph)) = best else {
             return Ok(None);
         };
         let scale = f32::from(face.units_per_em()) / f32::from(strike.ppem());
@@ -69,21 +118,7 @@ impl<W: Write> Page<'_, W> {
             bbox.map_or(0., |b| f32::from(b.x_min)) + f32::from(glyph.origin_offset_x()) * scale;
         let y =
             bbox.map_or(0., |b| f32::from(b.y_min)) + f32::from(glyph.origin_offset_y()) * scale;
-        let data = resolve(&strike, glyph)?;
-        let format = match &data.graphic_type().to_be_bytes() {
-            b"png " => image::ImageFormat::Png,
-            b"jpg " => image::ImageFormat::Jpeg,
-            _ => return Err(invalid("unsupported sbix image format")),
-        };
-        let bytes = data.data();
-        if image::guess_format(bytes).ok() != Some(format) {
-            return Err(invalid("invalid sbix image header"));
-        }
-        let (id, w, h) = self.doc.register_sized_image(
-            bytes,
-            self.doc.glyph_image_limits.clone(),
-            Default::default(),
-        )?;
+        let (id, w, h) = self.doc.strike_image(font, slot, &strike, gid, glyph)?;
         let rect = Rect::new(x, y, x + w as f32 * scale, y + h as f32 * scale);
         let mut bounds = rect;
         if overlay && let Some(b) = bbox {

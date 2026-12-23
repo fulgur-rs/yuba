@@ -1,17 +1,15 @@
 //! Reusable color artwork for scalable fonts. Keep one group per
 //! painted glyph and palette, without retaining its paths or page commands.
 use super::*;
-use crate::{
-    Group, Transparency,
-    paint::{Color, fill_path},
-};
+use crate::{Group, Transparency};
 use read_fonts::{FontRef, TableProvider};
 use std::collections::HashMap;
 
 pub(super) struct Glyphs {
     pub palette: u16,
-    sbix: bool,
+    pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
+    outlines: HashMap<u16, Option<Group>>,
     upem: f32,
 }
 
@@ -31,10 +29,19 @@ impl Glyphs {
         }
         Ok(Some(Box::new(Self {
             palette,
-            sbix,
+            sbix: sbix.then(Default::default),
             groups: HashMap::new(),
+            outlines: HashMap::new(),
             upem: f32::from(face.units_per_em()),
         })))
+    }
+}
+
+impl<W: Write> Document<W> {
+    /// Limit the number of layers in a newly painted COLR v0 glyph.
+    /// By default only the font format's own limit applies.
+    pub fn set_color_glyph_layer_limit(&mut self, limit: Option<usize>) {
+        self.color_glyph_layer_limit = limit;
     }
 }
 
@@ -57,10 +64,10 @@ impl<W: Write> Page<'_, W> {
                     .ok_or_else(|| invalid("unsupported variation coordinates"))?;
             }
         }
-        let group = if color.sbix {
-            self.sbix_glyph(&raw, &face, gid)?
+        let group = if color.sbix.is_some() {
+            self.sbix_glyph(id, &raw, &face, gid)?
         } else {
-            self.colr_glyph(&raw, &face, gid, palette)?
+            self.colr_glyph(id, &raw, &face, gid, palette)?
         };
         self.doc.fonts[id.slot]
             .color
@@ -73,6 +80,7 @@ impl<W: Write> Page<'_, W> {
 
     fn colr_glyph(
         &mut self,
+        id: FontId,
         raw: &FontRef<'_>,
         face: &Face<'_>,
         gid: u16,
@@ -85,6 +93,13 @@ impl<W: Write> Page<'_, W> {
         else {
             return Ok(None);
         };
+        if self
+            .doc
+            .color_glyph_layer_limit
+            .is_some_and(|limit| layers.len() > limit)
+        {
+            return Err(invalid("COLR glyph exceeds layer budget"));
+        }
         let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
         let first = cpal
             .color_record_indices()
@@ -96,33 +111,23 @@ impl<W: Write> Page<'_, W> {
             .and_then(|v| v.ok())
             .ok_or_else(|| invalid("missing color records"))?;
         let b = face.global_bounding_box();
-        self.begin_group(Rect::new(
+        let bounds = Rect::new(
             b.x_min.into(),
             b.y_min.into(),
             b.x_max.into(),
             b.y_max.into(),
-        ))?;
-        let mut outline = outline::Outline::default();
+        );
+        self.begin_group(bounds)?;
         for i in layers {
             let (layer, index) = colr
                 .v0_layer(i)
                 .map_err(|_| invalid("missing COLR layer"))?;
-            let glyph = GlyphId(layer.to_u16());
-            if glyph.0 >= face.number_of_glyphs() {
+            let gid = layer.to_u16();
+            if gid >= face.number_of_glyphs() {
                 return Err(invalid("invalid layer glyph"));
             }
-            if face.outline_glyph(glyph, &mut outline).is_none() {
-                outline.0.clear();
-                continue;
-            }
-            let path = outline
-                .0
-                .finish()
-                .ok_or_else(|| invalid("invalid COLR path"))?;
-            if index == u16::MAX {
-                // The OpenType foreground is the caller's current fill.
-                crate::paint::append(self.content(), &path);
-                self.content().fill_nonzero();
+            let color = if index == u16::MAX {
+                None
             } else {
                 if index >= cpal.num_palette_entries() {
                     return Err(invalid("invalid palette entry"));
@@ -130,21 +135,73 @@ impl<W: Write> Page<'_, W> {
                 let c = colors
                     .get(usize::from(first) + usize::from(index))
                     .ok_or_else(|| invalid("missing palette entry"))?;
-                let fill = Color::Rgb(c.red(), c.green(), c.blue()).into();
-                match c.alpha() {
-                    0 => {}
-                    255 => fill_path(self.content(), &path, fill),
-                    a => {
-                        self.with_transparency(Transparency::opacity(f32::from(a) / 255.), |p| {
-                            fill_path(p.content(), &path, fill);
-                            Ok(())
-                        })?
-                    }
+                if c.alpha() == 0 {
+                    continue;
                 }
+                Some(c)
+            };
+            let Some(group) = self.layer_outline(id, face, gid, bounds)? else {
+                continue;
+            };
+            let Some(c) = color else {
+                // Foreground layers inherit the fill at the point of use.
+                self.draw_group(&group)?;
+                continue;
+            };
+            let paint = |p: &mut Self| {
+                let [r, g, b] = [c.red(), c.green(), c.blue()].map(|v| f32::from(v) / 255.);
+                p.content().save_state().set_fill_rgb(r, g, b);
+                p.draw_group(&group)?;
+                p.content().restore_state();
+                Ok(())
+            };
+            if c.alpha() == 255 {
+                paint(self)?;
+            } else {
+                self.with_transparency(Transparency::opacity(f32::from(c.alpha()) / 255.), paint)?;
             }
-            outline.0 = path.clear();
         }
         self.end_group(Default::default()).map(Some)
+    }
+
+    // A small layer list can reference the same complex outline thousands
+    // of times. Emit each outline once and retain only its form handle.
+    fn layer_outline(
+        &mut self,
+        id: FontId,
+        face: &Face<'_>,
+        gid: u16,
+        bounds: Rect,
+    ) -> Result<Option<Group>> {
+        if let Some(cached) = self.doc.fonts[id.slot]
+            .color
+            .as_ref()
+            .unwrap()
+            .outlines
+            .get(&gid)
+        {
+            return Ok(cached.clone());
+        }
+        let mut outline = outline::Outline::default();
+        let group = if face.outline_glyph(GlyphId(gid), &mut outline).is_some() {
+            let path = outline
+                .0
+                .finish()
+                .ok_or_else(|| invalid("invalid COLR path"))?;
+            self.begin_group(bounds)?;
+            crate::paint::append(self.content(), &path);
+            self.content().fill_nonzero();
+            Some(self.end_group(Default::default())?)
+        } else {
+            None
+        };
+        self.doc.fonts[id.slot]
+            .color
+            .as_mut()
+            .unwrap()
+            .outlines
+            .insert(gid, group.clone());
+        Ok(group)
     }
 
     pub(super) fn paint_color_glyph(

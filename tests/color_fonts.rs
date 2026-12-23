@@ -62,6 +62,10 @@ fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
         ]));
         loca.push((glyf.len() / 2) as u16);
     }
+    // A contourless glyph with a nonzero lsb exercises sbix origins.
+    if tables.iter().any(|(tag, _)| *tag == b"sbix") {
+        loca[5] = loca[4];
+    }
     tables.extend([
         (b"OS/2", vec![0; 78]),
         (b"glyf", glyf),
@@ -69,7 +73,7 @@ fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
         (b"hhea", hhea),
         (
             b"hmtx",
-            words(&[1000, 0, 1000, 0, 1000, 0, 1000, 400, 1000, 800]),
+            words(&[1000, 0, 1000, 0, 1000, 0, 1000, 100, 1000, 800]),
         ),
         (b"loca", words(&loca)),
         (
@@ -116,7 +120,7 @@ fn color_glyph_is_shared_across_pages() -> Test {
         String::from_utf8_lossy(&bytes)
             .matches("/Subtype /Form")
             .count(),
-        1
+        4
     );
     Ok(())
 }
@@ -270,7 +274,7 @@ fn monochrome_glyphs_in_a_color_font_keep_one_text_object() -> Test {
 }
 
 // Strike with a bitmap for glyph 1 and an alias for glyph 3. Glyph 2
-// has only an outline. Glyph 3 has a nonzero left side bearing.
+// has only an outline. Glyph 3 has xMin=400 and a different side bearing (100).
 fn sbix(alias: u16) -> Arc<Vec<u8>> {
     use image::ImageEncoder;
     let mut png = Vec::new();
@@ -289,9 +293,9 @@ fn sbix_image(alias: u16, tag: &[u8; 4], bytes: &[u8], flags: u16) -> Arc<Vec<u8
     let end = 28 + 8 + bytes.len() as u32;
     // Strike two has a higher resolution but no entries for these glyphs.
     let mut table = words(&[1, flags, 0, 2, 0, 16]);
-    table.extend((16 + end + 10).to_be_bytes());
+    table.extend((16 + end + 20).to_be_bytes());
     table.extend(words(&[10, 72]));
-    for offset in [28, 28, end, end, end + 10, end + 10] {
+    for offset in [28, 28, end, end, end + 10, end + 20] {
         table.extend(offset.to_be_bytes());
     }
     table.extend(words(&[2, 1]));
@@ -300,6 +304,9 @@ fn sbix_image(alias: u16, tag: &[u8; 4], bytes: &[u8], flags: u16) -> Arc<Vec<u8
     table.extend(words(&[0, 2]));
     table.extend(b"dupe");
     table.extend(words(&[alias]));
+    table.extend(words(&[1, 0]));
+    table.extend(b"dupe");
+    table.extend(words(&[3]));
     table.extend(words(&[20, 72]));
     table.extend(28u32.to_be_bytes().repeat(6));
     fixture(vec![(b"sbix", table)])
@@ -413,5 +420,75 @@ fn sbix_jpeg_direct_and_outline_overlay() -> Test {
         100,
         &[(30, 70, [0, 255, 0]), (130, 70, [0, 0, 255])],
         4,
+    )
+}
+
+#[test]
+fn repeated_colr_layers_emit_one_outline() -> Test {
+    let mut colr = words(&[0, 1, 0, 14, 0, 20, 4096, 1, 0, 4096]);
+    colr.extend(words(&[2, 0]).repeat(4096));
+    let cpal = words(&[0, 1, 1, 1, 0, 14, 0, 0, 0xffff]);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(fixture(vec![(b"COLR", colr), (b"CPAL", cpal)]), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let body = String::from_utf8_lossy(&bytes);
+    assert_eq!(body.lines().filter(|l| l.ends_with(" m")).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn color_layer_budget_rejects_before_writing_forms() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_color_glyph_layer_limit(Some(2));
+    let id = doc.register_font(font(u16::MAX), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    assert!(p.draw_glyphs(id, 100., &[GLYPH]).is_err());
+    drop(p);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn sbix_dupe_reuses_decoded_image_in_both_orders() -> Test {
+    for order in [[1, 3, 4], [4, 3, 1]] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(sbix(1), 0, &[])?;
+        for gid in order {
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_glyphs(id, 100., &[Glyph { id: gid, ..GLYPH }])?;
+            page.finish()?;
+            // Subsequent aliases must not invoke the decoder again.
+            let mut limits = yuba::ImageLimits::default();
+            limits.max_alloc = Some(0);
+            doc.set_glyph_image_limits(limits);
+        }
+        assert_eq!(doc.stats().images, 1);
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sbix_does_not_add_side_bearing_without_contours() -> Test {
+    let bytes = sbix(1);
+    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let gid = ttf_parser::GlyphId(4);
+    assert_eq!(face.glyph_hor_side_bearing(gid), Some(800));
+    assert_eq!(face.glyph_bounding_box(gid), None);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(bytes, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[Glyph { id: 4, ..GLYPH }])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[(5, 70, [255; 3]), (15, 70, [255, 0, 0]), (95, 70, [255; 3])],
+        2,
     )
 }

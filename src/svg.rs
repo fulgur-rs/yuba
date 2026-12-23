@@ -50,22 +50,68 @@ fn bounds(r: usvg::NonZeroRect) -> PageBox {
     PageBox::new(r.left(), r.top(), r.right(), r.bottom())
 }
 
+/// A reusable SVG Form XObject. The handle owns no tree or drawing commands.
+#[derive(Debug)]
+pub struct RegisteredSvg {
+    form: crate::DeferredForm,
+    name: String,
+    size: usvg::Size,
+}
+
+fn placement(size: usvg::Size, area: PageBox) -> Result<[f32; 6]> {
+    crate::PageSettings::new(area).validate()?;
+    let sx = (area.x2 - area.x1) / size.width();
+    let sy = (area.y2 - area.y1) / size.height();
+    if !(sx.is_finite() && sy.is_finite() && sx > 0. && sy > 0.) {
+        return Err(invalid("invalid SVG scale"));
+    }
+    Ok([sx, 0., 0., -sy, area.x1, area.y2])
+}
+
 impl<W: Write> Page<'_, W> {
+    /// Emit an SVG once for repeated use on this or subsequent pages.
+    /// The caller can release the tree after registration. Errors during
+    /// rendering invalidate the document as for [Self::draw_svg].
+    pub fn register_svg(&mut self, tree: &usvg::Tree, options: &Options) -> Result<RegisteredSvg> {
+        let size = tree.size();
+        // The form's bounding box clips the SVG in its own coordinate system.
+        self.begin_group(PageBox::new(0., 0., size.width(), size.height()))?;
+        let result = (|| {
+            self.render_svg(tree, options)?;
+            let form = self.doc.reserve_form()?;
+            let id = form.reference(self.doc)?;
+            self.take_group()?.finish_as_form(id)?;
+            Ok(RegisteredSvg {
+                form,
+                name: format!("Svg{}", id.get()),
+                size,
+            })
+        })();
+        result.inspect_err(|_| self.doc.writer.invalidate())
+    }
+
+    /// Place an SVG registered in this document using the same coordinates
+    /// as [Self::draw_svg]. The rectangle may differ for each placement.
+    pub fn draw_registered_svg(&mut self, svg: &RegisteredSvg, area: PageBox) -> Result<()> {
+        let id = svg.form.reference(self.doc)?;
+        let matrix = placement(svg.size, area)?;
+        self.bind_xobject(&svg.name, id)?;
+        self.content()
+            .save_state()
+            .transform(matrix)
+            .x_object(pdf_writer::Name(svg.name.as_bytes()))
+            .restore_state();
+        Ok(())
+    }
+
     /// Draw a resolved SVG into a PDF rectangle. Text is selectable by default.
     /// Errors during rendering invalidate the document.
     pub fn draw_svg(&mut self, tree: &usvg::Tree, area: PageBox, options: &Options) -> Result<()> {
-        crate::PageSettings::new(area).validate()?;
-        let w = tree.size().width();
-        let h = tree.size().height();
-        let sx = (area.x2 - area.x1) / w;
-        let sy = (area.y2 - area.y1) / h;
-        if !(sx.is_finite() && sy.is_finite() && sx > 0. && sy > 0.) {
-            return Err(invalid("invalid SVG scale"));
-        }
+        let matrix = placement(tree.size(), area)?;
         self.content()
             .save_state()
-            .transform([sx, 0., 0., -sy, area.x1, area.y2])
-            .rect(0., 0., w, h)
+            .transform(matrix)
+            .rect(0., 0., tree.size().width(), tree.size().height())
             .clip_nonzero()
             .end_path();
         let result = self.render_svg(tree, options);

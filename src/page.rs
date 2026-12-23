@@ -319,15 +319,15 @@ impl<'a, W: Write> Page<'a, W> {
         &mut self.drawing.content
     }
     pub(crate) fn bind_xobject(&mut self, name: &str, id: Ref) -> Result<()> {
-        if name.is_empty()
-            || name.as_bytes().contains(&0)
-            || self
-                .drawing
-                .xobjects
-                .get(name)
-                .is_some_and(|old| *old != id)
-        {
+        if name.is_empty() || name.as_bytes().contains(&0) {
             return Err(invalid("invalid XObject name or conflicting definition"));
+        }
+        if let Some(old) = self.drawing.xobjects.get(name) {
+            return if *old == id {
+                Ok(())
+            } else {
+                Err(invalid("invalid XObject name or conflicting definition"))
+            };
         }
         self.drawing.xobjects.insert(name.to_owned(), id);
         Ok(())

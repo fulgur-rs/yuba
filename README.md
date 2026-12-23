@@ -240,6 +240,8 @@ cargo run --features pdf --example import -- input.pdf > output.pdf
 
 `svg` feature を有効にすると、`yuba::svg::usvg::Tree` を `page.draw_svg(&tree, bounds, &options)?` で PDF の矩形に描画できます。座標は PDF の左下原点です。SVG 全体を指定した幅と高さに合わせ、矩形からはみ出した部分を切り取ります。元の縦横比を保つ場合は同じ比率の矩形を渡します。
 
+同じ SVG を繰り返す場合は、最初のページで `let svg = page.register_svg(&tree, &options)?;` として Form XObject に書き出します。登録後はツリーを解放できます。同じ文書内の各ページで `page.draw_registered_svg(&svg, bounds)?;` を呼ぶと、配置ごとに大きさを変えて共有できます。
+
 SVG の始円半径に対応するため、公開型を usvg 0.48 系と tiny-skia-path 0.12 系に更新しました。以前の版で作成したツリーやパスを渡すコードでは、依存バージョンを合わせるか、Yuba が再公開する `yuba::svg::usvg` と `yuba::geom` を使ってください。
 
 ```sh

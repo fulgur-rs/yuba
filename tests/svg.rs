@@ -436,3 +436,54 @@ fn solid_paths_combine_only_opaque_fill_first_paints() -> Result<(), Box<dyn std
         3,
     )
 }
+
+fn repeated_svg() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 40.)?;
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><path fill="red" d="M-10 -5H30V5H-10Z"/></svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let svg = page.register_svg(&tree, &Options::default())?;
+    drop(tree);
+    page.draw_registered_svg(&svg, PageBox::new(10., 10., 50., 30.))?;
+    page.draw_registered_svg(&svg, PageBox::new(60., 0., 80., 40.))?;
+    page.finish()?;
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_registered_svg(&svg, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    let mut other = Document::new(Vec::new())?;
+    let mut page = other.start_page(10., 10.)?;
+    assert!(
+        page.draw_registered_svg(&svg, PageBox::new(0., 0., 10., 10.))
+            .is_err()
+    );
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn registered_svg_reuses_forms_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+    let pdf = repeated_svg()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/Subtype /Form").count(), 2);
+    assert_eq!(text.matches(" Do").count(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn registered_svg_scales_and_clips_each_placement() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_first_page(repeated_svg()?, 100, 40, 2, |cmd, pixels| {
+        for (x, y, expected) in [
+            (20, 15, [255, 0, 0]),
+            (20, 25, [255; 3]),
+            (55, 15, [255; 3]),
+            (70, 5, [255, 0, 0]),
+            (70, 25, [255; 3]),
+            (90, 5, [255; 3]),
+        ] {
+            let i = (100 * y + x) * 3;
+            assert_eq!(&pixels[i..i + 3], &expected, "{cmd} at {x},{y}");
+        }
+    })
+}

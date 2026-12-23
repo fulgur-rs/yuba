@@ -21,3 +21,15 @@ See [Development and testing](README.md#development-and-testing) for PDF checks 
 Explain the purpose of the change and how you tested it. Include a regression test for bug fixes. When changing the public API, update the README or [examples](examples/) as needed.
 
 Unless you explicitly state otherwise, contributions you submit for inclusion in Yuba are licensed under the same [MIT OR Apache-2.0 terms](README.md#license) as Yuba.
+
+## Releases
+
+[Release-plz](.github/workflows/release-plz.yml) runs on the public `fulgur-rs/yuba` repository on pushes to `main` or by manual dispatch on `main`. While the repository is private, the workflow skips all jobs.
+
+Before the first release, make the repository public and add `mitsuru` as a required reviewer for the [release environment](https://github.com/fulgur-rs/yuba/settings/environments). Keep deployments restricted to the `main` branch. Check that GitHub Actions can create pull requests.
+
+1. Run **Release-plz** on `main` to open or update the release PR. The first release should be `0.1.0`. Version `0.0.0` only reserved the name and has no Git tag, so replace the first changelog's comparison link with `https://github.com/fulgur-rs/yuba/releases/tag/v0.1.0`.
+2. Review the version, changelog, tests and `cargo package --list` output. Merge the release PR only when ready to publish.
+3. Approve the deployment in GitHub. Verify the crate on crates.io and the tag and release on GitHub.
+
+The publish job uses release-plz's built-in OIDC support. Keep the [crates.io Trusted Publisher](https://crates.io/crates/yuba/settings) set to repository `fulgur-rs/yuba`, workflow `release-plz.yml` and environment `release`. No long-lived registry secret is needed.

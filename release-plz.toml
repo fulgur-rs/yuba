@@ -1,0 +1,3 @@
+[workspace]
+# Only publish commits associated with a release-plz PR.
+release_always = false

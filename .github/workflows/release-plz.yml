@@ -1,0 +1,84 @@
+name: Release-plz
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-release-commit:
+    if: github.repository == 'fulgur-rs/yuba' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      is_release: ${{ steps.check.outputs.is_release }}
+    steps:
+      - name: Identify a merged release PR from this repository
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Reject ambiguous matches, including forks using the release branch prefix.
+          is_release=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              [.[] | select((.head.ref // "") | startswith("release-plz-"))]
+              | length == 1 and (.[0] |
+                  .head.repo.full_name == $repo and .base.ref == "main" and
+                  .merged_at != null and .merge_commit_sha == $sha)')
+          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
+
+  release-pr:
+    needs: check-release-commit
+    if: needs.check-release-commit.outputs.is_release == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare release-plz
+        run: |
+          rustup default stable
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          bash tools/release/install-release-plz.sh
+      - name: Create or update the release PR
+        env:
+          GIT_TOKEN: ${{ github.token }}
+        run: release-plz release-pr --forge github --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+
+  release:
+    needs: check-release-commit
+    if: needs.check-release-commit.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare release-plz
+        run: |
+          rustup default stable
+          bash tools/release/install-release-plz.sh
+      - name: Publish with crates.io Trusted Publishing
+        env:
+          GIT_TOKEN: ${{ github.token }}
+        run: release-plz release --forge github

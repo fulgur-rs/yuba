@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   check-release-commit:
-    if: github.repository == 'fulgur-rs/yuba' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    if: github.repository == 'fulgur-rs/yuba' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,7 +62,7 @@ jobs:
 
   release:
     needs: check-release-commit
-    if: needs.check-release-commit.outputs.is_release == 'true'
+    if: needs.check-release-commit.outputs.is_release == 'true' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
     environment: release
     permissions:

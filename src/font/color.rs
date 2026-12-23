@@ -1,4 +1,4 @@
-//! A COLR v0 glyph is a sequence of filled outlines. Keep one group per
+//! Reusable color artwork for scalable fonts. Keep one group per
 //! painted glyph and palette, without retaining its paths or page commands.
 use super::*;
 use crate::{
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 pub(super) struct Glyphs {
     pub palette: u16,
+    sbix: bool,
     groups: HashMap<u16, Option<Group>>,
     upem: f32,
 }
@@ -20,14 +21,17 @@ impl Glyphs {
             .raw_face()
             .table(Tag::from_bytes(b"COLR"))
             .is_some_and(|v| v.starts_with(&[0, 0]));
-        if !v0 && palette == 0 {
+        let sbix = !v0 && face.tables().sbix.is_some();
+        if !v0 && !sbix && palette == 0 {
             return Ok(None);
         }
-        if !v0 || face.color_palettes().is_none_or(|n| palette >= n.get()) {
+        if (v0 && face.color_palettes().is_none_or(|n| palette >= n.get())) || (!v0 && palette != 0)
+        {
             return Err(invalid("unavailable COLR palette"));
         }
         Ok(Some(Box::new(Self {
             palette,
+            sbix,
             groups: HashMap::new(),
             upem: f32::from(face.units_per_em()),
         })))
@@ -46,17 +50,39 @@ impl<W: Write> Page<'_, W> {
         let bytes = data.as_ref().as_ref();
         let raw =
             FontRef::from_index(bytes, font.index).map_err(|_| invalid("invalid color font"))?;
+        let mut face = Face::parse(bytes, font.index).map_err(|_| invalid("invalid color face"))?;
+        if face.is_variable() {
+            for (tag, v) in &font.axes {
+                face.set_variation(Tag::from_bytes(tag), *v)
+                    .ok_or_else(|| invalid("unsupported variation coordinates"))?;
+            }
+        }
+        let group = if color.sbix {
+            self.sbix_glyph(&raw, &face, gid)?
+        } else {
+            self.colr_glyph(&raw, &face, gid, palette)?
+        };
+        self.doc.fonts[id.slot]
+            .color
+            .as_mut()
+            .unwrap()
+            .groups
+            .insert(gid, group.clone());
+        Ok(group)
+    }
+
+    fn colr_glyph(
+        &mut self,
+        raw: &FontRef<'_>,
+        face: &Face<'_>,
+        gid: u16,
+        palette: u16,
+    ) -> Result<Option<Group>> {
         let colr = raw.colr().map_err(|_| invalid("invalid COLR table"))?;
         let Some(layers) = colr
             .v0_base_glyph(read_fonts::types::GlyphId::new(u32::from(gid)))
             .map_err(|_| invalid("invalid COLR base glyphs"))?
         else {
-            self.doc.fonts[id.slot]
-                .color
-                .as_mut()
-                .unwrap()
-                .groups
-                .insert(gid, None);
             return Ok(None);
         };
         let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
@@ -69,13 +95,6 @@ impl<W: Write> Page<'_, W> {
             .color_records_array()
             .and_then(|v| v.ok())
             .ok_or_else(|| invalid("missing color records"))?;
-        let mut face = Face::parse(bytes, font.index).map_err(|_| invalid("invalid color face"))?;
-        if face.is_variable() {
-            for (tag, v) in &font.axes {
-                face.set_variation(Tag::from_bytes(tag), *v)
-                    .ok_or_else(|| invalid("unsupported variation coordinates"))?;
-            }
-        }
         let b = face.global_bounding_box();
         self.begin_group(Rect::new(
             b.x_min.into(),
@@ -125,14 +144,7 @@ impl<W: Write> Page<'_, W> {
             }
             outline.0 = path.clear();
         }
-        let group = self.end_group(Default::default())?;
-        self.doc.fonts[id.slot]
-            .color
-            .as_mut()
-            .unwrap()
-            .groups
-            .insert(gid, Some(group.clone()));
-        Ok(Some(group))
+        self.end_group(Default::default()).map(Some)
     }
 
     pub(super) fn paint_color_glyph(

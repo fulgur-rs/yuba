@@ -26,6 +26,13 @@ struct Entry {
 const CAPACITY: usize = 255;
 
 impl<W: Write> Document<W> {
+    /// Configure decoder limits for subsequent bitmap glyphs (CBDT and sbix).
+    /// Cached glyphs are not decoded again. Image dimensions are strict,
+    /// while decoder allocation limits are best effort.
+    pub fn set_glyph_image_limits(&mut self, limits: crate::ImageLimits) {
+        self.glyph_image_limits = limits;
+    }
+
     pub(super) fn bitmap_glyph(&mut self, id: FontId, gid: u16, cid: u16) -> Result<(Ref, u8)> {
         let index = usize::from(
             cid.checked_sub(1)
@@ -57,10 +64,7 @@ impl<W: Write> Document<W> {
             {
                 return Err(invalid("invalid or unsupported bitmap glyph"));
             }
-            let mut limits = crate::ImageLimits::default();
-            limits.max_image_width = Some(raster.width.into());
-            limits.max_image_height = Some(raster.height.into());
-            let key = self.register_image(raster.data, limits)?;
+            let key = self.register_image(raster.data, self.glyph_image_limits.clone())?;
             let scale = 1000. / f32::from(raster.pixels_per_em);
             let x = f32::from(raster.x) * scale;
             let y = f32::from(raster.y) * scale;

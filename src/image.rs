@@ -221,6 +221,15 @@ impl<W: Write> Document<W> {
         limits: crate::ImageLimits,
         options: ImageOptions,
     ) -> Result<ImageId> {
+        self.register_sized_image(data, limits, options)
+            .map(|(id, _, _)| id)
+    }
+    pub(crate) fn register_sized_image(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<(ImageId, u32, u32)> {
         use ::image::{DynamicImage, ImageFormat, ImageReader};
         use zune_jpeg::{
             JpegDecoder,
@@ -265,7 +274,7 @@ impl<W: Write> Document<W> {
                         })?;
                         self.images.insert(key, id);
                     }
-                    return Ok(key);
+                    return Ok((key, w, h));
                 }
             }
             Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
@@ -280,12 +289,13 @@ impl<W: Write> Document<W> {
             DynamicImage::ImageRgba8(_) => PixelFormat::Rgba,
             _ => return Err(invalid("expected 8-bit image samples")),
         };
-        self.register_pixels_with_options(
+        let id = self.register_pixels_with_options(
             image.width(),
             image.height(),
             format,
             image.as_bytes(),
             options,
-        )
+        )?;
+        Ok((id, image.width(), image.height()))
     }
 }

@@ -15,6 +15,20 @@ fn words(values: &[u16]) -> Vec<u8> {
 // Minimal outline font. The base glyph is a solid square. Its color
 // replacement consists of two separate bars and a foreground stripe.
 fn font(last_color: u16) -> Arc<Vec<u8>> {
+    let mut cpal = words(&[0, 2, 2, 4, 0, 16, 0, 2]);
+    cpal.extend([
+        0, 0, 255, 255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255,
+    ]);
+    fixture(vec![
+        (
+            b"COLR",
+            words(&[0, 1, 0, 14, 0, 20, 3, 1, 0, 3, 2, 0, 3, 1, 4, last_color]),
+        ),
+        (b"CPAL", cpal),
+    ])
+}
+
+fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
     let mut head = vec![0; 54];
     head[0..2].copy_from_slice(&1u16.to_be_bytes());
     head[12..16].copy_from_slice(&0x5f0f3cf5u32.to_be_bytes());
@@ -48,16 +62,7 @@ fn font(last_color: u16) -> Arc<Vec<u8>> {
         ]));
         loca.push((glyf.len() / 2) as u16);
     }
-    let mut cpal = words(&[0, 2, 2, 4, 0, 16, 0, 2]);
-    cpal.extend([
-        0, 0, 255, 255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255,
-    ]);
-    let tables = [
-        (
-            b"COLR",
-            words(&[0, 1, 0, 14, 0, 20, 3, 1, 0, 3, 2, 0, 3, 1, 4, last_color]),
-        ),
-        (b"CPAL", cpal),
+    tables.extend([
         (b"OS/2", vec![0; 78]),
         (b"glyf", glyf),
         (b"head", head),
@@ -71,8 +76,10 @@ fn font(last_color: u16) -> Arc<Vec<u8>> {
             b"maxp",
             words(&[1, 0, 5, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         ),
-    ];
-    let mut buf = words(&[1, 0, 9, 128, 3, 16]);
+    ]);
+    tables.sort_by_key(|v| v.0);
+    let count = tables.len() as u16;
+    let mut buf = words(&[1, 0, count, 128, 3, 16 * (count - 8)]);
     buf.resize(12 + tables.len() * 16, 0);
     for (i, (tag, data)) in tables.into_iter().enumerate() {
         let offset = buf.len() as u32;
@@ -260,4 +267,151 @@ fn monochrome_glyphs_in_a_color_font_keep_one_text_object() -> Test {
         1
     );
     Ok(())
+}
+
+// Strike with a bitmap for glyph 1 and an alias for glyph 3. Glyph 2
+// has only an outline. Glyph 3 has a nonzero left side bearing.
+fn sbix(alias: u16) -> Arc<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &[255, 0, 0].repeat(16),
+            4,
+            4,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    sbix_image(alias, b"png ", &png, 1)
+}
+
+fn sbix_image(alias: u16, tag: &[u8; 4], bytes: &[u8], flags: u16) -> Arc<Vec<u8>> {
+    let end = 28 + 8 + bytes.len() as u32;
+    // Strike two has a higher resolution but no entries for these glyphs.
+    let mut table = words(&[1, flags, 0, 2, 0, 16]);
+    table.extend((16 + end + 10).to_be_bytes());
+    table.extend(words(&[10, 72]));
+    for offset in [28, 28, end, end, end + 10, end + 10] {
+        table.extend(offset.to_be_bytes());
+    }
+    table.extend(words(&[2, 1]));
+    table.extend(tag);
+    table.extend(bytes);
+    table.extend(words(&[0, 2]));
+    table.extend(b"dupe");
+    table.extend(words(&[alias]));
+    table.extend(words(&[20, 72]));
+    table.extend(28u32.to_be_bytes().repeat(6));
+    fixture(vec![(b"sbix", table)])
+}
+
+#[test]
+fn circular_sbix_is_an_error() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(sbix(3), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        page.draw_glyphs(id, 100., &[Glyph { id: 3, ..GLYPH }])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sbix_positions_duplicates_and_missing_strikes() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(sbix(1), 0, &[])?;
+    let mut page = doc.start_page(300., 100.)?;
+    page.draw_glyphs(
+        id,
+        100.,
+        &[
+            GLYPH,
+            Glyph {
+                id: 2,
+                x: 100.,
+                text: "川",
+                ..GLYPH
+            },
+            Glyph {
+                id: 3,
+                x: 200.,
+                text: "空",
+                ..GLYPH
+            },
+        ],
+    )?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/Subtype /Image")
+            .count(),
+        1
+    );
+    common::check_pixels(
+        bytes,
+        300,
+        100,
+        &[
+            (10, 70, [255; 3]),
+            (30, 70, [255, 0, 0]),
+            (30, 45, [255; 3]),
+            (110, 70, [0; 3]),
+            (235, 70, [255; 3]),
+            (245, 45, [255, 0, 0]),
+            (245, 85, [255; 3]),
+        ],
+        2,
+    )
+}
+
+#[test]
+fn sbix_checks_limits_before_embedding() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_width = Some(3);
+    doc.set_glyph_image_limits(limits);
+    let id = doc.register_font(sbix(1), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(page.draw_glyphs(id, 100., &[GLYPH]).is_err());
+    drop(page);
+    assert_eq!(doc.stats().images, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sbix_jpeg_direct_and_outline_overlay() -> Test {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode(
+        &[0, 255, 0].repeat(16),
+        4,
+        4,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let image = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 1), 0, &[])?;
+    let overlay = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 3), 0, &[])?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.content().set_fill_rgb(0., 0., 1.);
+    page.draw_glyphs(image, 100., &[GLYPH])?;
+    page.draw_glyphs(overlay, 100., &[Glyph { x: 100., ..GLYPH }])?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/DCTDecode")
+            .count(),
+        1
+    );
+    assert!(bytes.windows(jpeg.len()).any(|w| w == jpeg));
+    common::check_pixels(
+        bytes,
+        200,
+        100,
+        &[(30, 70, [0, 255, 0]), (130, 70, [0, 0, 255])],
+        4,
+    )
 }

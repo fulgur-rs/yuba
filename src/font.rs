@@ -1,7 +1,8 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
 mod bitmap;
-mod colr;
+mod color;
 mod outline;
+mod sbix;
 use crate::{
     Document, Page,
     writer::{Writer, invalid},
@@ -110,7 +111,7 @@ pub(crate) struct Font {
     pub key: String,
     reference: Option<Ref>,
     bitmap: Option<Vec<bitmap::Bank>>,
-    color: Option<Box<colr::Glyphs>>,
+    color: Option<Box<color::Glyphs>>,
     map: GlyphRemapper,
     text: BTreeMap<u16, String>,
 }
@@ -155,7 +156,7 @@ impl<W: Write> Document<W> {
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         let bitmap = bitmap::supported(&face).then(Vec::new);
-        let color = colr::Glyphs::new(&face, palette)?;
+        let color = color::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
             color,
             bitmap,

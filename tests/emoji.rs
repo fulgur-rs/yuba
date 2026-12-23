@@ -164,3 +164,35 @@ fn malformed_bitmap() {
     assert!(page.draw_glyphs(id, 64., &[g]).is_err());
     assert!(page.finish().is_err() || doc.finish().is_err());
 }
+
+#[test]
+#[ignore = "requires Noto Color Emoji"]
+fn bitmap_respects_glyph_limits() {
+    let bytes = emoji();
+    let gid = ttf_parser::Face::parse(&bytes, 0)
+        .unwrap()
+        .glyph_index('😀')
+        .unwrap()
+        .0;
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_height = Some(1);
+    doc.set_glyph_image_limits(limits);
+    let font = doc.register_font(bytes, 0, &[]).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    assert!(
+        page.draw_glyphs(
+            font,
+            32.,
+            &[Glyph {
+                id: gid,
+                x: 10.,
+                y: 20.,
+                text: "😀"
+            }]
+        )
+        .is_err()
+    );
+    drop(page);
+    assert_eq!(doc.stats().images, 0);
+}

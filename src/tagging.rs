@@ -225,7 +225,29 @@ impl Element {
     }
 }
 
+// Retain the first offending reference per rule, even after close_tag
+// has released the element. Custom roles use their mapped standard role.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TagChecks {
+    pub(crate) figure: Option<Ref>,
+    pub(crate) formula: Option<Ref>,
+}
+
+impl TagChecks {
+    fn observe(&mut self, id: Ref, tag: &Tag) {
+        let first = match tag.role {
+            Role::Figure => &mut self.figure,
+            Role::Formula => &mut self.formula,
+            _ => return,
+        };
+        if tag.actual_text.is_none() && tag.alt.as_deref().is_none_or(str::is_empty) {
+            first.get_or_insert(id);
+        }
+    }
+}
+
 pub(crate) struct Structure {
+    pub(crate) checks: TagChecks,
     root: Ref,
     document: Ref,
     open: BTreeMap<Ref, Element>,
@@ -335,6 +357,7 @@ impl<W: Write> Document<W> {
             let root = self.writer.reserve()?;
             let document = self.writer.reserve()?;
             self.tags = Some(Box::new(Structure {
+                checks: TagChecks::default(),
                 root,
                 document,
                 open: Default::default(),
@@ -352,6 +375,7 @@ impl<W: Write> Document<W> {
         if let Some(name) = &tag.custom {
             tree.roles.insert(name.clone(), tag.role);
         }
+        tree.checks.observe(id, &tag);
         tree.open.insert(
             id,
             Element {

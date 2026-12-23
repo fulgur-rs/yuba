@@ -137,7 +137,7 @@ impl Targets {
     }
     fn check_document(
         self,
-        tagged: bool,
+        tags: Option<crate::tagging::TagChecks>,
         display_title: bool,
         files: crate::attachment::Associations,
         metadata: &Metadata<'_>,
@@ -151,7 +151,7 @@ impl Targets {
                     message: message.into(),
                 })
             };
-            if !tagged && profile.requires_tagging() {
+            if tags.is_none() && profile.requires_tagging() {
                 report("yuba.structure", "missing document structure tree");
             }
             use crate::attachment::Associations;
@@ -179,6 +179,28 @@ impl Targets {
             if profile == Profile::Ua1 {
                 if metadata.title.is_none_or(|title| title.trim().is_empty()) {
                     report("yuba.title", "missing document title in XMP");
+                }
+                // Yuba emits the XMP title and description with xml:lang=x-default.
+                if (metadata.title.is_some() || metadata.description.is_some())
+                    && metadata.language.is_none_or(|lang| lang.trim().is_empty())
+                {
+                    report(
+                        "yuba.language",
+                        "default XMP text requires a document language",
+                    );
+                }
+                if let Some(tags) = tags {
+                    for (rule, role, first) in [
+                        ("yuba.figure-alt", "Figure", tags.figure),
+                        ("yuba.formula-alt", "Formula", tags.formula),
+                    ] {
+                        if let Some(id) = first {
+                            report(
+                                rule,
+                                &format!("{role} object {} needs Alt or ActualText", id.get()),
+                            );
+                        }
+                    }
                 }
                 if !display_title {
                     report("yuba.display-title", "DisplayDocTitle must be true");
@@ -291,7 +313,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     }
     /// Validate the exact candidate. Validator I/O errors abort both modes.
     /// Diagnostics from the verifier come first. Yuba also checks its structure
-    /// tree for tagged profiles and the XMP title and viewer preference for UA-1.
+    /// tree for tagged profiles. UA-1 checks include the title, language of
+    /// default XMP text, title display and the first Figure and Formula missing
+    /// alternative text or replacement text.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
     /// These checks cover only part of each profile and still require a verifier.
@@ -313,7 +337,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let version = self.version();
         let pages = self.pages;
         let files = self.files.associations();
-        let tagged = self.tags.is_some();
+        let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {
             catalog.metadata(id);
@@ -342,7 +366,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
-        targets.check_document(tagged, display_title, files, metadata, &mut diagnostics);
+        targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;
         } else if mode == Mode::Report {

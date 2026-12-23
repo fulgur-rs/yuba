@@ -420,7 +420,12 @@ fn local_checks_gate_claims_even_if_verifier_misses_defects() {
                 .iter()
                 .map(|d| d.rule.as_str())
                 .collect::<Vec<_>>(),
-            ["yuba.structure", "yuba.title", "yuba.display-title"]
+            [
+                "yuba.structure",
+                "yuba.title",
+                "yuba.language",
+                "yuba.display-title"
+            ]
         );
         assert!(diagnostics.iter().all(|d| d.profile == Profile::Ua1));
         assert_eq!(out.ends_with(b"%%EOF\n"), mode == Mode::Report);
@@ -559,5 +564,81 @@ fn external_attachment_diagnostics() {
             "{diagnostics:?}"
         );
         assert_eq!(diagnostics.last().unwrap().rule, local);
+    }
+}
+
+fn tagged_candidate(verifier: impl Verifier, valid: bool, count: usize) -> Vec<Diagnostic> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    for i in 0..count {
+        let mut page = doc.start_page(100., 100.).unwrap();
+        for role in [Role::Figure, Role::Formula] {
+            let describe = valid || i % 2 == 1;
+            let mut tag = Tag::new(role);
+            if role == Role::Figure {
+                tag.custom = Some("Chart".into());
+                tag.alt = Some(if describe { "Bar" } else { "" }.into());
+            } else if describe {
+                tag.actual_text = Some("−".into());
+            }
+            let id = page.tag(&root, tag).unwrap();
+            page.begin_tag(&id).unwrap();
+            page.content()
+                .rect(10., if role == Role::Figure { 10. } else { 50. }, 20., 4.)
+                .fill_nonzero();
+            page.end_mark().unwrap();
+            if i + 1 != count {
+                page.close_tag(&id).unwrap();
+            }
+        }
+        page.finish().unwrap();
+        if i + 1 != count {
+            assert_eq!(doc.stats().open_tags, 1);
+        }
+    }
+    let meta = Metadata {
+        title: Some("Report"),
+        language: valid.then_some("en-US"),
+        ..Default::default()
+    };
+    let (pdf, diagnostics) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&pdf).contains("pdfuaid:part"),
+        valid,
+        "{diagnostics:?}"
+    );
+    diagnostics
+}
+
+#[test]
+fn ua_tag_checks_survive_close_and_bound_diagnostics() {
+    for n in [1, 128] {
+        assert!(tagged_candidate(Accept(io::sink()), true, n).is_empty());
+        let issues = tagged_candidate(Accept(io::sink()), false, n);
+        assert_eq!(issues.len(), 3);
+        for rule in ["yuba.figure-alt", "yuba.formula-alt", "yuba.language"] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|d| d.profile == Profile::Ua1 && d.rule == rule)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_tag_checks() {
+    for valid in [true, false] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = tagged_candidate(verifier, valid, 2);
+        if !valid {
+            for rule in ["7.2-33", "7.3-1", "7.7-1"] {
+                assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+            }
+        }
     }
 }

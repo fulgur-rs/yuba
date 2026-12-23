@@ -316,3 +316,68 @@ fn tagging_requirements_follow_the_combined_profiles() {
     }
     assert!(Targets::UA1.requires_tagging());
 }
+
+#[cfg(feature = "verapdf")]
+#[test]
+fn candidate_budget_counts_the_entire_pdf_before_invoking_verapdf() {
+    let mut candidate = Vec::new();
+    let mut doc =
+        Document::new_checked(Vec::new(), Targets::UA1, Probe(&mut candidate, true)).unwrap();
+    doc.start_page(50., 50.).unwrap().finish().unwrap();
+    doc.finish_checked(&Metadata::default(), Mode::Strict, |_| {})
+        .unwrap();
+    let size = candidate.len() as u64;
+    let dir = tempfile::tempdir().unwrap();
+    for limit in [size - 1, size] {
+        let verifier = VeraPdf::with_limits(
+            dir.path().join("missing-verapdf"),
+            VeraPdfLimits {
+                max_candidate_bytes: Some(limit),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut doc = Document::new_checked(&mut out, Targets::UA1, verifier).unwrap();
+        doc.start_page(50., 50.).unwrap().finish().unwrap();
+        let err = doc
+            .finish_checked(&Metadata::default(), Mode::Report, |_| {})
+            .unwrap_err();
+        if limit < size {
+            assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        } else {
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+        assert!(!out.ends_with(b"%%EOF\n"));
+        assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn report_budget_aborts_validation_before_publishing_any_tail() -> io::Result<()> {
+    let program = std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into());
+    for limit in [0, 1 << 20] {
+        let verifier = VeraPdf::with_limits(
+            &program,
+            VeraPdfLimits {
+                max_report_bytes: Some(limit),
+                ..Default::default()
+            },
+        )?;
+        let mut out = Vec::new();
+        let mut doc = Document::new_checked(&mut out, Targets::UA1, verifier)?;
+        doc.start_page(50., 50.)?.finish()?;
+        let result = doc.finish_checked(&Metadata::default(), Mode::Report, |_| {});
+        if limit == 0 {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+            assert!(!out.ends_with(b"%%EOF\n"));
+        } else {
+            assert!(!result?.1.is_empty());
+            assert!(out.ends_with(b"%%EOF\n"));
+        }
+        assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+    }
+    Ok(())
+}

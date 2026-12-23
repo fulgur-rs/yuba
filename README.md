@@ -396,7 +396,7 @@ cargo run --release --example attach -- --compress < input.bin > report.pdf
 - `Mode::Strict` で不合格になると出力は未完成です。出力先の途中データは破棄してください。`io::Error` の内部の `Rejected` から診断一覧を取得できます。
 - `Mode::Report` で不合格になると、適合宣言を除いた PDF と候補に対する診断一覧を返します。検証器の異常や入出力エラーでは、どちらのモードでも出力を中断します。
 
-任意の `verapdf` feature は `validation::VeraPdf::new("verapdf")?` で使える CLI アダプターを提供します。信頼できる実行ファイルを指定してください。検証用に匿名の一時ファイルに PDF 一式を保存し、プロファイルごとに JVM を起動します。サーバーではディスク容量と外部プロセスのリソースを別途管理してください。外部検証テストは veraPDF 1.30.4 で確認しており、実行パスは `VERAPDF` で指定できます。
+任意の `verapdf` feature は `validation::VeraPdf::new("verapdf")?` で使える CLI アダプターを提供します。信頼できる実行ファイルを指定してください。検証用に匿名の一時ファイルに PDF 一式を保存し、プロファイルごとに JVM を起動します。`VeraPdf::with_limits` と `VeraPdfLimits` で、候補 PDF 全体のバイト数と各プロファイルの XML レポートのバイト数に個別の上限を設けられます。既定ではどちらも無制限です。超過時は Report モードでもエラーを返し、PDF の末尾を出力しません。サーバーでは外部プロセスのメモリや実行時間も別途管理してください。外部検証テストは veraPDF 1.30.4 で確認しており、実行パスは `VERAPDF` で指定できます。
 
 ## 構成
 

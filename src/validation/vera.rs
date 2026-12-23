@@ -2,10 +2,22 @@ use super::{Diagnostic, Profile, Targets, Verifier};
 use crate::writer::invalid;
 use std::{
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
 };
+
+/// Per-document resource limits for [VeraPdf::with_limits].
+/// Both defaults are unlimited. Exceeding either limit aborts verification
+/// with [io::ErrorKind::FileTooLarge], even in [super::Mode::Report].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VeraPdfLimits {
+    /// Bytes written to the anonymous candidate file, including its trailer.
+    pub max_candidate_bytes: Option<u64>,
+    /// XML bytes accepted from each profile invocation. This limits the
+    /// report input, not the memory used by the XML parser or the JVM.
+    pub max_report_bytes: Option<u64>,
+}
 
 /// Optional veraPDF CLI adapter. Supply a trusted executable (tested with
 /// 1.30.4). Each requested profile runs separately. An anonymous temporary
@@ -27,10 +39,19 @@ use std::{
 pub struct VeraPdf {
     executable: PathBuf,
     file: File,
+    remaining: u64,
+    report_limit: u64,
 }
 impl VeraPdf {
     pub fn new(executable: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_limits(executable, VeraPdfLimits::default())
+    }
+
+    /// Apply caller-supplied resource limits independently of the PDF profile.
+    pub fn with_limits(executable: impl Into<PathBuf>, limits: VeraPdfLimits) -> io::Result<Self> {
         Ok(Self {
+            remaining: limits.max_candidate_bytes.unwrap_or(u64::MAX),
+            report_limit: limits.max_report_bytes.unwrap_or(u64::MAX),
             executable: executable.into(),
             file: tempfile::tempfile()?,
         })
@@ -38,7 +59,15 @@ impl VeraPdf {
 }
 impl Write for VeraPdf {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
+        if buf.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "veraPDF candidate exceeds byte limit",
+            ));
+        }
+        let n = self.file.write(buf)?;
+        self.remaining -= n as u64;
+        Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
@@ -56,7 +85,7 @@ impl Verifier for VeraPdf {
                 Profile::Archive(a) => a.to_string(),
             };
             self.file.rewind()?;
-            let result = Command::new(&self.executable)
+            let mut child = Command::new(&self.executable)
                 .args([
                     "--format",
                     "xml",
@@ -66,10 +95,31 @@ impl Verifier for VeraPdf {
                     &flavor,
                 ])
                 .stdin(self.file.try_clone()?)
-                .output()?;
-            let xml = std::str::from_utf8(&result.stdout)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut report = Vec::new();
+            // Probe one byte past the inclusive limit. Close the pipe before
+            // waiting, including when reading failed or output was excessive.
+            let read = child
+                .stdout
+                .take()
+                .expect("piped stdout")
+                .take(self.report_limit.saturating_add(1))
+                .read_to_end(&mut report);
+            if read.is_err() || report.len() as u64 > self.report_limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                read?;
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "veraPDF report exceeds byte limit",
+                ));
+            }
+            let status = child.wait()?;
+            let xml = std::str::from_utf8(&report)
                 .map_err(|_| invalid("invalid veraPDF report encoding"))?;
-            errors.extend(parse(xml, profile, &label, result.status.code())?);
+            errors.extend(parse(xml, profile, &label, status.code())?);
         }
         Ok(errors)
     }

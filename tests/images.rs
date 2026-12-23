@@ -1055,3 +1055,84 @@ fn embedded_png_webp_profiles_follow_color_planes() -> Result<(), Box<dyn std::e
     }
     Ok(())
 }
+
+#[test]
+fn jpeg_orientation_comes_from_a_real_exif_marker() -> std::io::Result<()> {
+    for value in 1..=8 {
+        let mut jpeg = INKS[0].to_vec();
+        let mut app =
+            b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        app.extend([value, 0, 0, 0, 0, 0, 0, 0]);
+        jpeg.splice(2..2, app);
+        let metadata = yuba::jpeg_metadata(&jpeg)?;
+        assert_eq!(metadata.orientation.unwrap().to_exif(), value);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn oriented_placements_reuse_one_image() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = [
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 255,
+    ];
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_pixels(3, 2, PixelFormat::Rgb, &samples)?;
+    let mut page = doc.start_page(320., 40.)?;
+    let mut probes = Vec::new();
+    for i in 0..8 {
+        let orientation = yuba::ImageOrientation::from_exif(i + 1).unwrap();
+        let mut image = image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(3, 2, samples.to_vec()).unwrap(),
+        );
+        image.apply_orientation(orientation);
+        let x = 40 * usize::from(i) + 3;
+        let w = image.width() as usize * 10;
+        let h = image.height() as usize * 10;
+        page.draw_image_oriented(
+            id,
+            PageBox::new(x as f32, 4., (x + w) as f32, (4 + h) as f32),
+            orientation,
+        )?;
+        for (u, v, pixel) in image.to_rgb8().enumerate_pixels() {
+            probes.push((
+                x + 10 * u as usize + 5,
+                36 - h + 10 * v as usize + 5,
+                pixel.0,
+            ));
+        }
+    }
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches("/Subtype /Image")
+            .count(),
+        1
+    );
+    common::check_pixels(pdf, 320, 40, &probes, 0)
+}
+
+#[test]
+fn jpeg_big_endian_orientation_requires_one_bounded_short() -> std::io::Result<()> {
+    let read = |tiff: &[u8]| -> std::io::Result<Option<yuba::ImageOrientation>> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(((tiff.len() + 8) as u16).to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(tiff);
+        jpeg.extend([0xff, 0xda]);
+        Ok(yuba::jpeg_metadata(&jpeg)?.orientation)
+    };
+    let tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x07\0\0";
+    assert_eq!(read(tiff)?, Some(yuba::ImageOrientation::Rotate270FlipH));
+    for n in 0..tiff.len() {
+        assert_eq!(read(&tiff[..n])?, None);
+    }
+    for index in [4, 8, 12, 14, 18, 19] {
+        let mut invalid = *tiff;
+        invalid[index] = 255;
+        assert_eq!(read(&invalid)?, None);
+    }
+    Ok(())
+}

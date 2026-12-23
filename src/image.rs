@@ -51,8 +51,49 @@ pub struct JpegMetadata {
     pub icc_bytes: usize,
     /// An APP1 marker is present, possibly carrying Exif orientation.
     pub has_app1: bool,
+    /// Orientation from a single recognized Exif APP1 segment. Missing,
+    /// ambiguous and unreadable orientation metadata yield `None`.
+    pub orientation: Option<crate::ImageOrientation>,
     /// An APP2 marker contains metadata other than an ICC profile.
     pub has_other_app2: bool,
+}
+
+// Only the primary TIFF directory describes the stored image. Never
+// follow pointers to thumbnails, nested directories or out-of-line values.
+fn exif_orientation(tiff: &[u8]) -> Option<crate::ImageOrientation> {
+    let little = match tiff.get(..4)? {
+        b"II\x2a\0" => true,
+        b"MM\0\x2a" => false,
+        _ => return None,
+    };
+    let short = if little {
+        u16::from_le_bytes
+    } else {
+        u16::from_be_bytes
+    };
+    let long = if little {
+        u32::from_le_bytes
+    } else {
+        u32::from_be_bytes
+    };
+    let offset = long(*tiff[4..].first_chunk()?) as usize;
+    if offset < 8 {
+        return None;
+    }
+    let directory = tiff.get(offset..)?;
+    let count = usize::from(short(*directory.first_chunk()?));
+    let entries = directory[2..].as_chunks::<12>().0.get(..count)?;
+    for entry in entries {
+        if short([entry[0], entry[1]]) == 0x112
+            && short([entry[2], entry[3]]) == 3
+            && long(entry[4..8].try_into().ok()?) == 1
+        {
+            return crate::ImageOrientation::from_exif(
+                short([entry[8], entry[9]]).try_into().ok()?,
+            );
+        }
+    }
+    None
 }
 
 /// Inspect JPEG marker headers without allocating or reading entropy data.
@@ -91,6 +132,11 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
             }
             meta.icc_bytes += body.len() - 14;
         } else if marker == 0xe1 {
+            meta.orientation = if meta.has_app1 {
+                None
+            } else {
+                body.strip_prefix(b"Exif\0\0").and_then(exif_orientation)
+            };
             meta.has_app1 = true;
         } else if marker == 0xe2 {
             meta.has_other_app2 = true;
@@ -491,6 +537,19 @@ impl<W: Write> Page<'_, W> {
 
     /// Draw a registered image in a rectangle in the current PDF coordinate system.
     pub fn draw_image(&mut self, image: ImageId, bounds: PageBox) -> Result<()> {
+        self.draw_image_oriented(image, bounds, crate::ImageOrientation::NoTransforms)
+    }
+
+    /// Draw an image with an Exif rotation or reflection using only the
+    /// placement matrix. The bounds describe the final oriented rectangle.
+    /// Reuse the same image ID for placements with different orientations.
+    pub fn draw_image_oriented(
+        &mut self,
+        image: ImageId,
+        bounds: PageBox,
+        orientation: crate::ImageOrientation,
+    ) -> Result<()> {
+        use crate::ImageOrientation::*;
         let id = *self
             .doc
             .images
@@ -501,12 +560,24 @@ impl<W: Write> Page<'_, W> {
         if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
             return Err(invalid("invalid image bounds"));
         }
+        // The image occupies the unit square in PDF's bottom-up coordinates.
+        let PageBox { x1, y1, x2, y2 } = bounds;
+        let matrix = match orientation {
+            NoTransforms => [w, 0., 0., h, x1, y1],
+            FlipHorizontal => [-w, 0., 0., h, x2, y1],
+            FlipVertical => [w, 0., 0., -h, x1, y2],
+            Rotate180 => [-w, 0., 0., -h, x2, y2],
+            Rotate90 => [0., -h, w, 0., x1, y2],
+            Rotate270 => [0., h, -w, 0., x2, y1],
+            Rotate90FlipH => [0., -h, -w, 0., x2, y2],
+            Rotate270FlipH => [0., h, w, 0., x1, y1],
+        };
         let name = format!("Im{}", id.get());
         self.bind_xobject(&name, id)?;
         self.drawing
             .content
             .save_state()
-            .transform([w, 0., 0., h, bounds.x1, bounds.y1])
+            .transform(matrix)
             .x_object(Name(name.as_bytes()))
             .restore_state();
         Ok(())

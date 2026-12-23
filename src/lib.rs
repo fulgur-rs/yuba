@@ -53,8 +53,11 @@ pub mod paint;
 pub mod svg;
 #[cfg(feature = "text")]
 pub mod text;
+/// Geometry and checked scalar types shared by native drawing operations.
 pub mod geom {
-    pub use tiny_skia_path::{Path, PathBuilder, PathSegment, Point, Rect, Transform};
+    pub use tiny_skia_path::{
+        NormalizedF32, Path, PathBuilder, PathSegment, Point, Rect, Size, Transform,
+    };
 }
 use pdf_writer::{Ref, writers::Catalog};
 use std::io::{Result, Write};

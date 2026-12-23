@@ -20,7 +20,8 @@ mod number_tree;
 mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
 pub use tagging::{
-    ArtifactType, ContentId, DeferredAnnotations, ListNumbering, Role, TableHeaderScope, Tag, TagId,
+    ArtifactSubtype, ArtifactType, ContentId, DeferredAnnotations, ListNumbering, Role,
+    TableHeaderScope, Tag, TagId,
 };
 mod metadata;
 pub use metadata::{Metadata, Timestamp};

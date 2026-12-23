@@ -590,3 +590,42 @@ fn deferred_forms_keep_their_page_until_every_source_resolves() -> std::io::Resu
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+fn pagination_subtypes_are_versioned_and_balanced() -> std::io::Result<()> {
+    use yuba::ArtifactSubtype;
+    for version in [(1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let mut page = doc.start_page(80., 80.)?;
+        for invalid in [
+            ArtifactSubtype::LineNumber,
+            ArtifactSubtype::Redaction,
+            ArtifactSubtype::Custom(pdf_writer::Name(b"PageNum")),
+        ] {
+            assert!(page.begin_pagination_artifact(invalid).is_err());
+        }
+        for (kind, min) in [
+            (ArtifactSubtype::Header, (1, 7)),
+            (ArtifactSubtype::Footer, (1, 7)),
+            (ArtifactSubtype::PageNumber, (2, 0)),
+        ] {
+            let result = page.begin_pagination_artifact(kind);
+            if version < min {
+                assert!(result.is_err());
+                continue;
+            }
+            result?;
+            assert!(page.begin_artifact(ArtifactType::Layout).is_err());
+            page.end_mark()?;
+        }
+        page.begin_artifact(ArtifactType::Pagination)?;
+        page.end_mark()?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let data = String::from_utf8_lossy(&bytes);
+        assert_eq!(data.contains("/Subtype /Footer"), version >= (1, 7));
+        assert_eq!(data.contains("/Subtype /Header"), version >= (1, 7));
+        assert_eq!(data.contains("/Subtype /PageNum"), version >= (2, 0));
+    }
+    Ok(())
+}

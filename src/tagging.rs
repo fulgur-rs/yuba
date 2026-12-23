@@ -4,7 +4,9 @@ use crate::{
     number_tree::NumberTree,
     writer::{Writer, invalid},
 };
-pub use pdf_writer::types::{ArtifactType, ListNumbering, StructRole as Role, TableHeaderScope};
+pub use pdf_writer::types::{
+    ArtifactSubtype, ArtifactType, ListNumbering, StructRole as Role, TableHeaderScope,
+};
 use pdf_writer::{
     Name, Ref, TextStr,
     types::TabOrder,
@@ -566,18 +568,51 @@ impl<W: Write> Page<'_, W> {
     }
     /// Mark a decoration or repeated item without allocating a structure entry.
     pub fn begin_artifact(&mut self, kind: ArtifactType) -> Result<()> {
+        self.start_artifact(kind, None)
+    }
+
+    /// Begin a header, footer, watermark or numbered pagination artifact.
+    /// Subtypes require PDF 1.7, with page and Bates numbers added in 2.0.
+    pub fn begin_pagination_artifact(&mut self, subtype: ArtifactSubtype<'_>) -> Result<()> {
+        let min = match subtype {
+            ArtifactSubtype::Header | ArtifactSubtype::Footer | ArtifactSubtype::Watermark => {
+                (1, 7)
+            }
+            ArtifactSubtype::PageNumber | ArtifactSubtype::Bates => (2, 0),
+            ArtifactSubtype::LineNumber
+            | ArtifactSubtype::Redaction
+            | ArtifactSubtype::Custom(_) => {
+                return Err(invalid("expected a standard pagination artifact"));
+            }
+        };
+        if self.doc.version() < min {
+            return Err(invalid("artifact subtype unavailable for this PDF version"));
+        }
+        self.start_artifact(ArtifactType::Pagination, Some(subtype))
+    }
+
+    fn start_artifact(
+        &mut self,
+        kind: ArtifactType,
+        subtype: Option<ArtifactSubtype<'_>>,
+    ) -> Result<()> {
         self.check_sequence()?;
         if (kind == ArtifactType::Background && self.doc.version() < (1, 7))
             || (kind == ArtifactType::Inline && self.doc.version() < (2, 0))
         {
             return Err(invalid("artifact type unavailable for this PDF version"));
         }
-        self.drawing
-            .content
-            .begin_marked_content_with_properties(Name(b"Artifact"))
-            .properties()
-            .artifact()
-            .kind(kind);
+        {
+            let mut mark = self
+                .drawing
+                .content
+                .begin_marked_content_with_properties(Name(b"Artifact"));
+            let mut artifact = mark.properties().artifact();
+            artifact.kind(kind);
+            if let Some(subtype) = subtype {
+                artifact.subtype(subtype);
+            }
+        }
         self.drawing.marks.active = true;
         Ok(())
     }

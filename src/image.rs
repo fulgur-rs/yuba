@@ -1,7 +1,7 @@
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::{Name, Ref};
-use std::io::{Result, Write};
+use std::io::{Read, Result, Write};
 
 /// Eight-bit interleaved samples in top-to-bottom order. Alpha is unassociated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,106 @@ pub struct ImageOptions {
 /// Content identifier. Register the same image separately in each document.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ImageId([u8; 32]);
+
+/// Pull one color or opacity plane into the compressor's input buffer.
+struct Samples<I>(I);
+impl<I: Iterator<Item = u8>> Read for Samples<I> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        for (n, dst) in out.iter_mut().enumerate() {
+            let Some(v) = self.0.next() else { return Ok(n) };
+            *dst = v;
+        }
+        Ok(out.len())
+    }
+}
+
+enum PlaneData<'a> {
+    Jpeg(&'a [u8]),
+    Deflated(&'a [u8]),
+    Samples(&'a mut dyn Read),
+}
+
+struct ImagePlane {
+    width: u32,
+    height: u32,
+    interpolate: bool,
+}
+
+impl ImagePlane {
+    fn write<W: Write>(
+        &self,
+        writer: &mut crate::writer::Writer<W>,
+        space: Space,
+        mask: Option<Ref>,
+        data: PlaneData<'_>,
+    ) -> Result<Ref> {
+        let ascii = writer.ascii;
+        let filter = match data {
+            PlaneData::Jpeg(_) => Name(b"DCTDecode"),
+            _ => Name(b"FlateDecode"),
+        };
+        // Preserve batching for small images and icon grids.
+        let buffered = match data {
+            PlaneData::Deflated(bytes) => Some(bytes),
+            PlaneData::Jpeg(bytes) if bytes.len() < crate::writer::BATCH_BYTES => Some(bytes),
+            _ => None,
+        };
+        if let Some(bytes) = buffered {
+            let encoded = writer.stream_data(bytes)?;
+            let id = writer.reserve()?;
+            writer.object(id, |chunk| {
+                let mut image = chunk.image_xobject(id, encoded.bytes());
+                image
+                    .width(self.width as i32)
+                    .height(self.height as i32)
+                    .bits_per_component(8);
+                space.write(image.color_space());
+                encoded.filters(&mut image, Some(filter));
+                if self.interpolate {
+                    image.interpolate(true);
+                }
+                if let Some(mask) = mask {
+                    image.s_mask(mask);
+                }
+            })?;
+            return Ok(id);
+        }
+        let (id, ()) = writer.stream(
+            |dict| {
+                dict.pair(Name(b"Type"), Name(b"XObject"))
+                    .pair(Name(b"Subtype"), Name(b"Image"))
+                    .pair(Name(b"Width"), self.width as i32)
+                    .pair(Name(b"Height"), self.height as i32)
+                    .pair(Name(b"BitsPerComponent"), 8);
+                space.write(
+                    dict.insert(Name(b"ColorSpace"))
+                        .start::<pdf_writer::writers::ColorSpace>(),
+                );
+                if self.interpolate {
+                    dict.pair(Name(b"Interpolate"), true);
+                }
+                if let Some(id) = mask {
+                    dict.pair(Name(b"SMask"), id);
+                }
+                crate::stream_data::filters(dict, ascii, Some(filter));
+            },
+            |out| match data {
+                PlaneData::Jpeg(bytes) if !ascii => {
+                    for block in bytes.chunks(crate::writer::BATCH_BYTES) {
+                        out.write_all(block)?;
+                    }
+                    Ok(())
+                }
+                PlaneData::Jpeg(mut bytes) => {
+                    crate::stream_data::copy(&mut bytes, out, true, false)
+                }
+                PlaneData::Samples(samples) => crate::stream_data::copy(samples, out, ascii, true),
+                PlaneData::Deflated(_) => unreachable!(),
+            },
+        )?;
+        Ok(id)
+    }
+}
 
 impl<W: Write> Document<W> {
     fn image_space(
@@ -117,6 +217,42 @@ impl<W: Write> Document<W> {
         if self.images.contains_key(&key) {
             return Ok(key);
         }
+        let plane = ImagePlane {
+            width,
+            height,
+            interpolate,
+        };
+        if data.len() >= crate::writer::BATCH_BYTES {
+            let mask = if alpha && data.chunks_exact(stride).any(|p| p[colors] != 255) {
+                let mut samples = Samples(data.chunks_exact(stride).map(|p| p[colors]));
+                Some(plane.write(
+                    &mut self.writer,
+                    Space {
+                        channels: 1,
+                        profile: None,
+                    },
+                    None,
+                    PlaneData::Samples(&mut samples),
+                )?)
+            } else {
+                None
+            };
+            let emit = |samples: &mut dyn Read| {
+                plane.write(&mut self.writer, space, mask, PlaneData::Samples(samples))
+            };
+            let id = match format {
+                Rgba => emit(&mut Samples(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|[r, g, b, _]| [*r, *g, *b]),
+                ))?,
+                GrayAlpha => emit(&mut Samples(data.as_chunks::<2>().0.iter().map(|p| p[0])))?,
+                _ => emit(&mut &data[..])?,
+            };
+            self.images.insert(key, id);
+            return Ok(key);
+        }
         // Separate the planes in fixed blocks, without allocating a second raster.
         let mut pixels = ZlibEncoder::new(Vec::new(), Compression::fast());
         let mut mask = None;
@@ -136,49 +272,27 @@ impl<W: Write> Document<W> {
                 gray.write_all(&opacity[..n])?;
             }
             if !opaque {
-                mask = Some(self.image_plane(
-                    width,
-                    height,
+                mask = Some(plane.write(
+                    &mut self.writer,
                     Space {
                         channels: 1,
                         profile: None,
                     },
-                    &gray.finish()?,
                     None,
-                    interpolate,
+                    PlaneData::Deflated(&gray.finish()?),
                 )?);
             }
         } else {
             pixels.write_all(data)?;
         }
-        let id = self.image_plane(width, height, space, &pixels.finish()?, mask, interpolate)?;
+        let id = plane.write(
+            &mut self.writer,
+            space,
+            mask,
+            PlaneData::Deflated(&pixels.finish()?),
+        )?;
         self.images.insert(key, id);
         Ok(key)
-    }
-    fn image_plane(
-        &mut self,
-        w: u32,
-        h: u32,
-        space: Space,
-        bytes: &[u8],
-        mask: Option<Ref>,
-        interpolate: bool,
-    ) -> Result<Ref> {
-        let data = self.writer.stream_data(bytes)?;
-        let id = self.reserve()?;
-        self.object(id, |chunk| {
-            let mut image = chunk.image_xobject(id, data.bytes());
-            image.width(w as i32).height(h as i32).bits_per_component(8);
-            space.write(image.color_space());
-            data.filters(&mut image, Some(Name(b"FlateDecode")));
-            if interpolate {
-                image.interpolate(true);
-            }
-            if let Some(mask) = mask {
-                image.s_mask(mask);
-            }
-        })?;
-        Ok(id)
     }
 }
 impl<W: Write> Page<'_, W> {
@@ -254,6 +368,7 @@ impl<W: Write> Document<W> {
                 ) && info.pixel_density == 8
                     && matches!(info.components, 1 | 3)
                 {
+                    i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
                     let mut hash = blake3::Hasher::new();
                     let space = self.image_space(info.components as usize, options, &mut hash)?;
                     hash.update(b"JPEG")
@@ -261,17 +376,13 @@ impl<W: Write> Document<W> {
                         .update(data);
                     let key = ImageId(hash.finalize().into());
                     if !self.images.contains_key(&key) {
-                        let data = self.writer.stream_data(data)?;
-                        let id = self.reserve()?;
-                        self.object(id, |chunk| {
-                            let mut image = chunk.image_xobject(id, data.bytes());
-                            image.width(w as i32).height(h as i32).bits_per_component(8);
-                            space.write(image.color_space());
-                            if options.interpolate {
-                                image.interpolate(true);
-                            }
-                            data.filters(&mut image, Some(Name(b"DCTDecode")));
-                        })?;
+                        let plane = ImagePlane {
+                            width: w,
+                            height: h,
+                            interpolate: options.interpolate,
+                        };
+                        let id =
+                            plane.write(&mut self.writer, space, None, PlaneData::Jpeg(data))?;
                         self.images.insert(key, id);
                     }
                     return Ok((key, w, h));

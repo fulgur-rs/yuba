@@ -124,3 +124,171 @@ fn interpolation_distinguishes_both_color_and_alpha_planes() -> std::io::Result<
     );
     Ok(())
 }
+
+#[test]
+fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Cursor, Write};
+    #[derive(Default)]
+    struct Output(Vec<u8>);
+    impl Write for Output {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(buf.len() <= 65536, "single write of {} bytes", buf.len());
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for ascii in [false, true] {
+        for (kind, stride, alpha) in [
+            (PixelFormat::Rgb, 3, false),
+            (PixelFormat::Cmyk, 4, false),
+            (PixelFormat::Rgba, 4, true),
+            (PixelFormat::GrayAlpha, 2, true),
+            (PixelFormat::Gray, 1, false),
+        ] {
+            let mut doc = if ascii {
+                Document::new_ascii(Output::default(), (1, 7))?
+            } else {
+                Document::new(Output::default())?
+            };
+            if alpha {
+                doc.use_srgb()?;
+            }
+            let mut pixels = vec![0; 257 * 331 * stride];
+            blake3::Hasher::new().finalize_xof().fill(&mut pixels);
+            let id = doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?;
+            assert_eq!(
+                id,
+                doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?
+            );
+            let mut page = doc.start_page(257., 331.)?;
+            page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
+            page.finish()?;
+            let bytes = doc.finish()?.0;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = flpdf::Pdf::open_with_options(
+                Cursor::new(bytes),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            let mut planes = Vec::new();
+            for (id, entry) in pdf.get_xref_table() {
+                if matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                    let obj = pdf.get_object_handle(id);
+                    if obj.type_name()? == "stream" {
+                        let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+                        if data.len() >= 257 * 331 {
+                            planes.push((obj.try_get_stream_dict()?, data));
+                        }
+                    }
+                }
+            }
+            assert_eq!(planes.len(), 1 + usize::from(alpha));
+            let channels = stride - usize::from(alpha);
+            let color: Vec<_> = pixels
+                .chunks_exact(stride)
+                .flat_map(|p| p[..channels].iter().copied())
+                .collect();
+            let (image, _) = planes.iter().find(|(_, p)| p.as_slice() == color).unwrap();
+            if alpha {
+                let mask: Vec<_> = pixels.chunks_exact(stride).map(|p| p[channels]).collect();
+                assert_eq!(
+                    image
+                        .try_get_key(b"/ColorSpace")?
+                        .try_get_array_item(0)?
+                        .as_name()
+                        .unwrap(),
+                    b"ICCBased"
+                );
+                let soft = image.try_get_key(b"/SMask")?;
+                assert!(soft.is_indirect());
+                assert_eq!(
+                    soft.try_get_stream_dict()?
+                        .try_get_key(b"/ColorSpace")?
+                        .as_name()
+                        .unwrap(),
+                    b"DeviceGray"
+                );
+                assert_eq!(
+                    soft.get_stream_data(flpdf::DecodeLevel::Generalized)?
+                        .as_slice(),
+                    mask
+                );
+            }
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn large_jpeg_keeps_original_bytes_in_both_modes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut samples = vec![0; 512 * 512 * 3];
+    blake3::Hasher::new().finalize_xof().fill(&mut samples);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+        &samples,
+        512,
+        512,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    assert!(jpeg.len() > 65536);
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        let image = doc.register_image(&jpeg, Default::default())?;
+        assert_eq!(image, doc.register_image(&jpeg, Default::default())?);
+        let mut page = doc.start_page(64., 64.)?;
+        page.draw_image(image, PageBox::new(0., 0., 64., 64.))?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        assert!(!ascii || bytes.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut matches = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if let flpdf::XrefEntry::Uncompressed { .. } = entry {
+                let object = pdf.get_object_handle(id);
+                if object.type_name()? != "stream" {
+                    continue;
+                }
+                let dict = object.try_get_stream_dict()?;
+                if dict.try_get_key(b"/Subtype")?.as_name().as_deref() != Some(b"Image") {
+                    continue;
+                }
+                let filters = dict.try_get_key(b"/Filter")?;
+                let data = if ascii {
+                    assert_eq!(
+                        filters.try_get_array_item(1)?.as_name().unwrap(),
+                        b"DCTDecode"
+                    );
+                    // Decode only the outer ASCII85 layer to compare the original JPEG.
+                    let outer = filters.try_get_array_item(0)?;
+                    assert_eq!(outer.as_name().unwrap(), b"ASCII85Decode");
+                    dict.replace_key(b"/Filter", outer)?;
+                    object.get_stream_data(flpdf::DecodeLevel::Generalized)?
+                } else {
+                    assert_eq!(filters.as_name().unwrap(), b"DCTDecode");
+                    object.get_raw_stream_data()?
+                };
+                assert_eq!(data.as_slice(), jpeg);
+                matches += 1;
+            }
+        }
+        assert_eq!(matches, 1);
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

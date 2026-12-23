@@ -971,10 +971,14 @@ fn annotation_tag_can_follow_multiple_pages_and_marked_content()
     }
     let parent = doc.tag(Some(&root), Tag::new(Role::P))?;
     let link = doc.tag_annotations(&parent, Tag::new(Role::Link), reserved)?;
+    let objects = doc.stats().open_tag_child_bytes;
+    assert!(objects > 0);
     for mark in marks {
         doc.attach_tag(&link, &mark)?;
     }
+    assert!(doc.stats().open_tag_child_bytes > objects);
     doc.close_tag(&link)?;
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
     let bytes = doc.finish()?;
     let mut pdf = flpdf::Pdf::open_with_options(
         std::io::Cursor::new(bytes),
@@ -1142,5 +1146,76 @@ fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::
     };
     let (_, issues) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
     assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}
+
+#[test]
+fn open_tag_child_storage_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let section = doc.tag(Some(&root), Tag::new(Role::Sect))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let first = page.tag(&section, Tag::new(Role::P))?;
+    page.begin_tag(&first)?;
+    page.end_mark()?;
+    page.finish()?;
+    // One child per open element, including a marked-content reference.
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
+    doc.close_tag(&first)?;
+    for _ in 1..4096 {
+        let p = doc.tag(Some(&section), Tag::new(Role::P))?;
+        doc.close_tag(&p)?;
+    }
+    assert_eq!(doc.stats().open_tags, 2);
+    assert_eq!(
+        doc.stats().open_tag_child_bytes,
+        4096 * size_of::<pdf_writer::Ref>()
+    );
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_tag(&section)?;
+    page.end_mark()?;
+    let last = page.tag(&section, Tag::new(Role::Span))?;
+    page.close_tag(&last)?;
+    page.finish()?;
+    // A late MCID must not widen the existing array of 4096 references.
+    assert!(doc.stats().open_tag_child_bytes < 4096 * 2 * size_of::<pdf_writer::Ref>());
+    doc.close_tag(&section)?;
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let children = pdf
+        .root_handle()?
+        .try_get_key(b"/StructTreeRoot")?
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/K")?;
+    assert_eq!(
+        children
+            .try_get_array_item(4095)?
+            .try_get_key(b"/S")?
+            .try_get_name()?,
+        b"/P"
+    );
+    assert_eq!(
+        children
+            .try_get_array_item(4096)?
+            .try_get_key(b"/MCID")?
+            .try_get_int_value()?,
+        0
+    );
+    assert_eq!(
+        children
+            .try_get_array_item(4097)?
+            .try_get_key(b"/S")?
+            .try_get_name()?,
+        b"/Span"
+    );
+    assert!(!pdf.any_warnings());
     Ok(())
 }

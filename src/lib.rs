@@ -97,6 +97,9 @@ pub struct DocumentStats {
     pub open_tags: usize,
     /// Completed pages awaiting logical ownership of one or more marked sequences.
     pub pending_tag_pages: usize,
+    /// Heap capacity in bytes of partially assigned MCID parent arrays for
+    /// completed pages and forms. Excludes lookup tables and open elements.
+    pub pending_tag_parent_bytes: usize,
 }
 
 /// A forward-only PDF. Call finish explicitly to emit the index and trailer.
@@ -248,6 +251,7 @@ impl<W: Write> Document<W> {
             form_fields: self.fields.as_deref().map_or(0, forms::Fields::len),
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
             images: self.images.len(),
+            pending_tag_parent_bytes: self.tags.as_ref().map_or(0, |tree| tree.parent_bytes),
             pending_tag_pages: self
                 .tags
                 .as_deref()

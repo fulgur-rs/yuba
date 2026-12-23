@@ -309,6 +309,7 @@ fn deferred_marks_preserve_reading_order_and_release_page_indices()
         spans.push((start, end));
     }
     assert_eq!(doc.stats().pending_tag_pages, 34);
+    assert!(doc.stats().pending_tag_parent_bytes > 0);
     let p = doc.tag(Some(&root), Tag::new(Role::P))?;
     for (i, (start, end)) in spans.into_iter().rev().enumerate() {
         doc.attach_tag(&p, &start)?;
@@ -318,6 +319,7 @@ fn deferred_marks_preserve_reading_order_and_release_page_indices()
         assert!(doc.attach_tag(&p, &end).is_err());
         assert_eq!(doc.stats().pending_tag_pages, 33 - i);
     }
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
     let mut pdf = flpdf::Pdf::open_with_options(
         std::io::Cursor::new(doc.finish()?),
         flpdf::PdfOpenOptions {
@@ -627,5 +629,40 @@ fn pagination_subtypes_are_versioned_and_balanced() -> std::io::Result<()> {
         assert_eq!(data.contains("/Subtype /Header"), version >= (1, 7));
         assert_eq!(data.contains("/Subtype /PageNum"), version >= (2, 0));
     }
+    Ok(())
+}
+
+#[test]
+fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::io::Result<()> {
+    let mut doc = Document::new(std::io::sink())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut pages = Vec::new();
+    for _ in 0..100 {
+        let mut page = doc.start_page(100., 100.)?;
+        let mut marks = Vec::new();
+        for _ in 0..20 {
+            marks.push(page.begin_deferred_tag()?);
+            page.end_mark()?;
+        }
+        page.finish()?;
+        pages.push(marks);
+    }
+    assert_eq!(doc.stats().pending_tag_pages, 100);
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
+    for mut marks in pages {
+        let last = marks.pop().unwrap();
+        doc.attach_tag(&paragraph, &last)?;
+        let allocated = doc.stats().pending_tag_parent_bytes;
+        assert!(allocated >= 20 * size_of::<Option<pdf_writer::Ref>>());
+        assert!(doc.attach_tag(&paragraph, &last).is_err());
+        assert_eq!(doc.stats().pending_tag_parent_bytes, allocated);
+        for mark in marks {
+            doc.attach_tag(&paragraph, &mark)?;
+        }
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    }
+    assert_eq!(doc.stats().pending_tag_pages, 0);
+    doc.finish()?;
     Ok(())
 }

@@ -35,16 +35,48 @@ pub struct ContentId {
     mcid: i32,
 }
 
+// Until the first owner is known, every slot is empty and the count
+// alone identifies the next MCID. Once materialized, slots includes
+// both the assigned owners and all outstanding holes.
+#[derive(Default)]
+struct Parents {
+    slots: Vec<Option<Ref>>,
+    remaining: usize,
+}
+impl Parents {
+    fn len(&self) -> usize {
+        self.slots.len().max(self.remaining)
+    }
+    fn bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Option<Ref>>()
+    }
+    fn materialize(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.resize(self.remaining, None);
+        }
+    }
+    fn defer(&mut self) {
+        if !self.slots.is_empty() {
+            self.slots.push(None);
+        }
+        self.remaining += 1;
+    }
+    fn push(&mut self, owner: Ref) {
+        self.materialize();
+        self.slots.push(Some(owner));
+    }
+}
+
 struct PendingPage {
     array: Ref,
-    parents: Vec<Option<Ref>>,
-    remaining: usize,
+    parents: Parents,
 }
 impl PendingPage {
     fn write(self, w: &mut Writer<impl Write>) -> Result<()> {
         w.object(self.array, |c| {
             c.indirect(self.array).array().items(
                 self.parents
+                    .slots
                     .into_iter()
                     .map(|id| id.expect("all parents assigned")),
             );
@@ -204,6 +236,7 @@ pub(crate) struct Structure {
     // relation per pending form avoids an extra reference in every handle.
     form_pages: BTreeMap<Ref, Ref>,
     pending_pages: usize,
+    pub(crate) parent_bytes: usize,
     next: i32,
 }
 impl Structure {
@@ -310,6 +343,7 @@ impl<W: Write> Document<W> {
                 pending: Default::default(),
                 form_pages: Default::default(),
                 pending_pages: 0,
+                parent_bytes: 0,
                 next: 0,
             }));
             (document, root)
@@ -349,18 +383,24 @@ impl<W: Write> Document<W> {
             .pending
             .get_mut(&(page, stream))
             .ok_or_else(|| invalid("no pending marks for page"))?;
-        let parent = &mut pending.parents[mcid as usize];
+        let parents = &mut pending.parents;
+        if parents.slots.is_empty() {
+            parents.materialize();
+            tree.parent_bytes += parents.bytes();
+        }
+        let parent = &mut parents.slots[mcid as usize];
         if parent.is_some() {
             return Err(invalid("marked content already attached"));
         }
         *parent = Some(tag.id);
-        pending.remaining -= 1;
+        parents.remaining -= 1;
         tree.open
             .get_mut(&tag.id)
             .unwrap()
             .children
             .push(Child::Content { page, stream, mcid });
-        if pending.remaining == 0 {
+        if parents.remaining == 0 {
+            tree.parent_bytes -= parents.bytes();
             tree.pending
                 .remove(&(page, stream))
                 .unwrap()
@@ -395,8 +435,7 @@ pub(crate) struct Marks {
     pub(crate) stream: Option<Ref>,
     pub(crate) pending_groups: std::collections::BTreeSet<Ref>,
     pub(crate) tagged_child: bool,
-    parents: Vec<Option<Ref>>,
-    remaining: usize,
+    parents: Parents,
     annotations: Vec<Ref>,
     deferred: Option<Ref>,
 }
@@ -449,7 +488,7 @@ impl Marks {
     ) -> Result<(Ref, PageEntries)> {
         let page = self.page(w)?;
         let tabs = tree.is_some() && w.version >= (1, 5);
-        let key = if self.parents.is_empty() {
+        let key = if self.parents.len() == 0 {
             None
         } else {
             let id = w.reserve()?;
@@ -457,11 +496,11 @@ impl Marks {
             let pending = PendingPage {
                 array: id,
                 parents: self.parents,
-                remaining: self.remaining,
             };
-            if pending.remaining == 0 {
+            if pending.parents.remaining == 0 {
                 pending.write(w)?;
             } else {
+                tree.parent_bytes += pending.parents.bytes();
                 if tree.form_pages.is_empty() || !tree.pending_on(page) {
                     tree.pending_pages += 1;
                 }
@@ -533,7 +572,7 @@ impl<W: Write> Page<'_, W> {
             .get_mut(&tag.id)
             .unwrap();
         node.children.push(Child::Content { page, stream, mcid });
-        marks.parents.push(Some(tag.id));
+        marks.parents.push(tag.id);
         self.drawing
             .content
             .begin_marked_content_with_properties(node.tag.name())
@@ -552,8 +591,7 @@ impl<W: Write> Page<'_, W> {
         }
         let (page, stream, mcid) = self.mark_location()?;
         let marks = &mut self.drawing.marks;
-        marks.parents.push(None);
-        marks.remaining += 1;
+        marks.parents.defer();
         self.drawing
             .content
             .begin_marked_content_with_properties(Name(b"Span"))

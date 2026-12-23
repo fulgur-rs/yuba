@@ -55,7 +55,7 @@ fn bitmap_late_glyphs() {
     let id = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     let mut expected = String::new();
     let mut seen = std::collections::HashSet::new();
-    let letters: Vec<_> = (0x1f300..0x1fb00)
+    let mut letters: Vec<_> = (0x1f300..0x1fb00)
         .filter_map(char::from_u32)
         .filter(|c| {
             face.glyph_index(*c)
@@ -64,7 +64,11 @@ fn bitmap_late_glyphs() {
         .take(256)
         .collect();
     assert_eq!(letters.len(), 256);
-    for line in letters.chunks(16).chain([&letters[..1]]) {
+    // The first code in bank two is .notdef. Revisit both banks and
+    // supply a different Unicode spelling for the same glyph.
+    letters.insert(255, '欠');
+    letters.extend([letters[0], '別', letters[256], '欠']);
+    for line in letters.chunks(16) {
         let mut page = doc.start_page(520., 80.).unwrap();
         for (i, &c) in line.iter().enumerate() {
             expected.push(c);
@@ -72,7 +76,11 @@ fn bitmap_late_glyphs() {
                 id,
                 20.,
                 &[Glyph {
-                    id: face.glyph_index(c).unwrap().0,
+                    id: if matches!(c, '欠' | '別') {
+                        0
+                    } else {
+                        face.glyph_index(c).unwrap().0
+                    },
                     x: 10. + 30. * i as f32,
                     y: 30.,
                     text: &c.to_string(),
@@ -82,7 +90,7 @@ fn bitmap_late_glyphs() {
         }
         page.finish().unwrap();
     }
-    assert_eq!(doc.stats().glyphs, 256);
+    assert_eq!(doc.stats().glyphs, 257);
     let pdf = doc.finish().unwrap();
     assert_eq!(pdf.windows(6).filter(|b| *b == b"/Type3").count(), 2);
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("emoji.pdf");

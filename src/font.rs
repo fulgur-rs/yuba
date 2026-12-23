@@ -122,6 +122,28 @@ pub struct Glyph<'a> {
     pub y: f32,
     pub text: &'a str,
 }
+enum Encoding {
+    Outline(GlyphRemapper),
+    Bitmap {
+        codes: std::collections::HashMap<u16, u16>,
+        banks: Vec<bitmap::Bank>,
+    },
+}
+
+impl Encoding {
+    fn remap(&mut self, gid: u16) -> u16 {
+        match self {
+            Self::Outline(map) => map.remap(gid),
+            Self::Bitmap { codes, .. } => {
+                // Validated glyph IDs are strictly below the u16 glyph
+                // count. Use a dense zero-based index even for .notdef.
+                let next = codes.len() as u16;
+                *codes.entry(gid).or_insert(next)
+            }
+        }
+    }
+}
+
 pub(crate) struct Font {
     pub(crate) id: FontId,
     data: FontData,
@@ -130,9 +152,8 @@ pub(crate) struct Font {
     count: u16,
     pub key: String,
     reference: Option<Ref>,
-    bitmap: Option<Vec<bitmap::Bank>>,
+    encoding: Encoding,
     color: Option<Box<color::Glyphs>>,
-    map: GlyphRemapper,
     text: BTreeMap<u16, String>,
 }
 // The font arena owns the buffers and coordinates. Index only slots so
@@ -228,11 +249,18 @@ impl<W: Write> Document<W> {
         let slot = self.fonts.len();
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
-        let bitmap = bitmap::supported(&face).then(Vec::new);
+        let encoding = if bitmap::supported(&face) {
+            Encoding::Bitmap {
+                codes: Default::default(),
+                banks: Vec::new(),
+            }
+        } else {
+            Encoding::Outline(GlyphRemapper::new())
+        };
         let color = color::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
             color,
-            bitmap,
+            encoding,
             id,
             data,
             index,
@@ -240,7 +268,6 @@ impl<W: Write> Document<W> {
             count,
             key: format!("F{slot}"),
             reference: None,
-            map: GlyphRemapper::new(),
             text: BTreeMap::new(),
         });
         // Avoid allocating a table for the common small set of faces.
@@ -407,7 +434,7 @@ impl<W: Write> Page<'_, W> {
         if glyphs.peek().is_none() {
             return Ok(());
         }
-        let bitmap = font.bitmap.is_some();
+        let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, Some(RunMode::Invisible));
         if bitmap && mode.is_some() {
             return Err(invalid("bitmap fonts require filled text"));
@@ -459,7 +486,7 @@ impl<W: Write> Page<'_, W> {
         while let Some((key, g)) = glyphs.next() {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
             self.before_glyph(&g, count)?;
-            let cid = self.doc.fonts[id.slot].map.remap(g.id);
+            let cid = self.doc.fonts[id.slot].encoding.remap(g.id);
             let mut code = cid.to_be_bytes();
             if bitmap {
                 let (bank, byte) = self
@@ -547,7 +574,10 @@ impl<W: Write> Page<'_, W> {
 }
 impl Font {
     pub(crate) fn used_glyphs(&self) -> u64 {
-        u64::from(self.map.num_gids().saturating_sub(1))
+        match &self.encoding {
+            Encoding::Outline(map) => u64::from(map.num_gids().saturating_sub(1)),
+            Encoding::Bitmap { codes, .. } => codes.len() as u64,
+        }
     }
     pub(crate) fn resource(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
         if let Some(id) = self.reference {
@@ -559,9 +589,10 @@ impl Font {
     }
 
     pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
-        if let Some(banks) = self.bitmap {
-            return bitmap::embed(banks, self.text, w);
-        }
+        let map = match self.encoding {
+            Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
+            Encoding::Outline(map) => map,
+        };
         let Some(root) = self.reference else {
             return Ok(());
         };
@@ -570,13 +601,9 @@ impl Font {
             .iter()
             .map(|(tag, v)| (subsetter::Tag::new(tag), *v))
             .collect();
-        let subset = subsetter::subset_with_variations(
-            self.data.as_ref().as_ref(),
-            self.index,
-            &axes,
-            &self.map,
-        )
-        .map_err(|_| invalid("font subsetting failed"))?;
+        let subset =
+            subsetter::subset_with_variations(self.data.as_ref().as_ref(), self.index, &axes, &map)
+                .map_err(|_| invalid("font subsetting failed"))?;
         let face = Face::parse(&subset, 0).map_err(|_| invalid("invalid subset"))?;
         let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
         let bytes = cff.unwrap_or(&subset);
@@ -647,7 +674,7 @@ impl Font {
             }
             f.widths().consecutive(
                 0,
-                (0..self.map.num_gids()).map(|id| {
+                (0..map.num_gids()).map(|id| {
                     face.glyph_hor_advance(GlyphId(id)).unwrap_or_default() as f32 * scale
                 }),
             );
@@ -714,11 +741,11 @@ impl Font {
     }
 }
 
-#[cfg(feature = "text")]
 impl Font {
     pub(crate) fn bitmap_only(&self) -> bool {
-        self.bitmap.is_some()
+        matches!(self.encoding, Encoding::Bitmap { .. })
     }
+    #[cfg(feature = "text")]
     pub(crate) fn shaping_face(&self) -> Result<rustybuzz::Face<'_>> {
         let mut face = rustybuzz::Face::from_slice(self.data.as_ref().as_ref(), self.index)
             .ok_or_else(|| invalid("cannot shape this face"))?;

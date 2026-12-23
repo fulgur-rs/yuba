@@ -102,7 +102,7 @@ impl<W: Write> Page<'_, W> {
         if size <= 0. || !size.is_finite() {
             return Err(invalid("invalid font size"));
         }
-        if font.bitmap.is_some() {
+        if font.bitmap_only() {
             if stroke.is_some() {
                 return Err(invalid("cannot stroke bitmap glyphs"));
             }

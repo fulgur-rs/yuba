@@ -56,14 +56,16 @@ impl<W: Write> Document<W> {
     }
 
     pub(super) fn bitmap_glyph(&mut self, id: FontId, gid: u16, cid: u16) -> Result<(Ref, u8)> {
-        let index = usize::from(
-            cid.checked_sub(1)
-                .ok_or_else(|| invalid("missing bitmap glyph"))?,
-        );
+        // Type 3 uses codes 1..=255 within each bank. The source glyph
+        // ID, including zero, has no bearing on the assigned code.
+        let index = usize::from(cid);
         let slot = index / CAPACITY;
         let code = (index % CAPACITY + 1) as u8;
         let font = &self.fonts[id.slot];
-        if let Some(bank) = font.bitmap.as_ref().unwrap().get(slot)
+        let Encoding::Bitmap { banks, .. } = &font.encoding else {
+            return Err(invalid("expected bitmap font"));
+        };
+        if let Some(bank) = banks.get(slot)
             && bank.entries.len() >= usize::from(code)
         {
             return Ok((bank.root, code));
@@ -84,7 +86,7 @@ impl<W: Write> Document<W> {
                 .transform([w, 0., 0., h, x, y])
                 .x_object(Name(format!("G{code}").as_bytes()));
             Some(self.images[&key])
-        } else if face.glyph_index(' ') == Some(glyph) || width == 0. {
+        } else if gid == 0 || face.glyph_index(' ') == Some(glyph) || width == 0. {
             None
         } else {
             return Err(invalid("missing bitmap strike"));
@@ -94,7 +96,9 @@ impl<W: Write> Document<W> {
         self.object(proc, |chunk| {
             chunk.stream(proc, &bytes);
         })?;
-        let banks = self.fonts[id.slot].bitmap.as_mut().unwrap();
+        let Encoding::Bitmap { banks, .. } = &mut self.fonts[id.slot].encoding else {
+            return Err(invalid("expected bitmap font"));
+        };
         if slot == banks.len() {
             banks.push(Bank {
                 root: self.writer.reserve()?,
@@ -143,7 +147,7 @@ pub(super) fn embed(
         let mut names = Vec::with_capacity(entries.len());
         for i in 1..=entries.len() {
             names.push(format!("G{i}"));
-            if let Some(t) = text.get(&((slot * CAPACITY + i) as u16)) {
+            if let Some(t) = text.get(&((slot * CAPACITY + i - 1) as u16)) {
                 cmap.pair_with_multiple(i as u8, t.chars());
             }
         }
@@ -191,13 +195,15 @@ impl<W: Write> Page<'_, W> {
         let scale = size / 1000.;
         for glyph in glyphs {
             self.before_glyph(&glyph, count)?;
-            let cid = self.doc.fonts[id.slot].map.remap(glyph.id);
+            let cid = self.doc.fonts[id.slot].encoding.remap(glyph.id);
             let (_, code) = self
                 .doc
                 .bitmap_glyph(id, glyph.id, cid)
                 .inspect_err(|_| self.doc.writer.invalidate())?;
-            let bank = &self.doc.fonts[id.slot].bitmap.as_ref().unwrap()
-                [(usize::from(cid) - 1) / CAPACITY];
+            let Encoding::Bitmap { banks, .. } = &self.doc.fonts[id.slot].encoding else {
+                return Err(invalid("expected bitmap font"));
+            };
+            let bank = &banks[usize::from(cid) / CAPACITY];
             let entry = &bank.entries[usize::from(code) - 1];
             let Some(image) = entry.image else { continue };
             let [x, y, r, t] = entry.bounds;

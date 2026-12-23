@@ -493,9 +493,7 @@ fn sbix_does_not_add_side_bearing_without_contours() -> Test {
     )
 }
 
-#[test]
-#[ignore = "requires Poppler and Ghostscript"]
-fn cbdt_alongside_outlines() -> Test {
+fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
     use image::ImageEncoder;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(
@@ -504,7 +502,7 @@ fn cbdt_alongside_outlines() -> Test {
         4,
         image::ExtendedColorType::Rgb8,
     )?;
-    // One small-metrics PNG strike for glyph 1, at (2,1) in a 10 ppem cell.
+    // One small-metrics PNG strike at (2,1) in a 10 ppem cell.
     let mut cbdt = words(&[3, 0]);
     cbdt.extend([4, 4, 2, 5, 10]);
     cbdt.extend((png.len() as u32).to_be_bytes());
@@ -512,12 +510,12 @@ fn cbdt_alongside_outlines() -> Test {
     let mut cblc = words(&[3, 0, 0, 1, 0, 56, 0, 24, 0, 1]);
     cblc.resize(48, 0);
     cblc.extend(words(&[
-        1,
-        1,
+        gid,
+        gid,
         0x0a0a,
         0x2001,
-        1,
-        1,
+        gid,
+        gid,
         0,
         8,
         1,
@@ -529,7 +527,86 @@ fn cbdt_alongside_outlines() -> Test {
         0,
         cbdt.len() as u16 - 4,
     ]));
-    let data = fixture(vec![(b"CBDT", cbdt), (b"CBLC", cblc)]);
+    let mut data = fixture(vec![(b"CBDT", cbdt), (b"CBLC", cblc)]);
+    if !scalable {
+        // Hide the outline table without changing directory order.
+        let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let record = Arc::make_mut(&mut data)[12..12 + 16 * count]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .find(|r| &r[..4] == b"glyf")
+            .unwrap();
+        record[..4].copy_from_slice(b"gzzz");
+    }
+    Ok(data)
+}
+
+#[test]
+fn bitmap_notdef_is_a_regular_type3_code() -> Test {
+    let zero = Glyph {
+        id: 0,
+        text: "欠",
+        ..GLYPH
+    };
+    for gid in [0, 1] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(cbdt_fixture(gid, false)?, 0, &[])?;
+        let mut p = doc.start_page(200., 100.)?;
+        p.draw_glyph_outlines(id, 100., [zero])?;
+        p.draw_glyphs(id, 100., &[Glyph { x: 100., ..zero }])?;
+        p.finish()?;
+        assert_eq!(doc.stats().images, usize::from(gid == 0));
+        assert_eq!(doc.stats().glyphs, 1);
+        let bytes = doc.finish()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/FirstChar 1") && raw.contains("/LastChar 1"));
+        assert_eq!(raw.matches(" Tj").count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_nonzero_strike_is_still_an_error() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(cbdt_fixture(0, false)?, 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    assert_eq!(
+        p.draw_glyphs(id, 100., &[GLYPH]).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    drop(p);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn bitmap_notdef_image_and_copy() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(cbdt_fixture(0, false)?, 0, &[])?;
+    let mut p = doc.start_page(200., 100.)?;
+    let zero = Glyph {
+        id: 0,
+        text: "欠",
+        ..GLYPH
+    };
+    p.draw_glyph_outlines(id, 100., [zero])?;
+    p.draw_glyphs(id, 100., &[Glyph { x: 100., ..zero }])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        100,
+        &[(30, 70, [255, 0, 0]), (130, 70, [255, 0, 0])],
+        2,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn cbdt_alongside_outlines() -> Test {
+    let data = cbdt_fixture(1, true)?;
     let face = ttf_parser::Face::parse(&data, 0).unwrap();
     let glyph = face
         .glyph_raster_image(ttf_parser::GlyphId(1), u16::MAX)

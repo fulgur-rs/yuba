@@ -565,7 +565,7 @@ fn glyph_foreground_belongs_to_the_current_drawing() {
 
 #[test]
 #[ignore = "requires Noto Sans CJK JP and pdftotext"]
-fn natural_horizontal_runs_split_at_marks_offsets_and_baselines() -> std::io::Result<()> {
+fn horizontal_runs_adjust_offsets_and_split_at_marks_and_baselines() -> std::io::Result<()> {
     let bytes = Arc::new(std::fs::read(
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
@@ -600,9 +600,11 @@ fn natural_horizontal_runs_split_at_marks_offsets_and_baselines() -> std::io::Re
     p.finish()?;
     let bytes = doc.finish()?;
     let s = String::from_utf8_lossy(&bytes);
-    assert_eq!(s.matches(" Tm").count(), 5);
-    assert_eq!(s.matches(" Tj").count(), 5);
-    for matrix in ["10 150", "34 150", "46 150", "70.25 150", "94.25 120"] {
+    assert_eq!(s.matches(" Tm").count(), 4);
+    assert_eq!(s.matches(" Tj").count(), 3);
+    assert_eq!(s.matches(" TJ").count(), 1);
+    assert!(s.contains(" -20.833334 "));
+    for matrix in ["10 150", "34 150", "46 150", "94.25 120"] {
         assert!(s.contains(&format!("1 0 0 1 {matrix} Tm")));
     }
     let mut child = Command::new("pdftotext")

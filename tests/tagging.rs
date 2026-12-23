@@ -817,3 +817,31 @@ fn explicit_table_headers_pass_ua_without_scope() -> Result<(), Box<dyn std::err
     assert!(!parsed.any_warnings());
     Ok(())
 }
+
+#[test]
+fn closed_cells_keep_only_distinct_header_keys_in_the_index() {
+    let mut doc = Document::new(std::io::sink()).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let table = doc.tag(Some(&root), Tag::new(Role::Table)).unwrap();
+    let row = doc.tag(Some(&table), Tag::new(Role::TR)).unwrap();
+    let id = "見出し";
+    for i in 0..10000 {
+        if i == 5000 {
+            let header = doc
+                .tag(Some(&row), linked_cell(Role::TH, Some(id), &[]))
+                .unwrap();
+            doc.close_tag(&header).unwrap();
+        }
+        let cell = doc
+            .tag(Some(&row), linked_cell(Role::TD, None, &[id]))
+            .unwrap();
+        doc.close_tag(&cell).unwrap();
+        let stats = doc.stats();
+        assert_eq!(stats.table_header_ids, 1);
+        assert_eq!(stats.table_header_id_bytes, id.len());
+        assert_eq!(stats.pending_table_headers, usize::from(i < 5000));
+        assert_eq!(stats.open_tags, 3);
+    }
+    doc.start_page(10., 10.).unwrap().finish().unwrap();
+    doc.finish().unwrap();
+}

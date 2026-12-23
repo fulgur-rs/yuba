@@ -97,7 +97,12 @@ pub struct TableHeaders {
 
 // A missing target denotes a forward reference. Only the table and header
 // references survive early element closure alongside the name tree keys.
-type HeaderIndex = BTreeMap<Vec<u8>, (Ref, Option<Ref>)>;
+#[derive(Default)]
+struct HeaderIndex {
+    entries: BTreeMap<Vec<u8>, (Ref, Option<Ref>)>,
+    pending: usize,
+    key_bytes: usize,
+}
 
 impl TableHeaders {
     fn reserve(
@@ -108,24 +113,37 @@ impl TableHeaders {
     ) -> Result<Ref> {
         // Reject inconsistent requests before mutating the index or reserving
         // an object, so a caller can correct the cell and continue.
+        let mut missing = Vec::new();
         for name in self.id.iter().chain(&self.headers) {
-            if let Some(&(owner, target)) = index.get(name.as_bytes()) {
+            if let Some(&(owner, target)) = index.entries.get(name.as_bytes()) {
                 if owner != table {
                     return Err(invalid("table header belongs to another table"));
                 }
                 if target.is_some() && self.id.as_ref() == Some(name) {
                     return Err(invalid("duplicate table header identifier"));
                 }
+            } else if self.id.as_ref() != Some(name) {
+                missing.push(name);
             }
         }
         let id = w.reserve()?;
         if let Some(name) = &self.id {
-            index.insert(name.as_bytes().to_vec(), (table, Some(id)));
-        }
-        for name in &self.headers {
-            if !index.contains_key(name.as_bytes()) {
-                index.insert(name.as_bytes().to_vec(), (table, None));
+            if let Some((_, target)) = index.entries.get_mut(name.as_bytes()) {
+                *target = Some(id);
+                index.pending -= 1;
+            } else {
+                index
+                    .entries
+                    .insert(name.as_bytes().to_vec(), (table, Some(id)));
+                index.key_bytes += name.len();
             }
+        }
+        for name in missing {
+            index
+                .entries
+                .insert(name.as_bytes().to_vec(), (table, None));
+            index.key_bytes += name.len();
+            index.pending += 1;
         }
         Ok(id)
     }
@@ -389,6 +407,14 @@ pub(crate) struct Structure {
     next: i32,
 }
 impl Structure {
+    pub(crate) fn header_stats(&self) -> (usize, usize, usize) {
+        (
+            self.headers.entries.len(),
+            self.headers.key_bytes,
+            self.headers.pending,
+        )
+    }
+
     pub(crate) fn open_count(&self) -> usize {
         self.open.len()
     }
@@ -414,12 +440,13 @@ impl Structure {
         if !self.pending.is_empty() {
             return Err(invalid("unattached marked content"));
         }
-        if self.headers.values().any(|(_, target)| target.is_none()) {
+        if self.headers.pending != 0 {
             return Err(invalid("unresolved table header"));
         }
         let ids = crate::name_tree::write_sorted(
             w,
             self.headers
+                .entries
                 .into_iter()
                 .map(|(key, (_, target))| (key, target.unwrap())),
         )?;

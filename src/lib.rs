@@ -141,6 +141,12 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
+    /// Distinct explicit table header IDs, including unresolved references.
+    pub table_header_ids: usize,
+    /// Retained ID key bytes, excluding map overhead and open tag attributes.
+    pub table_header_id_bytes: usize,
+    /// Distinct referenced table headers still awaiting a definition.
+    pub pending_table_headers: usize,
     /// Completed pages awaiting logical ownership of one or more marked sequences.
     pub pending_tag_pages: usize,
     /// Heap capacity in bytes of partially assigned MCID parent arrays for
@@ -285,7 +291,15 @@ impl<W: Write> Document<W> {
     }
     /// Snapshot without allocating. Only the registered font list is scanned.
     pub fn stats(&self) -> DocumentStats {
+        let (table_header_ids, table_header_id_bytes, pending_table_headers) = self
+            .tags
+            .as_deref()
+            .map(tagging::Structure::header_stats)
+            .unwrap_or_default();
         DocumentStats {
+            table_header_ids,
+            table_header_id_bytes,
+            pending_table_headers,
             pages: self.pages,
             objects: self.writer.objects(),
             bytes_written: self.writer.position(),

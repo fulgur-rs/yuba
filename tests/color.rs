@@ -296,3 +296,35 @@ fn explicit_default_image_and_tile_share_profile() -> std::io::Result<()> {
     assert_eq!(raw.matches("/Subtype /Image").count(), 1);
     Ok(())
 }
+
+#[test]
+fn explicit_vector_profiles_are_checked_and_scoped() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let rgb = doc.register_icc_profile(SRGB)?;
+    let profile_ref = doc.icc_profile_ref(rgb)?;
+    let gray = Document::new(Vec::new())?.register_icc_profile(SGRAY)?;
+    let mut page = doc.start_page(32., 32.)?;
+    assert!(page.set_fill_icc(rgb, Color::Gray(0)).is_err());
+    assert!(page.set_stroke_icc(gray, Color::Gray(0)).is_err());
+    page.set_fill_icc(rgb, Color::Rgb(0, 255, 0))?;
+    page.content().rect(0., 0., 32., 32.).fill_nonzero();
+    let layer = page.finish_as_group(GroupOptions {
+        isolated: true,
+        knockout: false,
+    })?;
+    let mut page = doc.start_page(32., 32.)?;
+    page.draw_group(&layer)?;
+    page.set_fill_icc(rgb, Color::Rgb(255, 0, 0))?;
+    page.set_stroke_icc(rgb, Color::Rgb(0, 0, 255))?;
+    page.content()
+        .rect(2., 2., 28., 28.)
+        .fill_nonzero_and_stroke();
+    page.finish()?;
+    doc.start_page(32., 32.)?.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let reference = format!("[/ICCBased {} 0 R]", profile_ref.get());
+    assert_eq!(text.matches(&reference).count(), 2);
+    assert!(!text.contains("/DefaultRGB"));
+    Ok(())
+}

@@ -489,7 +489,7 @@ fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::erro
             "-dNOPAUSE",
             "-sDEVICE=ppmraw",
             "-r72",
-            "-g25x25",
+            "-g25x50",
         ])
         .arg(format!("-sDefaultCMYKProfile={path}"))
         .args(["-sOutputFile=-", "-"])
@@ -499,13 +499,24 @@ fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::erro
     let input = child.stdin.as_mut().unwrap();
     writeln!(
         input,
-        "25 25 8 [1 0 0 -1 0 25] {{currentfile 100 string readstring pop}} false 4 colorimage"
+        "25 25 8 [1 0 0 -1 0 50] {{currentfile 100 string readstring pop}} false 4 colorimage"
     )?;
     input.write_all(samples.as_flattened())?;
+    // Ghostscript uses a different transform for vector paint. Supply
+    // the same inks as PostScript paths in the lower half of the reference.
+    for (i, sample) in samples.iter().enumerate() {
+        let [c, m, y, k] = sample.map(|v| f32::from(v) / 255.);
+        writeln!(
+            input,
+            "{c} {m} {y} {k} setcmykcolor {} {} 1 1 rectfill",
+            i % 25,
+            24 - i / 25
+        )?;
+    }
     writeln!(input, "showpage")?;
     let output = child.wait_with_output()?;
     assert!(output.status.success() && output.stdout.starts_with(b"P6"));
-    Ok(output.stdout[output.stdout.len() - 3 * samples.len()..].to_vec())
+    Ok(output.stdout[output.stdout.len() - 6 * samples.len()..].to_vec())
 }
 
 #[cfg(feature = "verapdf")]
@@ -526,32 +537,63 @@ fn mixed_ink_grid_tracks_profile_changes() -> Result<(), Box<dyn std::error::Err
         let gs = gs_grid(&path, &samples)?;
         expected.push((rgb, gs));
         let profile = doc.register_icc_profile(&std::fs::read(path)?)?;
-        images.push(doc.register_pixels_with_options(
-            25,
-            25,
-            PixelFormat::Cmyk,
-            samples.as_flattened(),
-            yuba::ImageOptions {
-                profile: Some(profile),
-                ..Default::default()
-            },
-        )?);
+        images.push((
+            profile,
+            doc.register_pixels_with_options(
+                25,
+                25,
+                PixelFormat::Cmyk,
+                samples.as_flattened(),
+                yuba::ImageOptions {
+                    profile: Some(profile),
+                    ..Default::default()
+                },
+            )?,
+        ));
     }
     assert_ne!(expected[0].0, expected[1].0);
     assert_ne!(expected[0].1, expected[1].1);
-    let mut page = doc.start_page(400., 200.)?;
-    for (index, id) in images.into_iter().enumerate() {
+    let mut page = doc.start_page(400., 400.)?;
+    for (index, (profile, id)) in images.into_iter().enumerate() {
         let x = index as f32 * 200.;
-        page.draw_image(id, PageBox::new(x, 0., x + 200., 200.))?;
+        page.draw_image(id, PageBox::new(x, 200., x + 200., 400.))?;
+        for (i, &[c, m, y, k]) in samples.iter().enumerate() {
+            let left = x + (i % 25) as f32 * 8.;
+            let bottom = 192. - (i / 25) as f32 * 8.;
+            let color = yuba::paint::Color::Cmyk(c, m, y, k);
+            page.set_fill_icc(profile, color)?;
+            page.content().rect(left, bottom, 4., 8.).fill_nonzero();
+            page.set_stroke_icc(profile, color)?;
+            page.content()
+                .set_line_width(4.)
+                .move_to(left + 6., bottom)
+                .line_to(left + 6., bottom + 8.)
+                .stroke();
+        }
     }
     page.finish()?;
-    common::check_first_page(doc.finish()?, 400, 200, 1, |cmd, px| {
+    common::check_first_page(doc.finish()?, 400, 400, 1, |cmd, px| {
         for (idx, (rgb, gs)) in expected.iter().enumerate() {
-            let reference = if cmd == "gs" { gs } else { rgb };
+            let (reference, vector) = if cmd == "gs" {
+                gs.split_at(rgb.len())
+            } else {
+                (rgb.as_slice(), rgb.as_slice())
+            };
             for (i, target) in reference.as_chunks::<3>().0.iter().enumerate() {
                 let offset = 3 * ((8 * (i / 25) + 4) * 400 + 200 * idx + 8 * (i % 25) + 4);
                 let actual = &px[offset..offset + 3];
                 assert_eq!(actual, target, "{cmd} {:?} profile {idx}", samples[i]);
+                for (kind, pos) in [
+                    ("fill", offset + 3 * (400 * 200 - 2)),
+                    ("stroke", offset + 3 * (400 * 200 + 2)),
+                ] {
+                    assert_eq!(
+                        &px[pos..pos + 3],
+                        &vector[3 * i..3 * i + 3],
+                        "{cmd} {kind} {:?} profile {idx}",
+                        samples[i]
+                    );
+                }
             }
         }
     })

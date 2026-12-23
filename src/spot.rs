@@ -85,7 +85,7 @@ impl<W: Write> Page<'_, W> {
         if !(0.0..=1.0).contains(&tint) {
             return Err(invalid("invalid ink tint"));
         }
-        self.drawing.spots.insert(ink.id);
+        self.drawing.color_spaces.spots.insert(ink.id);
         Ok(Name(ink.resource.as_bytes()))
     }
 

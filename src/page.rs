@@ -215,7 +215,7 @@ pub(crate) struct Drawing {
     streams: Vec<Ref>,
     pub(crate) batch_glyphs: bool,
     pub(crate) segment_glyphs: Option<usize>,
-    pub(crate) spots: std::collections::BTreeSet<Ref>,
+    pub(crate) color_spaces: crate::color::ColorSpaces,
     pub(crate) patterns: std::collections::BTreeSet<Ref>,
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
@@ -242,7 +242,7 @@ impl Drawing {
             streams: Vec::new(),
             batch_glyphs: true,
             segment_glyphs: None,
-            spots: Default::default(),
+            color_spaces: Default::default(),
             patterns: Default::default(),
             shadings: Default::default(),
             states: Default::default(),
@@ -413,7 +413,8 @@ impl<'a, W: Write> Page<'a, W> {
         }
         let bytes = w.finish_content(self.drawing.content)?;
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
-            doc.colors.resources(&mut resources, self.drawing.spots);
+            doc.colors
+                .resources(&mut resources, self.drawing.color_spaces);
             if !self.drawing.patterns.is_empty() {
                 let mut patterns = resources.patterns();
                 for id in self.drawing.patterns {

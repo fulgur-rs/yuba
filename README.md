@@ -170,6 +170,8 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 独自の Gray、RGB、CMYK プロファイルは `let id = doc.register_icc_profile(&bytes)?;` で登録します。登録時にヘッダーとタグの範囲を確認します。色変換の妥当性はプロファイルの提供元で確認してください。元のバッファは登録後に解放できます。
 
+同じページで複数の ICC を使う場合は、塗りに `page.set_fill_icc(id, color)?`、線に `page.set_stroke_icc(id, color)?` を指定します。`color` にはプロファイルに合う `yuba::paint::Color` を渡します。続けて `page.content().rect(10., 10., 40., 20.).fill_nonzero();` のように描画します。色を指定し直すか、保存した描画状態に戻すまで設定が有効です。
+
 - `doc.set_default_profile(id)?` で該当する色空間の既定値を設定します。
 - 個別の画像には `ImageOptions { profile: Some(id), interpolate: true }` を `register_pixels_with_options` または `register_image_with_options` に渡します。プロファイルはアルファを除く画素の色成分に合わせてください。ピクセル値はそのまま使います。
 - 印刷や表示の対象となるプロファイルは `doc.set_output_intent(id, subtype, identifier, info)?` で指定します。出力インテントだけで PDF/A や PDF/X の適合宣言は行いません。

@@ -1,12 +1,16 @@
 //! Document color defaults and output conditions.
-use crate::{Document, writer::invalid};
+use crate::{
+    Document, Page,
+    paint::{self, Color},
+    writer::invalid,
+};
 pub use pdf_writer::types::OutputIntentSubtype;
 use pdf_writer::{
     Name, Ref, TextStr,
     writers::{ColorSpace, OutputIntent, Resources},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{Result, Write},
 };
 
@@ -42,12 +46,74 @@ pub(crate) struct Defaults {
     cmyk: Option<Ref>,
 }
 
+#[derive(Default)]
+pub(crate) struct ColorSpaces {
+    pub spots: BTreeSet<Ref>,
+    profiles: BTreeMap<Ref, String>,
+}
+
+impl<W: Write> Page<'_, W> {
+    /// Select an explicit ICC color for fills and text, independently of the
+    /// document defaults. The registered profile must match the color model.
+    pub fn set_fill_icc(&mut self, profile: IccProfileId, color: Color) -> Result<()> {
+        self.set_icc(profile, color, false)
+    }
+
+    /// Select an explicit ICC color for strokes. As with [Self::set_fill_icc],
+    /// this changes the current graphics state until restored or overwritten.
+    pub fn set_stroke_icc(&mut self, profile: IccProfileId, color: Color) -> Result<()> {
+        self.set_icc(profile, color, true)
+    }
+
+    fn set_icc(&mut self, profile: IccProfileId, color: Color, stroke: bool) -> Result<()> {
+        let (values, count) = paint::samples(color);
+        if count != usize::from(profile.channels()) {
+            return Err(invalid("ICC profile does not match paint color"));
+        }
+        let id = self.doc.icc_profile_ref(profile)?;
+        let resource = self
+            .drawing
+            .color_spaces
+            .profiles
+            .entry(id)
+            .or_insert_with(|| format!("ICC{}", id.get()));
+        let name = Name(resource.as_bytes());
+        let components = values.into_iter().take(count).map(|v| f32::from(v) / 255.);
+        let content = &mut self.drawing.content;
+        if stroke {
+            content
+                .set_stroke_color_space(name)
+                .set_stroke_color(components);
+        } else {
+            content
+                .set_fill_color_space(name)
+                .set_fill_color(components);
+        }
+        Ok(())
+    }
+}
+
 impl Defaults {
-    pub fn resources(self, resources: &mut Resources<'_>, spots: std::collections::BTreeSet<Ref>) {
-        if spots.is_empty() && self.gray.is_none() && self.rgb.is_none() && self.cmyk.is_none() {
+    pub fn resources(
+        self,
+        resources: &mut Resources<'_>,
+        ColorSpaces { spots, profiles }: ColorSpaces,
+    ) {
+        if profiles.is_empty()
+            && spots.is_empty()
+            && self.gray.is_none()
+            && self.rgb.is_none()
+            && self.cmyk.is_none()
+        {
             return;
         }
         let mut spaces = resources.color_spaces();
+        for (id, name) in profiles {
+            spaces
+                .insert(Name(name.as_bytes()))
+                .start::<ColorSpace>()
+                .icc_based(id);
+        }
         for id in spots {
             spaces.pair(Name(format!("Ink{}", id.get()).as_bytes()), id);
         }

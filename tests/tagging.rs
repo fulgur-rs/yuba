@@ -896,7 +896,8 @@ fn annotation_slots_preserve_reading_order_across_late_bindings() -> std::io::Re
 }
 
 #[test]
-fn annotation_tag_can_follow_multiple_pages_and_marked_content() -> std::io::Result<()> {
+fn annotation_tag_can_follow_multiple_pages_and_marked_content()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
     assert!(doc.reserve_annotation_tag().is_err());
     let root = doc.tag(None, Tag::new(Role::Document))?;
@@ -937,11 +938,46 @@ fn annotation_tag_can_follow_multiple_pages_and_marked_content() -> std::io::Res
     }
     doc.close_tag(&link)?;
     let bytes = doc.finish()?;
-    let text = String::from_utf8_lossy(&bytes);
-    assert_eq!(text.matches("/Type /OBJR").count(), 40);
-    assert_eq!(text.matches("/Type /MCR").count(), 40);
-    assert!(text.rfind("/Type /MCR").unwrap() < text.find("/Type /OBJR").unwrap());
-    assert!(text.contains("/ParentTreeNextKey 80"));
-    assert!(other.finish().is_err());
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let parents = tree.try_get_key(b"/ParentTree")?.try_get_key(b"/Kids")?;
+    let link = tree
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?;
+    let kids = link.try_get_key(b"/K")?;
+    for i in 0..40 {
+        let page = kids.try_get_array_item(i)?.try_get_key(b"/Pg")?;
+        let annotation = page.try_get_key(b"/Annots")?.try_get_array_item(0)?;
+        let objr = kids.try_get_array_item(i + 40)?;
+        assert!(objr.try_get_key(b"/Obj")?.is_same_object_as(&annotation));
+        assert!(objr.try_get_key(b"/Pg")?.is_same_object_as(&page));
+        let key = annotation
+            .try_get_key(b"/StructParent")?
+            .try_get_int_value()?;
+        assert_eq!(key, 2 * i + 1);
+        let nums = parents
+            .try_get_array_item(key / 32)?
+            .try_get_key(b"/Nums")?;
+        assert!(
+            nums.try_get_array_item(2 * (key % 32) + 1)?
+                .is_same_object_as(&link)
+        );
+    }
+    assert!(!pdf.any_warnings());
+    other.start_page(100., 100.)?.finish()?;
+    let error = other.finish().unwrap_err();
+    assert!(
+        error.to_string().contains("unresolved PDF object"),
+        "{error}"
+    );
     Ok(())
 }

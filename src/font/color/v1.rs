@@ -1,8 +1,10 @@
 //! Evaluate paint graphs iteratively. Keep a cursor per layer list, so a
 //! large branch factor cannot multiply the size of the pending stack.
 mod brush;
+mod composite;
 use super::*;
-use read_fonts::tables::colr::{ClipBox, Colr, Paint};
+use composite::Composite;
+use read_fonts::tables::colr::{ClipBox, Colr, CompositeMode, Paint};
 use std::collections::HashSet;
 use tiny_skia_path::Transform;
 
@@ -11,6 +13,10 @@ enum Step<'a> {
     Layers(std::ops::Range<usize>, Transform),
     Leave(usize),
     RestoreClip,
+    Discard(Paint<'a>, Transform),
+    Resume,
+    Source,
+    Compose(Composite),
 }
 
 fn unsupported(message: &'static str) -> std::io::Error {
@@ -45,14 +51,27 @@ impl<W: Write> Page<'_, W> {
         // Mask forms use local glyph coordinates. Drop the lookup table
         // once the complete color glyph has been emitted.
         let mut masks = HashMap::new();
+        let mut backdrops = Vec::new();
         walk(
             colr,
             &mut palette,
             root,
             face.number_of_glyphs(),
-            self.doc.color_glyph_layer_limit,
+            self.doc.colr_limits,
             |event| {
                 match event {
+                    Event::Backdrop => self.begin_group(bounds)?,
+                    Event::Source => {
+                        self.set_group_bounds(bounds)?;
+                        backdrops.push(self.end_group(Default::default())?);
+                        self.begin_group(bounds)?;
+                    }
+                    Event::Compose(mode) => {
+                        self.set_group_bounds(bounds)?;
+                        let source = self.end_group(Default::default())?;
+                        let backdrop = backdrops.pop().expect("balanced composite traversal");
+                        mode.draw(self, bounds, backdrop, source)?;
+                    }
                     Event::Clip([a, b, c, d]) => {
                         self.content()
                             .save_state()
@@ -212,6 +231,9 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
 }
 
 enum Event<'a> {
+    Backdrop,
+    Source,
+    Compose(Composite),
     Clip([tiny_skia_path::Point; 4]),
     Restore,
     Layer(u16, Transform, brush::Brush<'a>),
@@ -222,15 +244,30 @@ fn walk<'a>(
     palette: &mut Palette<'a>,
     root: Paint<'a>,
     count: u16,
-    limit: Option<usize>,
+    limits: ColrLimits,
     mut emit: impl FnMut(Event<'a>) -> Result<()>,
 ) -> Result<()> {
     let mut stack = vec![Step::Visit(root, Transform::default())];
     let mut active = HashSet::new();
-    let mut left = limit.unwrap_or(65536);
+    let mut left = limits.layers.unwrap_or(65536);
+    let mut composite_depth = 0usize;
+    // Still traverse discarded operands to validate references and charge
+    // the paint budget. No PDF resources are needed for those operands.
+    let mut discarded = 0;
     while let Some(step) = stack.pop() {
+        let mut send = |event| if discarded == 0 { emit(event) } else { Ok(()) };
         let (paint, t) = match step {
             Step::Visit(p, t) => (p, t),
+            Step::Discard(p, t) => {
+                discarded += 1;
+                stack.push(Step::Resume);
+                stack.push(Step::Visit(p, t));
+                continue;
+            }
+            Step::Resume => {
+                discarded -= 1;
+                continue;
+            }
             Step::Layers(mut list, t) => {
                 if let Some(index) = list.next() {
                     stack.push(Step::Layers(list, t));
@@ -238,8 +275,19 @@ fn walk<'a>(
                 }
                 continue;
             }
+            Step::Source => {
+                send(Event::Source)?;
+                continue;
+            }
+            Step::Compose(mode) => {
+                if discarded == 0 {
+                    composite_depth -= 1;
+                }
+                send(Event::Compose(mode))?;
+                continue;
+            }
             Step::RestoreClip => {
-                emit(Event::Restore)?;
+                send(Event::Restore)?;
                 continue;
             }
             Step::Leave(addr) => {
@@ -256,6 +304,48 @@ fn walk<'a>(
         }
         stack.push(Step::Leave(addr));
         match paint {
+            Paint::Composite(c) => {
+                let backdrop = c.backdrop_paint().map_err(bad)?;
+                let source = c.source_paint().map_err(bad)?;
+                // Normal source-over is associative. Schedule simple modes
+                // directly, keeping intermediate forms for masks and blends.
+                match c.composite_mode() {
+                    CompositeMode::Clear => {
+                        stack.push(Step::Discard(source, t));
+                        stack.push(Step::Discard(backdrop, t));
+                    }
+                    CompositeMode::Src => {
+                        stack.push(Step::Visit(source, t));
+                        stack.push(Step::Discard(backdrop, t));
+                    }
+                    CompositeMode::Dest => {
+                        stack.push(Step::Discard(source, t));
+                        stack.push(Step::Visit(backdrop, t));
+                    }
+                    CompositeMode::SrcOver => {
+                        stack.push(Step::Visit(source, t));
+                        stack.push(Step::Visit(backdrop, t));
+                    }
+                    CompositeMode::DestOver => {
+                        stack.push(Step::Visit(backdrop, t));
+                        stack.push(Step::Visit(source, t));
+                    }
+                    mode => {
+                        let mode = Composite::new(mode)?;
+                        if discarded == 0 {
+                            if composite_depth >= limits.max_composite_depth {
+                                return Err(invalid("COLR glyph exceeds composite depth budget"));
+                            }
+                            composite_depth += 1;
+                        }
+                        send(Event::Backdrop)?;
+                        stack.push(Step::Compose(mode));
+                        stack.push(Step::Visit(source, t));
+                        stack.push(Step::Source);
+                        stack.push(Step::Visit(backdrop, t));
+                    }
+                }
+            }
             Paint::ColrLayers(l) => {
                 let first = l.first_layer_index() as usize;
                 let end = first
@@ -274,7 +364,7 @@ fn walk<'a>(
                     .ok_or_else(|| invalid("missing nested COLR glyph"))?;
                 if let Some(r) = clip_box(colr, key)? {
                     let [a, b, c, d] = corners(r, t)?;
-                    emit(Event::Clip([a, b, c, d]))?;
+                    send(Event::Clip([a, b, c, d]))?;
                     stack.push(Step::RestoreClip);
                 }
                 stack.push(Step::Visit(child, t));
@@ -288,7 +378,7 @@ fn walk<'a>(
                 else {
                     continue;
                 };
-                emit(Event::Layer(key, t, brush))?;
+                send(Event::Layer(key, t, brush))?;
             }
             other => {
                 let (child, local) = transform(other)?;
@@ -331,63 +421,81 @@ pub fn check_colr_v1_with_foreground(
     limit: Option<usize>,
     foreground: [u8; 3],
 ) -> Result<bool> {
-    let raw = FontRef::from_index(data, index).map_err(bad)?;
-    let face = Face::parse(data, index).map_err(|_| invalid("invalid color face"))?;
-    let colr = raw.colr().map_err(bad)?;
-    if colr.version() != 1 {
-        return Err(invalid("expected COLR v1"));
+    ColrLimits {
+        layers: limit,
+        ..Default::default()
     }
-    let mut palette = Palette::new(&raw, palette, foreground)?;
-    let b = face.global_bounding_box();
-    let outlines = Rect::new(
-        b.x_min.into(),
-        b.y_min.into(),
-        b.x_max.into(),
-        b.y_max.into(),
-    );
-    let mut seen = HashSet::new();
-    let mut status = Ok(());
-    let mut check = |gid: u16| -> Result<()> {
-        if gid >= face.number_of_glyphs() {
-            return Err(invalid("invalid base glyph"));
+    .check_v1(data, index, palette, glyphs, foreground)
+}
+
+impl ColrLimits {
+    /// Like [check_colr_v1_with_foreground] with explicit depth and work budgets.
+    pub fn check_v1(
+        self,
+        data: &[u8],
+        index: u32,
+        palette: u16,
+        glyphs: impl IntoIterator<Item = u16>,
+        foreground: [u8; 3],
+    ) -> Result<bool> {
+        let raw = FontRef::from_index(data, index).map_err(bad)?;
+        let face = Face::parse(data, index).map_err(|_| invalid("invalid color face"))?;
+        let colr = raw.colr().map_err(bad)?;
+        if colr.version() != 1 {
+            return Err(invalid("expected COLR v1"));
         }
-        if colr.base_glyph_list().is_none() {
-            return Ok(());
-        }
-        let Some((root, _)) = colr.v1_base_glyph(gid.into()).map_err(bad)? else {
-            return Ok(());
-        };
-        let clip = clip_box(&colr, gid)?;
-        let mut bounds = clip.unwrap_or(outlines);
-        walk(
-            &colr,
-            &mut palette,
-            root,
-            face.number_of_glyphs(),
-            limit,
-            |event| {
-                if let Event::Layer(_, t, brush) = event {
-                    if clip.is_none() {
-                        extend_bounds(&mut bounds, outlines, t)?;
-                    }
-                    brush.check(outlines)?;
-                }
-                Ok(())
-            },
-        )?;
-        crate::PageSettings::new(bounds).validate()
-    };
-    for gid in glyphs {
-        if seen.insert(gid)
-            && let Err(error) = check(gid)
-        {
-            // One unsupported glyph should not route a later invalid
-            // glyph to an alternative renderer.
-            if error.kind() != std::io::ErrorKind::Unsupported {
-                return Err(error);
+        let mut palette = Palette::new(&raw, palette, foreground)?;
+        let b = face.global_bounding_box();
+        let outlines = Rect::new(
+            b.x_min.into(),
+            b.y_min.into(),
+            b.x_max.into(),
+            b.y_max.into(),
+        );
+        let mut seen = HashSet::new();
+        let mut status = Ok(());
+        let mut check = |gid: u16| -> Result<()> {
+            if gid >= face.number_of_glyphs() {
+                return Err(invalid("invalid base glyph"));
             }
-            status = Err(error);
+            if colr.base_glyph_list().is_none() {
+                return Ok(());
+            }
+            let Some((root, _)) = colr.v1_base_glyph(gid.into()).map_err(bad)? else {
+                return Ok(());
+            };
+            let clip = clip_box(&colr, gid)?;
+            let mut bounds = clip.unwrap_or(outlines);
+            walk(
+                &colr,
+                &mut palette,
+                root,
+                face.number_of_glyphs(),
+                self,
+                |event| {
+                    if let Event::Layer(_, t, brush) = event {
+                        if clip.is_none() {
+                            extend_bounds(&mut bounds, outlines, t)?;
+                        }
+                        brush.check(outlines)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            crate::PageSettings::new(bounds).validate()
+        };
+        for gid in glyphs {
+            if seen.insert(gid)
+                && let Err(error) = check(gid)
+            {
+                // One unsupported glyph should not route a later invalid
+                // glyph to an alternative renderer.
+                if error.kind() != std::io::ErrorKind::Unsupported {
+                    return Err(error);
+                }
+                status = Err(error);
+            }
         }
+        status.map(|_| palette.used_foreground)
     }
-    status.map(|_| palette.used_foreground)
 }

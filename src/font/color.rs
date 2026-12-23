@@ -44,12 +44,37 @@ impl Glyphs {
     }
 }
 
+/// Resource limits for a newly encountered color glyph. Apply the same
+/// limits to [Self::check_v1] and [Document::set_colr_limits].
+#[derive(Clone, Copy, Debug)]
+pub struct ColrLimits {
+    /// Expanded nodes and stops per v1 glyph, or layers for v0.
+    /// None uses 65,536 for v1 and the format limit for v0.
+    pub layers: Option<usize>,
+    /// Nested masks or blends, excluding simple ordered layers.
+    /// Deeply nested PDF forms can lose content in some viewers.
+    pub max_composite_depth: usize,
+}
+impl Default for ColrLimits {
+    fn default() -> Self {
+        Self {
+            layers: None,
+            max_composite_depth: 32,
+        }
+    }
+}
+
 impl<W: Write> Document<W> {
+    /// Set budgets before drawing color glyphs. Cached glyphs are reused.
+    pub fn set_colr_limits(&mut self, limits: ColrLimits) {
+        self.colr_limits = limits;
+    }
+
     /// Limit the number of layers in a newly painted COLR glyph.
     /// For version 1 count expanded paint nodes and gradient stops (default 65,536). For v0
     /// count layers (default limited only by the font format). None resets both.
     pub fn set_color_glyph_layer_limit(&mut self, limit: Option<usize>) {
-        self.color_glyph_layer_limit = limit;
+        self.colr_limits.layers = limit;
     }
 }
 
@@ -177,7 +202,8 @@ impl<W: Write> Page<'_, W> {
         };
         if self
             .doc
-            .color_glyph_layer_limit
+            .colr_limits
+            .layers
             .is_some_and(|limit| layers.len() > limit)
         {
             return Err(invalid("COLR glyph exceeds layer budget"));

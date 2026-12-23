@@ -643,3 +643,224 @@ fn invisible_foreground_does_not_split_gradient_cache() -> Test {
     );
     Ok(())
 }
+
+// Blue at 0..300 overlaps red at 200..500. A half-red layer underneath
+// the whole composite must not participate in the blend.
+fn composite(mode: u8) -> Vec<u8> {
+    let mut p = vec![32, 0, 0, 8, mode, 0, 0, 19];
+    p.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x40, 0]);
+    p.extend([
+        14, 0, 0, 8, 0, 200, 0, 0, 10, 0, 0, 6, 0, 2, 2, 0, 0, 0x40, 0,
+    ]);
+    p
+}
+
+#[test]
+fn check_composite_branches_and_budget() -> Test {
+    use std::io::ErrorKind::{InvalidData, Unsupported};
+    let check = |paint: &[u8], limit| yuba::check_colr_v1(&layered(paint), 0, 0, [1], limit);
+    for mode in (0..=8).chain(13..=27) {
+        check(&composite(mode), Some(9))?;
+        assert_eq!(
+            check(&composite(mode), Some(8)).unwrap_err().kind(),
+            InvalidData
+        );
+    }
+    assert_eq!(check(&composite(12), None).unwrap_err().kind(), Unsupported);
+    assert_eq!(check(&composite(28), None).unwrap_err().kind(), InvalidData);
+    for index in [3, 7] {
+        let mut p = composite(0);
+        p[index] = 0;
+        assert_eq!(check(&p, None).unwrap_err().kind(), InvalidData);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn isolated_composite_and_alpha_masks() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let red = [255, 0, 0];
+    let blue = [0, 0, 255];
+    let pink = [255, 127, 127];
+    let white = [255; 3];
+    let mut probes = vec![];
+    let mut ids = vec![];
+    for (i, (mode, row)) in [
+        (0, [pink, pink, white]),
+        (1, [blue, blue, white]),
+        (2, [pink, red, red]),
+        (3, [blue, blue, red]),
+        (4, [blue, red, red]),
+        (5, [pink, blue, white]),
+        (6, [pink, red, white]),
+        (7, [blue, pink, white]),
+        (8, [pink, pink, red]),
+        (13, [blue, [255, 0, 255], red]),
+        (23, [blue, [0; 3], red]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let font = doc.register_font(layered(&composite(mode)), 0, &[])?;
+        for (x, color) in [10, 25, 40].into_iter().zip(row) {
+            probes.push((i * 60 + x, 50, color));
+        }
+        ids.push(font);
+    }
+    let mut page = doc.start_page(660., 100.)?;
+    for (i, id) in ids.into_iter().enumerate() {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: (i * 60) as f32,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    common::check_pixels(doc.finish()?, 660, 100, &probes, 4)
+}
+
+#[test]
+fn simple_composite_does_not_allocate_operand_forms() -> Test {
+    for mode in 0..=4 {
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(layered(&composite(mode)), 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(font, 100., &[GLYPH])?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        // One outline shared by both colors, plus the complete glyph.
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches("/Subtype /Form")
+                .count(),
+            2,
+            "mode {mode}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn nested_composite_and_fractional_mask() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    // Multiply the red and blue operands, then exclude half the result
+    // using the alpha of a second blue outline.
+    let mut p = vec![32, 0, 0, 8, 7, 0, 0, 46];
+    p.extend(composite(23));
+    p.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x20, 0]);
+    let font = doc.register_font(layered(&p), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(font, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (10, 50, [127, 64, 191]),
+            (25, 50, [127, 64, 64]),
+            (40, 50, [255, 0, 0]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn composite_blends_map_to_pdf_and_reuse_artwork() -> Test {
+    for (mode, name) in (13..=27).zip([
+        "Screen",
+        "Overlay",
+        "Darken",
+        "Lighten",
+        "ColorDodge",
+        "ColorBurn",
+        "HardLight",
+        "SoftLight",
+        "Difference",
+        "Exclusion",
+        "Multiply",
+        "Hue",
+        "Saturation",
+        "Color",
+        "Luminosity",
+    ]) {
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(layered(&composite(mode)), 0, &[])?;
+        for _ in 0..2 {
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_glyphs(font, 100., &[GLYPH])?;
+            page.finish()?;
+        }
+        let bytes = doc.finish()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        assert_eq!(raw.matches(&format!("/BM /{name}\n")).count(), 1, "{name}");
+        assert_eq!(raw.matches("/Subtype /Form").count(), 5, "{name}");
+    }
+    Ok(())
+}
+
+fn chain(depth: usize, mode: u8) -> Vec<u8> {
+    let mut paint = Vec::new();
+    for _ in 0..depth {
+        paint.extend([32, 0, 0, 19, mode, 0, 0, 8]);
+        paint.extend([10, 0, 0, 6, 0, 2, 2, 0, 0, 0x40, 0]);
+    }
+    paint.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x40, 0]);
+    paint
+}
+
+#[test]
+fn composite_depth_is_configurable_and_skips_flattened_branches() -> Test {
+    use std::io::ErrorKind::InvalidData;
+    let data = layered(&chain(33, 23));
+    assert_eq!(
+        yuba::check_colr_v1(&data, 0, 0, [1], None)
+            .unwrap_err()
+            .kind(),
+        InvalidData
+    );
+    let limits = yuba::ColrLimits {
+        max_composite_depth: 2,
+        ..Default::default()
+    };
+    for (depth, mode, expected) in [
+        (2, 23, true),
+        (3, 23, false),
+        (100, 3, true),
+        (100, 4, true),
+        (3, 7, false),
+    ] {
+        let data = layered(&chain(depth, mode));
+        let check = limits.check_v1(&data, 0, 0, [1], [0; 3]);
+        assert_eq!(check.is_ok(), expected);
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_colr_limits(limits);
+        let id = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        let result = page.draw_glyphs(id, 100., &[GLYPH]);
+        if expected {
+            result?;
+            page.finish()?;
+            doc.finish()?;
+        } else {
+            assert_eq!(result.unwrap_err().kind(), InvalidData);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn default_composite_depth_keeps_innermost_layer() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(layered(&chain(32, 23)), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(font, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(doc.finish()?, 100, 100, &[(10, 50, [0; 3])], 3)
+}

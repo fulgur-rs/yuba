@@ -37,7 +37,7 @@ mod pattern;
 pub use pattern::Pattern;
 mod transparency;
 pub use font::{
-    FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
+    ColrLimits, FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
 };
 pub use pdf_writer::types::{BlendMode, MaskType};
 pub use transparency::{Group, GroupOptions, Transparency};
@@ -121,7 +121,7 @@ pub struct Document<W: Write> {
     font_index: Option<Box<font::Index>>,
     standard_fonts: std::collections::BTreeMap<StandardFont, Ref>,
     glyph_image_limits: ImageLimits,
-    color_glyph_layer_limit: Option<usize>,
+    colr_limits: ColrLimits,
     #[cfg(feature = "svg")]
     svg_glyph_limits: svg::GlyphLimits,
     owner: std::sync::Arc<()>,
@@ -172,7 +172,7 @@ impl<W: Write> Document<W> {
             font_index: None,
             standard_fonts: Default::default(),
             glyph_image_limits: Default::default(),
-            color_glyph_layer_limit: None,
+            colr_limits: Default::default(),
             #[cfg(feature = "svg")]
             svg_glyph_limits: Default::default(),
             owner: Default::default(),

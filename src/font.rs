@@ -707,4 +707,4 @@ impl Font {
     }
 }
 
-pub use color::{check_colr_v1, check_colr_v1_with_foreground};
+pub use color::{ColrLimits, check_colr_v1, check_colr_v1_with_foreground};

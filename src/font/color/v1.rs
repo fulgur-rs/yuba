@@ -27,10 +27,10 @@ impl<W: Write> Page<'_, W> {
         id: FontId,
         face: &Face<'_>,
         colr: &Colr<'a>,
-        palette: Palette<'_>,
+        mut palette: Palette<'a>,
         gid: u16,
         root: Paint<'a>,
-    ) -> Result<Group> {
+    ) -> Result<(Group, bool)> {
         let b = face.global_bounding_box();
         let outlines = Rect::new(
             b.x_min.into(),
@@ -47,7 +47,7 @@ impl<W: Write> Page<'_, W> {
         let mut masks = HashMap::new();
         walk(
             colr,
-            &palette,
+            &mut palette,
             root,
             face.number_of_glyphs(),
             self.doc.color_glyph_layer_limit,
@@ -84,7 +84,7 @@ impl<W: Write> Page<'_, W> {
             },
         )?;
         self.set_group_bounds(bounds)?;
-        self.end_group(Default::default())
+        Ok((self.end_group(Default::default())?, palette.used_foreground))
     }
 }
 
@@ -219,7 +219,7 @@ enum Event<'a> {
 
 fn walk<'a>(
     colr: &Colr<'a>,
-    palette: &Palette<'a>,
+    palette: &mut Palette<'a>,
     root: Paint<'a>,
     count: u16,
     limit: Option<usize>,
@@ -317,13 +317,27 @@ pub fn check_colr_v1(
     glyphs: impl IntoIterator<Item = u16>,
     limit: Option<usize>,
 ) -> Result<()> {
+    check_colr_v1_with_foreground(data, index, palette, glyphs, limit, [0; 3]).map(|_| ())
+}
+
+/// Like [`check_colr_v1`], using the RGB foreground that will be supplied
+/// to [`Page::set_glyph_foreground`]. Returns true when the check depends
+/// on that color. Interpolation may need a different number of stops.
+pub fn check_colr_v1_with_foreground(
+    data: &[u8],
+    index: u32,
+    palette: u16,
+    glyphs: impl IntoIterator<Item = u16>,
+    limit: Option<usize>,
+    foreground: [u8; 3],
+) -> Result<bool> {
     let raw = FontRef::from_index(data, index).map_err(bad)?;
     let face = Face::parse(data, index).map_err(|_| invalid("invalid color face"))?;
     let colr = raw.colr().map_err(bad)?;
     if colr.version() != 1 {
         return Err(invalid("expected COLR v1"));
     }
-    let palette = Palette::new(&raw, palette)?;
+    let mut palette = Palette::new(&raw, palette, foreground)?;
     let b = face.global_bounding_box();
     let outlines = Rect::new(
         b.x_min.into(),
@@ -333,7 +347,7 @@ pub fn check_colr_v1(
     );
     let mut seen = HashSet::new();
     let mut status = Ok(());
-    let check = |gid: u16| -> Result<()> {
+    let mut check = |gid: u16| -> Result<()> {
         if gid >= face.number_of_glyphs() {
             return Err(invalid("invalid base glyph"));
         }
@@ -347,7 +361,7 @@ pub fn check_colr_v1(
         let mut bounds = clip.unwrap_or(outlines);
         walk(
             &colr,
-            &palette,
+            &mut palette,
             root,
             face.number_of_glyphs(),
             limit,
@@ -375,5 +389,5 @@ pub fn check_colr_v1(
             status = Err(error);
         }
     }
-    status
+    status.map(|_| palette.used_foreground)
 }

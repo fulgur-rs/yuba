@@ -28,7 +28,9 @@ mod page;
 mod pattern;
 pub use pattern::Pattern;
 mod transparency;
-pub use font::{FontData, FontId, Glyph, GlyphStroke, check_colr_v1};
+pub use font::{
+    FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
+};
 pub use pdf_writer::types::{BlendMode, MaskType};
 pub use transparency::{Group, GroupOptions, Transparency};
 mod viewer;

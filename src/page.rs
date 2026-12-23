@@ -169,8 +169,7 @@ pub struct Page<'a, W: Write> {
 
 pub(crate) struct Drawing {
     pub(crate) scopes: usize,
-    #[cfg(feature = "svg")]
-    pub(crate) svg_glyph_color: [u8; 3],
+    pub(crate) glyph_foreground: [u8; 3],
     pub(crate) marks: crate::tagging::Marks,
     settings: PageSettings,
     pub(crate) content: Content,
@@ -188,8 +187,7 @@ impl Drawing {
     fn new(settings: PageSettings) -> Self {
         Self {
             scopes: 0,
-            #[cfg(feature = "svg")]
-            svg_glyph_color: [0; 3],
+            glyph_foreground: [0; 3],
             marks: Default::default(),
             settings,
             content: Content::new(),

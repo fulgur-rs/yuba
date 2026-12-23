@@ -46,10 +46,10 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
-    /// Initial CSS currentColor for embedded SVG glyphs in this drawing.
+    /// Alias for [`Self::set_glyph_foreground`] for SVG and COLR gradients.
     /// Defaults to black. This is independent of raw PDF graphics operators.
     pub fn set_svg_glyph_color(&mut self, rgb: [u8; 3]) {
-        self.drawing.svg_glyph_color = rgb;
+        self.set_glyph_foreground(rgb);
     }
 
     pub(super) fn svg_glyph(
@@ -67,7 +67,7 @@ impl<W: Write> Page<'_, W> {
             source.single,
             limits,
             em,
-            self.drawing.svg_glyph_color,
+            self.drawing.glyph_foreground,
         )?;
         let em = f32::from(em);
         let opts = usvg::Options {

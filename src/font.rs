@@ -628,4 +628,4 @@ impl Font {
     }
 }
 
-pub use color::check_colr_v1;
+pub use color::{check_colr_v1, check_colr_v1_with_foreground};

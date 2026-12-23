@@ -10,8 +10,7 @@ pub(super) struct Glyphs {
     colr: bool,
     pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
-    #[cfg(feature = "svg")]
-    svg_groups: HashMap<(u16, [u8; 3]), Group>,
+    contextual_groups: HashMap<(u16, [u8; 3]), Group>,
     outlines: HashMap<u16, Option<Group>>,
     upem: f32,
 }
@@ -38,8 +37,7 @@ impl Glyphs {
             colr,
             sbix: sbix.then(Default::default),
             groups: HashMap::new(),
-            #[cfg(feature = "svg")]
-            svg_groups: HashMap::new(),
+            contextual_groups: HashMap::new(),
             outlines: HashMap::new(),
             upem: f32::from(face.units_per_em()),
         })))
@@ -56,16 +54,21 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Set the RGB foreground for SVG currentColor and COLR gradient stops.
+    /// Defaults to black for each drawing. Solid foreground layers still
+    /// inherit the current PDF fill at placement time.
+    pub fn set_glyph_foreground(&mut self, rgb: [u8; 3]) {
+        self.drawing.glyph_foreground = rgb;
+    }
+
     pub(super) fn color_glyph(&mut self, id: FontId, gid: u16) -> Result<Option<Group>> {
         let font = &self.doc.fonts[id.slot];
         let color = font.color.as_ref().unwrap();
         if let Some(entry) = color.groups.get(&gid) {
             return Ok(entry.clone());
         }
-        #[cfg(feature = "svg")]
-        let svg_key = (gid, self.drawing.svg_glyph_color);
-        #[cfg(feature = "svg")]
-        if let Some(group) = color.svg_groups.get(&svg_key) {
+        let key = (gid, self.drawing.glyph_foreground);
+        if let Some(group) = color.contextual_groups.get(&key) {
             return Ok(Some(group.clone()));
         }
         let palette = color.palette;
@@ -81,28 +84,33 @@ impl<W: Write> Page<'_, W> {
                     .ok_or_else(|| invalid("unsupported variation coordinates"))?;
             }
         }
-        let mut group = if color.colr {
+        let art = if color.colr {
             self.colr_glyph(id, &raw, &face, gid, palette)?
         } else {
             None
         };
         #[cfg(feature = "svg")]
-        if group.is_none()
+        let art = if art.is_none()
             && let Some(svg) = face.raw_face().table(Tag::from_bytes(b"SVG "))
             && let Some(data) = super::svg::lookup(&raw, svg, gid)?
         {
-            let (art, contextual) = self.svg_glyph(data, gid, face.units_per_em())?;
-            if contextual {
+            Some(self.svg_glyph(data, gid, face.units_per_em())?)
+        } else {
+            art
+        };
+        let mut group = match art {
+            Some((form, true)) => {
                 self.doc.fonts[id.slot]
                     .color
                     .as_mut()
                     .unwrap()
-                    .svg_groups
-                    .insert(svg_key, art.clone());
-                return Ok(Some(art));
+                    .contextual_groups
+                    .insert(key, form.clone());
+                return Ok(Some(form));
             }
-            group = Some(art);
-        }
+            Some((form, false)) => Some(form),
+            None => None,
+        };
         if group.is_none() && has_sbix {
             group = self.sbix_glyph(id, &raw, &face, gid)?;
         }
@@ -138,7 +146,7 @@ impl<W: Write> Page<'_, W> {
         face: &Face<'_>,
         gid: u16,
         palette: u16,
-    ) -> Result<Option<Group>> {
+    ) -> Result<Option<(Group, bool)>> {
         let colr = raw.colr().map_err(|_| invalid("invalid COLR table"))?;
         if colr.version() == 1 {
             if colr.base_glyph_list().is_some()
@@ -147,7 +155,14 @@ impl<W: Write> Page<'_, W> {
                     .map_err(|_| invalid("invalid COLR v1 base glyph"))?
             {
                 return self
-                    .paint_v1(id, face, &colr, Palette::new(raw, palette)?, gid, paint)
+                    .paint_v1(
+                        id,
+                        face,
+                        &colr,
+                        Palette::new(raw, palette, self.drawing.glyph_foreground)?,
+                        gid,
+                        paint,
+                    )
                     .map(Some);
             }
             if colr.num_base_glyph_records() == 0 {
@@ -167,7 +182,7 @@ impl<W: Write> Page<'_, W> {
         {
             return Err(invalid("COLR glyph exceeds layer budget"));
         }
-        let palette = Palette::new(raw, palette)?;
+        let palette = Palette::new(raw, palette, self.drawing.glyph_foreground)?;
         let b = face.global_bounding_box();
         let bounds = Rect::new(
             b.x_min.into(),
@@ -192,7 +207,7 @@ impl<W: Write> Page<'_, W> {
                 self.paint_layer(&group, color, 1.)?;
             }
         }
-        self.end_group(Default::default()).map(Some)
+        self.end_group(Default::default()).map(|g| Some((g, false)))
     }
 
     fn paint_layer(
@@ -280,9 +295,13 @@ impl<W: Write> Page<'_, W> {
 }
 
 use read_fonts::tables::cpal::ColorRecord;
-struct Palette<'a>(&'a [ColorRecord]);
+struct Palette<'a> {
+    colors: &'a [ColorRecord],
+    foreground: [u8; 3],
+    used_foreground: bool,
+}
 impl<'a> Palette<'a> {
-    fn new(raw: &FontRef<'a>, palette: u16) -> Result<Self> {
+    fn new(raw: &FontRef<'a>, palette: u16, foreground: [u8; 3]) -> Result<Self> {
         let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
         let first = cpal
             .color_record_indices()
@@ -295,17 +314,19 @@ impl<'a> Palette<'a> {
             .ok_or_else(|| invalid("missing color records"))?;
         let start = usize::from(first);
         let end = start + usize::from(cpal.num_palette_entries());
-        Ok(Self(
-            colors
+        Ok(Self {
+            foreground,
+            used_foreground: false,
+            colors: colors
                 .get(start..end)
                 .ok_or_else(|| invalid("invalid palette range"))?,
-        ))
+        })
     }
     fn color(&self, index: u16) -> Result<Option<&'a ColorRecord>> {
         if index == u16::MAX {
             return Ok(None);
         }
-        self.0
+        self.colors
             .get(usize::from(index))
             .map(Some)
             .ok_or_else(|| invalid("invalid palette entry"))
@@ -313,4 +334,4 @@ impl<'a> Palette<'a> {
 }
 mod v1;
 
-pub use v1::check_colr_v1;
+pub use v1::{check_colr_v1, check_colr_v1_with_foreground};

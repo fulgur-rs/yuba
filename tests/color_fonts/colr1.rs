@@ -553,3 +553,95 @@ fn reflected_sweep_opacity_follows_color_geometry() -> Test {
         10,
     )
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn gradient_foreground_changes_without_repainting_palette_only_glyphs() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let ink = fade(&[[0, u16::MAX, 0x4000], [0x4000, 1, 0x4000]], 0);
+    let fixed = fade(&[[0, 0, 0x4000], [0x4000, 1, 0x4000]], 0);
+    let a = doc.register_font(ink, 0, &[])?;
+    let b = doc.register_font(fixed, 0, &[])?;
+    let mut page = doc.start_page(600., 100.)?;
+    for (i, c) in [[255, 0, 0], [0, 255, 0], [255, 0, 0]]
+        .into_iter()
+        .enumerate()
+    {
+        page.set_glyph_foreground(c);
+        let x = i as f32 * 200.;
+        page.draw_glyphs(a, 100., &[Glyph { x, ..GLYPH }])?;
+        page.draw_glyphs(
+            b,
+            100.,
+            &[Glyph {
+                x: x + 100.,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    let output = doc.finish()?;
+    // Four shared outlines plus three distinct color forms.
+    assert_eq!(
+        String::from_utf8_lossy(&output)
+            .matches("/Subtype /Form")
+            .count(),
+        7
+    );
+    common::check_pixels(
+        output,
+        600,
+        100,
+        &[
+            (55, 50, [188, 0, 188]),
+            (255, 50, [0, 188, 188]),
+            (355, 50, [188, 0, 188]),
+            (455, 50, [188, 0, 188]),
+        ],
+        8,
+    )
+}
+
+#[test]
+fn foreground_preflight_uses_the_requested_color_for_stop_budget() -> Test {
+    let data = fade(&[[0, u16::MAX, 0x4000], [0x4000, 1, 0x4000]], 0);
+    yuba::check_colr_v1_with_foreground(&data, 0, 0, [1], Some(8), [0, 0, 255])?;
+    assert!(yuba::check_colr_v1_with_foreground(&data, 0, 0, [1], Some(8), [255, 0, 0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn invisible_foreground_does_not_split_gradient_cache() -> Test {
+    let font = fade(&[[0, u16::MAX, 0], [0x4000, 1, 0x4000]], 0);
+    assert!(!yuba::check_colr_v1_with_foreground(
+        &font,
+        0,
+        0,
+        [1],
+        None,
+        [255, 0, 0]
+    )?);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font, 0, &[])?;
+    let mut p = doc.start_page(200., 100.)?;
+    for (i, rgb) in [[255, 0, 0], [0, 255, 0]].into_iter().enumerate() {
+        p.set_glyph_foreground(rgb);
+        p.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: i as f32 * 100.,
+                ..GLYPH
+            }],
+        )?;
+    }
+    p.finish()?;
+    let output = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&output)
+            .matches("/Subtype /Form")
+            .count(),
+        4
+    );
+    Ok(())
+}

@@ -27,7 +27,7 @@ pub(super) enum Brush<'a> {
 
 pub(super) fn resolve<'a>(
     paint: Paint<'_>,
-    palette: &Palette<'a>,
+    palette: &mut Palette<'a>,
     left: &mut usize,
 ) -> Result<Option<Brush<'a>>> {
     *left = left
@@ -109,14 +109,19 @@ pub(super) fn resolve<'a>(
     let mut stops = Vec::with_capacity(records.len());
 
     for stop in records {
-        let c = palette
-            .color(stop.palette_index())?
-            .ok_or_else(|| unsupported("unsupported COLR foreground stop"))?;
-        let a = stop.alpha().to_f32().clamp(0., 1.) * f32::from(c.alpha()) / 255.;
+        let alpha = stop.alpha().to_f32().clamp(0., 1.);
+        let (rgb, opacity) = if let Some(c) = palette.color(stop.palette_index())? {
+            ([c.red(), c.green(), c.blue()], f32::from(c.alpha()) / 255.)
+        } else if alpha == 0. {
+            ([0; 3], 0.)
+        } else {
+            palette.used_foreground = true;
+            (palette.foreground, 1.)
+        };
         stops.push(Stop {
             offset: stop.stop_offset().to_f32(),
-            rgb: [c.red(), c.green(), c.blue()],
-            alpha: a,
+            rgb,
+            alpha: alpha * opacity,
         });
     }
     if stops.iter().all(|s| s.alpha == 0.) {

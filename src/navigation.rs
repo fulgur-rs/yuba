@@ -67,14 +67,7 @@ impl<W: Write> Page<'_, W> {
         description: Option<&str>,
         tag: impl Into<AnnotationParent<'t>>,
     ) -> Result<Ref> {
-        if ![area.x1, area.y1, area.x2, area.y2]
-            .into_iter()
-            .all(f32::is_finite)
-            || area.x1 >= area.x2
-            || area.y1 >= area.y2
-        {
-            return Err(invalid("invalid link rectangle"));
-        }
+        validate_area(area)?;
         self.write_link(area, &[], target, description, tag)
     }
 
@@ -142,16 +135,11 @@ impl<W: Write> Page<'_, W> {
                 None
             }
         };
-        let id = self.annotation(tag, |a| {
-            a.subtype(AnnotationType::Link)
-                .flags(AnnotationFlags::PRINT)
-                .rect(area)
-                .border(0., 0., 0., None);
+        let mut parent = tag.into();
+        let id = self.insert_annotation(&mut parent, |a| {
+            link_fields(a, area, description);
             if !quads.is_empty() {
                 a.quad_points(quads.iter().flatten().flatten().copied());
-            }
-            if let Some(text) = description {
-                a.contents(TextStr(text));
             }
             match target {
                 LinkTarget::Named(name) => {
@@ -164,6 +152,8 @@ impl<W: Write> Page<'_, W> {
                 }
             }
         })?;
+        self.doc
+            .check_link(id, parent, area, self.drawing.crop(), description);
         if let Some(key) = named
             && !self.doc.destinations.defined.contains_key(&key)
         {
@@ -203,5 +193,56 @@ impl<W: Write> crate::Document<W> {
         }
         view.check()?;
         view.write(&mut self.writer, page)
+    }
+}
+
+fn validate_area(area: Rect) -> Result<()> {
+    if ![area.x1, area.y1, area.x2, area.y2]
+        .into_iter()
+        .all(f32::is_finite)
+        || area.x1 >= area.x2
+        || area.y1 >= area.y2
+    {
+        return Err(invalid("invalid link rectangle"));
+    }
+
+    Ok(())
+}
+
+fn link_fields(a: &mut pdf_writer::writers::Annotation<'_>, area: Rect, description: Option<&str>) {
+    a.subtype(AnnotationType::Link)
+        .flags(AnnotationFlags::PRINT)
+        .rect(area)
+        .border(0., 0., 0., None);
+    if let Some(text) = description {
+        a.contents(TextStr(text));
+    }
+}
+
+impl<W: Write> crate::Document<W> {
+    /// Write a borderless link after page delivery. Supply a reserved slot to
+    /// preserve reading order, or `None` to append. The callback supplies only
+    /// the destination or action and optional QuadPoints. It must not override
+    /// the annotation type, flags, bounds, description or structural parent.
+    /// Use [Page::defer_annotations] to retain the page crop for UA checks.
+    pub fn deferred_link<'t>(
+        &mut self,
+        list: &mut crate::DeferredAnnotations,
+        slot: Option<&crate::AnnotationSlot>,
+        area: Rect,
+        description: Option<&str>,
+        tag: impl Into<AnnotationParent<'t>>,
+        configure: impl FnOnce(&mut pdf_writer::writers::Annotation<'_>),
+    ) -> Result<Ref> {
+        validate_area(area)?;
+        let mut parent = tag.into();
+        let id = self.insert_annotation(list, slot, &mut parent, |a| {
+            link_fields(a, area, description);
+            configure(a);
+        })?;
+        if let Some(crop) = list.crop {
+            self.check_link(id, parent, area, crop, description);
+        }
+        Ok(id)
     }
 }

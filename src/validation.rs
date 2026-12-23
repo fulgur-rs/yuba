@@ -9,7 +9,38 @@ use pdf_writer::{Ref, TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
 mod headings;
-pub(crate) use headings::Headings;
+#[derive(Default)]
+pub(crate) struct UaChecks {
+    pub headings: headings::Headings,
+    pub link_owner: Option<Ref>,
+    pub link_contents: Option<Ref>,
+}
+
+impl UaChecks {
+    fn report(self, diagnostics: &mut Vec<Diagnostic>) {
+        self.headings.report(diagnostics);
+        for (object, rule, message) in [
+            (
+                self.link_owner,
+                "yuba.link-owner",
+                "requires a Link structure parent",
+            ),
+            (
+                self.link_contents,
+                "yuba.link-contents",
+                "requires nonempty Contents",
+            ),
+        ] {
+            if let Some(id) = object {
+                diagnostics.push(Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: rule.into(),
+                    message: format!("link annotation {} {message}", id.get()),
+                });
+            }
+        }
+    }
+}
 
 /// PDF/A profile. Parse or display the short identifier, e.g. `2u` or `4f`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,7 +390,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             doc.colors.page_blending = version != crate::PdfVersion::V1_4;
         }
         if targets.ua1 {
-            doc.headings = Some(Box::default());
+            doc.ua_checks = Some(Box::default());
         }
         doc.view.display_title = targets.ua1;
         Ok(doc)
@@ -372,6 +403,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// relationship in each of lists, tables and tables of contents is reported.
     /// UA-1 checks heading levels in structure order, mixed H and H1–H6
     /// styles and multiple H headings under the same parent.
+    /// Visible links created by the link APIs on managed pages require
+    /// a Link parent and nonempty Contents. Raw annotation callbacks and
+    /// external page dictionaries still require independent verification.
     /// PDF/A-1 reports the first image soft mask.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
@@ -395,7 +429,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let pages = self.pages;
         let transparency = self.transparency_checks;
         let files = self.files.associations();
-        let headings = self.headings.take();
+        let ua_checks = self.ua_checks.take();
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {
@@ -426,8 +460,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
         targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
-        if let Some(headings) = headings {
-            headings.report(&mut diagnostics);
+        if let Some(checks) = ua_checks {
+            checks.report(&mut diagnostics);
         }
         if let Some(profile @ (PdfA::A1a | PdfA::A1b)) = targets.archive {
             transparency.report(profile, &mut diagnostics);

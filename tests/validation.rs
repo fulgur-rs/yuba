@@ -1071,3 +1071,152 @@ fn external_ua_headings() {
         }
     }
 }
+
+fn ua_links(verifier: impl Verifier, wrong_owner: bool, missing_text: bool) -> Vec<Diagnostic> {
+    use yuba::{LinkTarget, PageBox, PageSettings, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut owner = doc.reserve_annotation_tag().unwrap();
+    let rect = PageBox::new(10., 10., 40., 40.);
+    let text = (!missing_text).then_some("Next");
+    let mut page = doc
+        .start_page_with(
+            PageSettings::from_wh(100., 100.)
+                .unwrap()
+                .with_crop_box(Some(PageBox::new(0., 0., 60., 60.))),
+        )
+        .unwrap();
+    page.link(
+        PageBox::new(70., 70., 80., 80.),
+        LinkTarget::Uri("https://example.org"),
+        None,
+        None,
+    )
+    .unwrap();
+    page.link(rect, LinkTarget::Named("next"), text, &mut owner)
+        .unwrap();
+    page.finish().unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    page.destination("next", yuba::Destination::Fit).unwrap();
+    page.link_quads(
+        &[[[10., 10.], [40., 10.], [40., 40.], [10., 40.]]],
+        LinkTarget::Uri("https://example.org"),
+        text,
+        &mut owner,
+    )
+    .unwrap();
+    page.finish().unwrap();
+    let mut tag = Tag::new(if wrong_owner { Role::P } else { Role::Link });
+    tag.custom = Some("Owner".into());
+    tag.alt = Some("Next".into());
+    let parent = doc.tag_annotations(&root, tag, owner).unwrap();
+    doc.close_tag(&parent).unwrap();
+    let meta = Metadata {
+        title: Some("Links"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    issues
+}
+
+#[test]
+fn ua_links_check_reserved_owner_and_description_once_per_rule() {
+    assert!(ua_links(Accept(io::sink()), false, false).is_empty());
+    let issues = ua_links(Accept(io::sink()), true, true);
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    for rule in ["yuba.link-owner", "yuba.link-contents"] {
+        assert!(
+            issues
+                .iter()
+                .any(|d| d.rule == rule && d.profile == Profile::Ua1)
+        );
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_links() {
+    for (owner, description, rule) in [
+        (false, false, None),
+        (true, false, Some("7.18.5-1")),
+        (false, true, Some("7.18.5-2")),
+    ] {
+        let v =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = ua_links(v, owner, description);
+        if let Some(rule) = rule {
+            assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+        } else {
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+}
+
+#[test]
+fn ua_deferred_links_check_only_successful_insertions() -> io::Result<()> {
+    use pdf_writer::{Name, TextStr};
+    use yuba::{PageBox, Role, Tag};
+    for invalid in [false, true] {
+        let mut doc = Document::new_checked(Vec::new(), Targets::UA1, Accept(io::sink()))?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let link = doc.tag(Some(&root), Tag::new(Role::Link))?;
+        let mut reserved = doc.reserve_annotation_tag()?;
+        let mut page = doc.start_page(100., 100.)?;
+        let mut list = page.defer_annotations()?;
+        let slot = list.reserve_slot();
+        page.finish()?;
+        let rect = PageBox::new(1., 2., 10., 20.);
+        let target = |a: &mut pdf_writer::writers::Annotation<'_>| {
+            a.pair(Name(b"Dest"), TextStr("next"));
+        };
+        doc.deferred_link(&mut list, None, rect, Some("Next"), &mut reserved, target)?;
+        let owner = if invalid { &root } else { &link };
+        doc.deferred_link(
+            &mut list,
+            Some(&slot),
+            rect,
+            Some("Next"),
+            Some(owner),
+            target,
+        )?;
+        assert!(
+            doc.deferred_link(&mut list, Some(&slot), rect, None, None, |_| panic!())
+                .is_err()
+        );
+        doc.finish_annotations(list)?;
+        doc.tag_annotations(&root, Tag::new(Role::Link), reserved)?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.destination("next", yuba::Destination::Fit)?;
+        page.link(
+            rect,
+            yuba::LinkTarget::Named("next"),
+            Some(if invalid { "" } else { "Next" }),
+            Some(&link),
+        )?;
+        page.finish()?;
+        let (_, issues) = doc.finish_checked(
+            &Metadata {
+                title: Some("Links"),
+                language: Some("en"),
+                ..Default::default()
+            },
+            Mode::Report,
+            |_| {},
+        )?;
+        if invalid {
+            assert_eq!(
+                issues.iter().map(|d| d.rule.as_str()).collect::<Vec<_>>(),
+                ["yuba.link-owner", "yuba.link-contents"]
+            );
+        } else {
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+    Ok(())
+}

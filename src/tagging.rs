@@ -34,6 +34,7 @@ pub struct AnnotationTag {
     // Most links have just one annotation. Keep it inline until the tag opens.
     first: Option<(Ref, Ref)>,
     more: Vec<(Ref, Ref)>,
+    visible_link: Option<Ref>,
 }
 
 /// Structural owner of an immediate annotation. Pass `None` or `Some(&tag)`
@@ -541,6 +542,7 @@ impl<W: Write> Document<W> {
             id: self.writer.reserve()?,
             first: None,
             more: Vec::new(),
+            visible_link: None,
         })
     }
 
@@ -632,8 +634,15 @@ impl<W: Write> Document<W> {
             tree.roles.insert(name.clone(), tag.role);
         }
         tree.checks.observe(id, &tag);
-        if let Some(headings) = &mut self.headings {
-            headings.insert(id, (id != tree.document).then_some(parent), tag.role);
+        if let Some(checks) = &mut self.ua_checks {
+            if tag.role != Role::Link
+                && let Some(link) = reserved.as_ref().and_then(|slot| slot.visible_link)
+            {
+                checks.link_owner.get_or_insert(link);
+            }
+            checks
+                .headings
+                .insert(id, (id != tree.document).then_some(parent), tag.role);
         }
         let mut children = Vec::new();
         if let Some(slot) = reserved {
@@ -710,8 +719,8 @@ impl<W: Write> Document<W> {
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
         self.check_tag(tag)?;
-        if let Some(headings) = &mut self.headings {
-            headings.close(tag.id);
+        if let Some(checks) = &mut self.ua_checks {
+            checks.headings.close(tag.id);
         }
         self.tags
             .as_mut()
@@ -981,13 +990,21 @@ impl<W: Write> Page<'_, W> {
         tag: impl Into<AnnotationParent<'t>>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
+        self.insert_annotation(&mut tag.into(), write)
+    }
+
+    pub(crate) fn insert_annotation(
+        &mut self,
+        tag: &mut AnnotationParent<'_>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
         self.check_mark()?;
         let marks = &mut self.drawing.marks;
         if marks.deferred.is_some() {
             return Err(invalid("annotations already deferred"));
         }
         let page = marks.page(&mut self.doc.writer)?;
-        let object = match tag.into() {
+        let object = match tag {
             AnnotationParent::Untagged => self.doc.emit_annotation(page, None, write)?,
             AnnotationParent::Open(parent) => {
                 self.doc.emit_annotation(page, Some(parent), write)?
@@ -1003,12 +1020,14 @@ impl<W: Write> Page<'_, W> {
     /// with tagged_annotation or an Annots entry in the page callback.
     pub fn defer_annotations(&mut self) -> Result<DeferredAnnotations> {
         self.check_mark()?;
+        let crop = self.drawing.crop();
         let marks = &mut self.drawing.marks;
         if marks.deferred.is_some() || !marks.annotations.is_empty() {
             return Err(invalid("annotations already present"));
         }
         let page = marks.page(&mut self.doc.writer)?;
-        let list = self.doc.annotation_list(page)?;
+        let mut list = self.doc.annotation_list(page)?;
+        list.crop = Some(crop);
         marks.deferred = Some(list.array);
         Ok(list)
     }
@@ -1021,6 +1040,7 @@ pub struct DeferredAnnotations {
     owner: Arc<()>,
     page: Ref,
     pub(crate) array: Ref,
+    pub(crate) crop: Option<pdf_writer::Rect>,
     objects: Vec<Option<Ref>>,
 }
 
@@ -1054,9 +1074,39 @@ impl<W: Write> Document<W> {
             owner: self.owner.clone(),
             page,
             array: self.writer.reserve()?,
+            crop: None,
             objects: Vec::new(),
         })
     }
+    pub(crate) fn check_link(
+        &mut self,
+        object: Ref,
+        parent: AnnotationParent<'_>,
+        area: pdf_writer::Rect,
+        crop: pdf_writer::Rect,
+        description: Option<&str>,
+    ) {
+        let Some(checks) = &mut self.ua_checks else {
+            return;
+        };
+        if area.x2 <= crop.x1 || area.x1 >= crop.x2 || area.y2 <= crop.y1 || area.y1 >= crop.y2 {
+            return;
+        }
+        if description.is_none_or(str::is_empty) {
+            checks.link_contents.get_or_insert(object);
+        }
+        match parent {
+            AnnotationParent::Reserved(slot) => {
+                slot.visible_link.get_or_insert(object);
+            }
+            AnnotationParent::Open(tag)
+                if self.tags.as_ref().unwrap().open[&tag.id].tag.role == Role::Link => {}
+            _ => {
+                checks.link_owner.get_or_insert(object);
+            }
+        }
+    }
+
     fn emit_annotation(
         &mut self,
         page: Ref,
@@ -1109,12 +1159,7 @@ impl<W: Write> Document<W> {
         reserved: &mut AnnotationTag,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        if !Arc::ptr_eq(&self.owner, &list.owner) {
-            return Err(invalid("foreign annotation array"));
-        }
-        let object = self.emit_reserved(list.page, reserved, write)?;
-        list.objects.push(Some(object));
-        Ok(object)
+        self.insert_annotation(list, None, &mut reserved.into(), write)
     }
 
     fn emit_reserved(
@@ -1143,12 +1188,7 @@ impl<W: Write> Document<W> {
         tag: Option<&TagId>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        if !Arc::ptr_eq(&self.owner, &list.owner) {
-            return Err(invalid("foreign annotation array"));
-        }
-        let object = self.emit_annotation(list.page, tag, write)?;
-        list.objects.push(Some(object));
-        Ok(object)
+        self.insert_annotation(list, None, &mut tag.into(), write)
     }
     /// Emit an annotation at a reserved position. Foreign and already filled
     /// slots are rejected before calling the writer. See [Self::add_annotation].
@@ -1159,18 +1199,39 @@ impl<W: Write> Document<W> {
         tag: Option<&TagId>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        if !Arc::ptr_eq(&self.owner, &list.owner)
-            || !Arc::ptr_eq(&self.owner, &slot.owner)
-            || slot.array != list.array
-        {
-            return Err(invalid("foreign annotation slot"));
+        self.insert_annotation(list, Some(slot), &mut tag.into(), write)
+    }
+
+    pub(crate) fn insert_annotation(
+        &mut self,
+        list: &mut DeferredAnnotations,
+        slot: Option<&AnnotationSlot>,
+        tag: &mut AnnotationParent<'_>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &list.owner) {
+            return Err(invalid("foreign annotation array"));
         }
-        let entry = &mut list.objects[slot.index];
-        if entry.is_some() {
-            return Err(invalid("annotation slot already filled"));
+        if let Some(slot) = slot {
+            if !Arc::ptr_eq(&self.owner, &slot.owner) || slot.array != list.array {
+                return Err(invalid("foreign annotation slot"));
+            }
+            if list.objects[slot.index].is_some() {
+                return Err(invalid("annotation slot already filled"));
+            }
         }
-        let object = self.emit_annotation(list.page, tag, write)?;
-        *entry = Some(object);
+        let object = match tag {
+            AnnotationParent::Untagged => self.emit_annotation(list.page, None, write)?,
+            AnnotationParent::Open(parent) => {
+                self.emit_annotation(list.page, Some(parent), write)?
+            }
+            AnnotationParent::Reserved(parent) => self.emit_reserved(list.page, parent, write)?,
+        };
+        if let Some(slot) = slot {
+            list.objects[slot.index] = Some(object);
+        } else {
+            list.objects.push(Some(object));
+        }
         Ok(object)
     }
     /// Write the array in reservation order, omitting unfilled slots.

@@ -23,16 +23,19 @@ cargo run --example shapes > shapes.pdf
 qpdf --check shapes.pdf
 ```
 
-Run `cargo test --all-features -- --include-ignored` for the full suite. Some tests need additional tools or fonts.
+Run `cargo test --all-features -- --include-ignored` for the full suite. The table lists dependencies by test group. Poppler provides `pdftotext`, `pdftoppm` and `pdfinfo`. Ghostscript provides `gs`.
 
 | Tests | Requirements |
 | --- | --- |
-| Japanese text | NotoSansCJK-Regular.ttc (override with `YUBA_TEST_FONT`), pdftotext, pdfinfo and qpdf |
-| Multilingual text | Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`) |
-| CMYK | Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK` |
+| Japanese text | NotoSansCJK-Regular.ttc (override with `YUBA_TEST_FONT`), pdftotext, pdftoppm, pdfinfo and qpdf |
+| Multilingual text | Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`), plus pdftotext |
+| SVG variable fonts | Adwaita Sans at `/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf` (override with `YUBA_TEST_VARIABLE_FONT`), Poppler and Ghostscript |
+| Color emoji | Noto Color Emoji at `/usr/share/fonts/noto/NotoColorEmoji.ttf` (override with `YUBA_EMOJI_FONT`), Poppler, Ghostscript and qpdf |
+| CMYK color settings | Ghostscript's `default_cmyk.icc` (override with `YUBA_TEST_CMYK`) and qpdf |
+| Image color profiles | `transicc`, Poppler, Ghostscript and the ICC profiles in `/usr/share/ghostscript/iccprofiles/`. These tests use fixed paths and ignore `YUBA_TEST_CMYK`. |
 | Transparency, gradients and tiles | pdftoppm and Ghostscript |
-| Spot tints | Ghostscript's tiffsep and ImageMagick |
-| PDF/A and PDF/UA | [veraPDF](docs/accessibility.md#using-verapdf) (override with `VERAPDF`) |
+| Spot tints | Ghostscript's tiffsep and ImageMagick (`magick`) |
+| PDF/A and PDF/UA | [veraPDF](docs/accessibility.md#using-verapdf) (override with `VERAPDF`), qpdf, Poppler, Ghostscript and Noto Sans CJK JP |
 
 Verification also uses flpdf. See [benchmark setup and results](docs/performance.md) (Japanese).
 

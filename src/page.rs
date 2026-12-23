@@ -225,6 +225,17 @@ impl<'a, W: Write> Page<'a, W> {
         Ok(())
     }
 
+    /// Update the form extent when it is only known after drawing its layers.
+    pub(crate) fn set_group_bounds(&mut self, bounds: Rect) -> Result<()> {
+        if self.parents.is_empty() {
+            return Err(invalid("no open group"));
+        }
+        let settings = PageSettings::new(bounds);
+        settings.validate()?;
+        self.drawing.settings = settings;
+        Ok(())
+    }
+
     /// Write the nested form and restore the parent. Use draw_group to paint it.
     pub fn end_group(&mut self, options: crate::GroupOptions) -> Result<crate::Group> {
         if self.drawing.scopes != 0 {

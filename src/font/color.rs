@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub(super) struct Glyphs {
     pub palette: u16,
-    colr_v0: bool,
+    colr: bool,
     pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
     #[cfg(feature = "svg")]
@@ -18,23 +18,24 @@ pub(super) struct Glyphs {
 
 impl Glyphs {
     pub fn new(face: &Face<'_>, palette: u16) -> Result<Option<Box<Self>>> {
-        let v0 = face
+        let colr = face
             .raw_face()
             .table(Tag::from_bytes(b"COLR"))
-            .is_some_and(|v| v.starts_with(&[0, 0]));
+            .is_some_and(|v| matches!(v, [0, 0 | 1, ..]));
         let sbix = face.tables().sbix.is_some();
         let mixed = face.tables().cbdt.is_some() && !bitmap::supported(face);
         let svg = cfg!(feature = "svg") && face.tables().svg.is_some();
-        if !v0 && !sbix && !mixed && !svg && palette == 0 {
+        if !colr && !sbix && !mixed && !svg && palette == 0 {
             return Ok(None);
         }
-        if (v0 && face.color_palettes().is_none_or(|n| palette >= n.get())) || (!v0 && palette != 0)
+        if (colr && face.color_palettes().is_none_or(|n| palette >= n.get()))
+            || (!colr && palette != 0)
         {
             return Err(invalid("unavailable COLR palette"));
         }
         Ok(Some(Box::new(Self {
             palette,
-            colr_v0: v0,
+            colr,
             sbix: sbix.then(Default::default),
             groups: HashMap::new(),
             #[cfg(feature = "svg")]
@@ -46,8 +47,9 @@ impl Glyphs {
 }
 
 impl<W: Write> Document<W> {
-    /// Limit the number of layers in a newly painted COLR v0 glyph.
-    /// By default only the font format's own limit applies.
+    /// Limit the number of layers in a newly painted COLR glyph.
+    /// For version 1 count expanded paint nodes (default 65,536). For v0
+    /// count layers (default limited only by the font format). None resets both.
     pub fn set_color_glyph_layer_limit(&mut self, limit: Option<usize>) {
         self.color_glyph_layer_limit = limit;
     }
@@ -79,7 +81,7 @@ impl<W: Write> Page<'_, W> {
                     .ok_or_else(|| invalid("unsupported variation coordinates"))?;
             }
         }
-        let mut group = if color.colr_v0 {
+        let mut group = if color.colr {
             self.colr_glyph(id, &raw, &face, gid, palette)?
         } else {
             None
@@ -138,6 +140,20 @@ impl<W: Write> Page<'_, W> {
         palette: u16,
     ) -> Result<Option<Group>> {
         let colr = raw.colr().map_err(|_| invalid("invalid COLR table"))?;
+        if colr.version() == 1 {
+            if colr.base_glyph_list().is_some()
+                && let Some((paint, _)) = colr
+                    .v1_base_glyph(gid.into())
+                    .map_err(|_| invalid("invalid COLR v1 base glyph"))?
+            {
+                return self
+                    .paint_v1(id, face, &colr, Palette::new(raw, palette)?, gid, paint)
+                    .map(Some);
+            }
+            if colr.num_base_glyph_records() == 0 {
+                return Ok(None);
+            }
+        }
         let Some(layers) = colr
             .v0_base_glyph(read_fonts::types::GlyphId::new(u32::from(gid)))
             .map_err(|_| invalid("invalid COLR base glyphs"))?
@@ -151,16 +167,7 @@ impl<W: Write> Page<'_, W> {
         {
             return Err(invalid("COLR glyph exceeds layer budget"));
         }
-        let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
-        let first = cpal
-            .color_record_indices()
-            .get(usize::from(palette))
-            .ok_or_else(|| invalid("invalid palette"))?
-            .get();
-        let colors = cpal
-            .color_records_array()
-            .and_then(|v| v.ok())
-            .ok_or_else(|| invalid("missing color records"))?;
+        let palette = Palette::new(raw, palette)?;
         let b = face.global_bounding_box();
         let bounds = Rect::new(
             b.x_min.into(),
@@ -177,42 +184,42 @@ impl<W: Write> Page<'_, W> {
             if gid >= face.number_of_glyphs() {
                 return Err(invalid("invalid layer glyph"));
             }
-            let color = if index == u16::MAX {
-                None
-            } else {
-                if index >= cpal.num_palette_entries() {
-                    return Err(invalid("invalid palette entry"));
-                }
-                let c = colors
-                    .get(usize::from(first) + usize::from(index))
-                    .ok_or_else(|| invalid("missing palette entry"))?;
-                if c.alpha() == 0 {
-                    continue;
-                }
-                Some(c)
-            };
-            let Some(group) = self.layer_outline(id, face, gid, bounds)? else {
+            let color = palette.color(index)?;
+            if color.is_some_and(|c| c.alpha() == 0) {
                 continue;
-            };
-            let Some(c) = color else {
-                // Foreground layers inherit the fill at the point of use.
-                self.draw_group(&group)?;
-                continue;
-            };
-            let paint = |p: &mut Self| {
-                let [r, g, b] = [c.red(), c.green(), c.blue()].map(|v| f32::from(v) / 255.);
-                p.content().save_state().set_fill_rgb(r, g, b);
-                p.draw_group(&group)?;
-                p.content().restore_state();
-                Ok(())
-            };
-            if c.alpha() == 255 {
-                paint(self)?;
-            } else {
-                self.with_transparency(Transparency::opacity(f32::from(c.alpha()) / 255.), paint)?;
+            }
+            if let Some(group) = self.layer_outline(id, face, gid, bounds)? {
+                self.paint_layer(&group, color, 1.)?;
             }
         }
         self.end_group(Default::default()).map(Some)
+    }
+
+    fn paint_layer(
+        &mut self,
+        group: &Group,
+        color: Option<&ColorRecord>,
+        opacity: f32,
+    ) -> Result<()> {
+        let alpha = opacity * color.map_or(1., |c| f32::from(c.alpha()) / 255.);
+        if alpha == 0. {
+            return Ok(());
+        }
+        let paint = |p: &mut Self| {
+            let Some(c) = color else {
+                return p.draw_group(group);
+            };
+            let [r, g, b] = [c.red(), c.green(), c.blue()].map(|v| f32::from(v) / 255.);
+            p.content().save_state().set_fill_rgb(r, g, b);
+            p.draw_group(group)?;
+            p.content().restore_state();
+            Ok(())
+        };
+        if alpha == 1. {
+            paint(self)
+        } else {
+            self.with_transparency(Transparency::opacity(alpha), paint)
+        }
     }
 
     // A small layer list can reference the same complex outline thousands
@@ -271,3 +278,37 @@ impl<W: Write> Page<'_, W> {
         Ok(())
     }
 }
+
+use read_fonts::tables::cpal::ColorRecord;
+struct Palette<'a>(&'a [ColorRecord]);
+impl<'a> Palette<'a> {
+    fn new(raw: &FontRef<'a>, palette: u16) -> Result<Self> {
+        let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
+        let first = cpal
+            .color_record_indices()
+            .get(usize::from(palette))
+            .ok_or_else(|| invalid("invalid palette"))?
+            .get();
+        let colors = cpal
+            .color_records_array()
+            .and_then(|v| v.ok())
+            .ok_or_else(|| invalid("missing color records"))?;
+        let start = usize::from(first);
+        let end = start + usize::from(cpal.num_palette_entries());
+        Ok(Self(
+            colors
+                .get(start..end)
+                .ok_or_else(|| invalid("invalid palette range"))?,
+        ))
+    }
+    fn color(&self, index: u16) -> Result<Option<&'a ColorRecord>> {
+        if index == u16::MAX {
+            return Ok(None);
+        }
+        self.0
+            .get(usize::from(index))
+            .map(Some)
+            .ok_or_else(|| invalid("invalid palette entry"))
+    }
+}
+mod v1;

@@ -126,7 +126,7 @@ impl<W: Write> Document<W> {
     ) -> Result<FontId> {
         self.register_font_with_palette(data, index, axes, 0)
     }
-    /// Select a zero-based CPAL palette for layered COLR v0 glyphs.
+    /// Select a zero-based CPAL palette for layered COLR glyphs.
     /// Palette zero is the default, including for monochrome fonts.
     pub fn register_font_with_palette(
         &mut self,

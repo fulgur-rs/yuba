@@ -26,7 +26,9 @@ Unless you explicitly state otherwise, contributions you submit for inclusion in
 
 [Release-plz](.github/workflows/release-plz.yml) creates or updates the release PR on pushes to `main` or by manual dispatch on `main` in `fulgur-rs/yuba`. You can review the PR while the repository is private. Only the publishing job requires a public repository.
 
-Before merging the first release PR, make the repository public and add `mitsuru` as a required reviewer for the [release environment](https://github.com/fulgur-rs/yuba/settings/environments). Keep deployments restricted to the `main` branch. Check that GitHub Actions can create pull requests.
+Install the release GitHub App only on `fulgur-rs/yuba`. Grant read and write access to Contents, Pull requests and Workflows. Store its client ID in the Actions variable `RELEASE_PLZ_APP_CLIENT_ID` and its PEM private key in the Actions secret `RELEASE_PLZ_APP_PRIVATE_KEY`. The PR job uses an installation token so pull request checks can run automatically. Only the publishing job requests Workflows access for tagging commits that change workflows.
+
+Before merging the first release PR, make the repository public and add `mitsuru` as a required reviewer for the [release environment](https://github.com/fulgur-rs/yuba/settings/environments). Keep deployments restricted to the `main` branch.
 
 1. Run **Release-plz** on `main` to open or update the release PR. The first release should be `0.1.0`. Version `0.0.0` only reserved the name and has no Git tag, so replace the first changelog's comparison link with `https://github.com/fulgur-rs/yuba/releases/tag/v0.1.0`.
 2. Review the version, changelog, tests and `cargo package --list` output. Merge the release PR only when ready to publish.

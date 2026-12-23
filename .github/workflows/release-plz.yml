@@ -41,9 +41,6 @@ jobs:
     needs: check-release-commit
     if: needs.check-release-commit.outputs.is_release == 'false'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -52,12 +49,22 @@ jobs:
       - name: Prepare release-plz
         run: |
           rustup default stable
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
           bash tools/release/install-release-plz.sh
+      # PRs created with the default GITHUB_TOKEN require approval to run CI.
+      - name: Create release PR token
+        id: app-token
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: release-plz/git-config@v0.1.2
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
       - name: Create or update the release PR
         env:
-          GIT_TOKEN: ${{ github.token }}
+          GIT_TOKEN: ${{ steps.app-token.outputs.token }}
         run: release-plz release-pr --forge github --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
   release:
@@ -66,8 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     permissions:
-      contents: write
-      pull-requests: read
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v7.0.1
@@ -78,7 +84,20 @@ jobs:
         run: |
           rustup default stable
           bash tools/release/install-release-plz.sh
+      - name: Create release token
+        id: app-token
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
+          # Release tags may point at commits that change workflow files.
+          permission-workflows: write
+      - uses: release-plz/git-config@v0.1.2
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
       - name: Publish with crates.io Trusted Publishing
         env:
-          GIT_TOKEN: ${{ github.token }}
+          GIT_TOKEN: ${{ steps.app-token.outputs.token }}
         run: release-plz release --forge github

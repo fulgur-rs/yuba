@@ -53,14 +53,16 @@ impl Periods {
             Gradient::Radial(v) => {
                 let [x, y, r, x1, y1, r1] = v.map(f64::from);
                 let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
-                let growth = dr - dx.hypot(dy);
-                if r < 0. || growth <= 0. || !growth.is_finite() {
+                let growth = (dr - dx.hypot(dy)).abs();
+                if r < 0. || dr <= 0. || growth <= 0. || !growth.is_finite() {
                     return Err(invalid(
-                        "repeated circles must be strictly nested and increasing",
+                        "repeated radii must increase and the circles cannot be internally tangent",
                     ));
                 }
                 // At the apex the extrapolated circle has radius zero.
-                // Each unit of t then covers at least growth in every direction.
+                // By the reverse triangle inequality, every point on the
+                // circle is at least (t - lo) * growth from the apex.
+                // This also bounds both intersections for an exterior focus.
                 let lo = -r / dr;
                 let (a, b) = (x + lo * dx, y + lo * dy);
                 let hi = corners

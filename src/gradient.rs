@@ -49,7 +49,8 @@ impl<W: Write> Document<W> {
     }
 
     /// Register an axial or radial shading covering `bounds` in gradient space.
-    /// Repeating radial gradients require strictly nested, growing circles.
+    /// Repeating radial gradients require increasing radii. The distance
+    /// between centers must differ from the difference of radii.
     /// Repetition outside the requested bounds is unspecified.
     pub fn register_gradient_with_spread(
         &mut self,

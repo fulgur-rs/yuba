@@ -409,3 +409,33 @@ fn periodic_interval_preserves_negative_phase() -> Result<(), Box<dyn std::error
         8,
     )
 }
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn exterior_focus_repeats_along_the_later_intersection() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let bounds = Rect::from_xywh(0., 0., 180., 80.).unwrap();
+    let id = doc.register_gradient_with_spread(
+        Gradient::Radial([0., 40., 0., 100., 40., 40.]),
+        &stops,
+        yuba::GradientSpread::Repeat,
+        bounds,
+    )?;
+    let mut page = doc.start_page(180., 80.)?;
+    page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+    page.finish()?;
+    // At y=40, the later circle intersects at x=(100-40)t.
+    common::check_pixels(
+        doc.finish()?,
+        180,
+        80,
+        &[
+            (10, 10, [255; 3]),
+            (15, 40, [64; 3]),
+            (105, 40, [191; 3]),
+            (135, 40, [64; 3]),
+        ],
+        10,
+    )
+}

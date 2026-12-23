@@ -39,7 +39,11 @@ pub(super) fn draw(
                     usvg::LineJoin::Round => LineJoin::Round,
                     usvg::LineJoin::Bevel => LineJoin::Bevel,
                     usvg::LineJoin::MiterClip => {
-                        let outline = clipped_stroke(path, s)?;
+                        let outline = crate::geom::stroke_outline(
+                            path.data(),
+                            &s.to_tiny_skia(),
+                            path.abs_transform(),
+                        )?;
                         apply(
                             page,
                             path,
@@ -102,27 +106,6 @@ fn color(c: usvg::Color) -> Color {
 pub(super) fn visible(ink: &Paint) -> bool {
     !matches!(ink, Paint::RadialGradient(g)
         if g.fx() == g.cx() && g.fy() == g.cy() && g.fr().get() == g.r().get())
-}
-
-// PDF has no clipped miter join. Expand only this stroke in local
-// coordinates, preserving the original paint space. The stroker expects
-// dashes to be applied separately to the centerline.
-fn clipped_stroke(path: &usvg::Path, stroke: &usvg::Stroke) -> Result<tiny_skia_path::Path> {
-    let style = stroke.to_tiny_skia();
-    let scale = tiny_skia_path::PathStroker::compute_resolution_scale(&path.abs_transform());
-    let dashed;
-    let center = if let Some(dash) = &style.dash {
-        dashed = path
-            .data()
-            .dash(dash, scale)
-            .ok_or_else(|| invalid("cannot expand SVG dash pattern"))?;
-        &dashed
-    } else {
-        path.data()
-    };
-    center
-        .stroke(&style, scale)
-        .ok_or_else(|| invalid("cannot expand SVG miter-clip stroke"))
 }
 
 enum Pass<'a> {

@@ -61,8 +61,44 @@ pub mod text;
 /// Geometry and checked scalar types shared by native drawing operations.
 pub mod geom {
     pub use tiny_skia_path::{
-        NormalizedF32, Path, PathBuilder, PathSegment, Point, Rect, Size, Transform,
+        LineCap, LineJoin, NormalizedF32, Path, PathBuilder, PathSegment, Point, Rect, Size,
+        Stroke, StrokeDash, Transform,
     };
+
+    /// Expand a positive-width stroke into a fillable path in local coordinates.
+    /// The transform sets the curve approximation scale without moving the path.
+    /// Use this for clipped miters or to clip another drawing to a dashed line.
+    ///
+    /// Returns an error for invalid geometry or if expansion yields no path.
+    pub fn stroke_outline(
+        path: &Path,
+        style: &Stroke,
+        transform: Transform,
+    ) -> std::io::Result<Path> {
+        use crate::writer::invalid;
+        if !transform.is_finite()
+            || !style.width.is_finite()
+            || style.width <= 0.
+            || !style.miter_limit.is_finite()
+            || style.miter_limit < 1.
+        {
+            return Err(invalid("invalid stroke geometry"));
+        }
+        let scale = tiny_skia_path::PathStroker::compute_resolution_scale(&transform);
+        // The stroker expects dashes to be applied separately to the centerline.
+        let dashed;
+        let center = if let Some(dash) = &style.dash {
+            dashed = path
+                .dash(dash, scale)
+                .ok_or_else(|| invalid("cannot expand dash pattern"))?;
+            &dashed
+        } else {
+            path
+        };
+        center
+            .stroke(style, scale)
+            .ok_or_else(|| invalid("cannot expand stroke"))
+    }
 }
 use pdf_writer::{Ref, writers::Catalog};
 use std::io::{Result, Write};

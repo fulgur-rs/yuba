@@ -200,3 +200,30 @@ fn page_rotation_is_normalized_before_opening_the_page() -> std::io::Result<()> 
     assert_eq!(pdf.matches("1 0 0 -1 0 240 cm").count(), 5);
     Ok(())
 }
+
+#[test]
+fn stroke_outline_uses_local_coordinates_and_checks_inputs() {
+    use yuba::geom::{PathBuilder, Stroke, StrokeDash, Transform, stroke_outline};
+    let mut path = PathBuilder::new();
+    path.move_to(0., 10.);
+    path.line_to(38., 10.);
+    let path = path.finish().unwrap();
+    let mut style = Stroke {
+        width: 4.,
+        dash: StrokeDash::new(vec![10., 10.], 0.),
+        ..Default::default()
+    };
+    let transform = Transform::from_scale(3., 2.);
+    let bounds = stroke_outline(&path, &style, transform).unwrap().bounds();
+    for (actual, expected) in [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+        .into_iter()
+        .zip([0., 8., 30., 12.])
+    {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+    assert!(stroke_outline(&path, &style, Transform::from_scale(f32::NAN, 1.)).is_err());
+    for width in [0., -1., f32::INFINITY, f32::NAN] {
+        style.width = width;
+        assert!(stroke_outline(&path, &style, transform).is_err());
+    }
+}

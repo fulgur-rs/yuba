@@ -33,6 +33,28 @@ impl<W: Write> Document<W> {
         self.glyph_image_limits = limits;
     }
 
+    pub(super) fn cbdt_image(
+        &mut self,
+        raster: ttf_parser::RasterGlyphImage<'_>,
+        units: f32,
+    ) -> Result<(crate::ImageId, [f32; 4])> {
+        if raster.format != RasterImageFormat::PNG
+            || raster.pixels_per_em == 0
+            || !raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
+            || raster.data.get(16..20) != Some(&u32::from(raster.width).to_be_bytes())
+            || raster.data.get(20..24) != Some(&u32::from(raster.height).to_be_bytes())
+        {
+            return Err(invalid("invalid or unsupported bitmap glyph"));
+        }
+        let key = self.register_image(raster.data, self.glyph_image_limits.clone())?;
+        let scale = units / f32::from(raster.pixels_per_em);
+        let x = f32::from(raster.x) * scale;
+        let y = f32::from(raster.y) * scale;
+        let w = f32::from(raster.width) * scale;
+        let h = f32::from(raster.height) * scale;
+        Ok((key, [x, y, w, h]))
+    }
+
     pub(super) fn bitmap_glyph(&mut self, id: FontId, gid: u16, cid: u16) -> Result<(Ref, u8)> {
         let index = usize::from(
             cid.checked_sub(1)
@@ -56,20 +78,7 @@ impl<W: Write> Document<W> {
         content.start_color_glyph(width);
         let mut bounds = [0.; 4];
         let image = if let Some(raster) = face.glyph_raster_image(glyph, u16::MAX) {
-            if raster.format != RasterImageFormat::PNG
-                || raster.pixels_per_em == 0
-                || !raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
-                || raster.data.get(16..20) != Some(&u32::from(raster.width).to_be_bytes())
-                || raster.data.get(20..24) != Some(&u32::from(raster.height).to_be_bytes())
-            {
-                return Err(invalid("invalid or unsupported bitmap glyph"));
-            }
-            let key = self.register_image(raster.data, self.glyph_image_limits.clone())?;
-            let scale = 1000. / f32::from(raster.pixels_per_em);
-            let x = f32::from(raster.x) * scale;
-            let y = f32::from(raster.y) * scale;
-            let w = f32::from(raster.width) * scale;
-            let h = f32::from(raster.height) * scale;
+            let (key, [x, y, w, h]) = self.cbdt_image(raster, 1000.)?;
             bounds = [x, y, x + w, y + h];
             content
                 .transform([w, 0., 0., h, x, y])

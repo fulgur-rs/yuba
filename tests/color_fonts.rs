@@ -492,3 +492,77 @@ fn sbix_does_not_add_side_bearing_without_contours() -> Test {
         2,
     )
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn cbdt_alongside_outlines() -> Test {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &[255, 0, 0].repeat(16),
+        4,
+        4,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    // One small-metrics PNG strike for glyph 1, at (2,1) in a 10 ppem cell.
+    let mut cbdt = words(&[3, 0]);
+    cbdt.extend([4, 4, 2, 5, 10]);
+    cbdt.extend((png.len() as u32).to_be_bytes());
+    cbdt.extend(png);
+    let mut cblc = words(&[3, 0, 0, 1, 0, 56, 0, 24, 0, 1]);
+    cblc.resize(48, 0);
+    cblc.extend(words(&[
+        1,
+        1,
+        0x0a0a,
+        0x2001,
+        1,
+        1,
+        0,
+        8,
+        1,
+        17,
+        0,
+        4,
+        0,
+        0,
+        0,
+        cbdt.len() as u16 - 4,
+    ]));
+    let data = fixture(vec![(b"CBDT", cbdt), (b"CBLC", cblc)]);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let glyph = face
+        .glyph_raster_image(ttf_parser::GlyphId(1), u16::MAX)
+        .unwrap();
+    assert_eq!((glyph.x, glyph.y, glyph.width, glyph.height), (2, 1, 4, 4));
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.draw_glyphs(
+        id,
+        100.,
+        &[
+            GLYPH,
+            Glyph {
+                id: 2,
+                x: 100.,
+                text: "川",
+                ..GLYPH
+            },
+        ],
+    )?;
+    page.finish()?;
+    assert_eq!(doc.stats().images, 1);
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        100,
+        &[
+            (10, 70, [255; 3]),
+            (30, 70, [255, 0, 0]),
+            (30, 45, [255; 3]),
+            (110, 70, [0; 3]),
+        ],
+        2,
+    )
+}

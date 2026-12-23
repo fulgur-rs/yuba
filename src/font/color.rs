@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 pub(super) struct Glyphs {
     pub palette: u16,
+    colr_v0: bool,
     pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
     outlines: HashMap<u16, Option<Group>>,
@@ -19,8 +20,9 @@ impl Glyphs {
             .raw_face()
             .table(Tag::from_bytes(b"COLR"))
             .is_some_and(|v| v.starts_with(&[0, 0]));
-        let sbix = !v0 && face.tables().sbix.is_some();
-        if !v0 && !sbix && palette == 0 {
+        let sbix = face.tables().sbix.is_some();
+        let mixed = face.tables().cbdt.is_some() && !bitmap::supported(face);
+        if !v0 && !sbix && !mixed && palette == 0 {
             return Ok(None);
         }
         if (v0 && face.color_palettes().is_none_or(|n| palette >= n.get())) || (!v0 && palette != 0)
@@ -29,6 +31,7 @@ impl Glyphs {
         }
         Ok(Some(Box::new(Self {
             palette,
+            colr_v0: v0,
             sbix: sbix.then(Default::default),
             groups: HashMap::new(),
             outlines: HashMap::new(),
@@ -53,6 +56,7 @@ impl<W: Write> Page<'_, W> {
             return Ok(entry.clone());
         }
         let palette = color.palette;
+        let has_sbix = color.sbix.is_some();
         let data = font.data.clone();
         let bytes = data.as_ref().as_ref();
         let raw =
@@ -64,11 +68,30 @@ impl<W: Write> Page<'_, W> {
                     .ok_or_else(|| invalid("unsupported variation coordinates"))?;
             }
         }
-        let group = if color.sbix.is_some() {
-            self.sbix_glyph(id, &raw, &face, gid)?
-        } else {
+        let mut group = if color.colr_v0 {
             self.colr_glyph(id, &raw, &face, gid, palette)?
+        } else {
+            None
         };
+        if group.is_none() && has_sbix {
+            group = self.sbix_glyph(id, &raw, &face, gid)?;
+        }
+        // Mixed outline fonts retain normal subset text for all glyphs.
+        // Use the same PNG validation and metrics as bitmap-only banks.
+        if group.is_none()
+            && let Some(raster) = face
+                .tables()
+                .cbdt
+                .and_then(|table| table.get(GlyphId(gid), u16::MAX))
+        {
+            let (key, [x, y, w, h]) = self
+                .doc
+                .cbdt_image(raster, f32::from(face.units_per_em()))?;
+            let bounds = Rect::new(x, y, x + w, y + h);
+            self.begin_group(bounds)?;
+            self.draw_image(key, bounds)?;
+            group = Some(self.end_group(Default::default())?);
+        }
         self.doc.fonts[id.slot]
             .color
             .as_mut()

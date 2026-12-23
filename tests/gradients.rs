@@ -184,8 +184,10 @@ fn hard_edge_pdf() -> std::io::Result<Vec<u8>> {
 fn coincident_stops_emit_only_positive_spans() -> std::io::Result<()> {
     let bytes = hard_edge_pdf()?;
     let pdf = String::from_utf8_lossy(&bytes);
-    assert_eq!(pdf.matches("/Bounds [0.5]").count(), 2);
-    assert_eq!(pdf.matches("/FunctionType 2").count(), 4);
+    assert_eq!(pdf.matches("/Bounds [0.5]").count(), 1);
+    assert_eq!(pdf.matches("/FunctionType 2").count(), 2);
+    assert_eq!(pdf.matches("/FunctionType 3").count(), 1);
+    assert_eq!(pdf.matches("/ShadingType").count(), 2);
     Ok(())
 }
 
@@ -666,5 +668,28 @@ fn resources_can_be_registered_after_page_flush() -> Result<(), Box<dyn std::err
     )?;
     assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
     assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn shared_functions_distinguish_period_domain_angle_and_color_space() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let rgb = [(0., Color::Rgb(0, 0, 0)), (1., Color::Rgb(255, 0, 0))];
+    let gray = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    for x in [10., 20., 30.] {
+        let axis = Gradient::Linear([0., 0., x, 0.]);
+        doc.register_repeating_gradient(axis, 0.0..0.5, &rgb)?;
+        doc.register_repeating_gradient(axis, 0.0..0.5, &gray)?;
+    }
+    for (angle, span) in [(0., 0.5), (90., 0.5), (90., 0.25)] {
+        for x in [10., 20.] {
+            doc.register_repeating_gradient(Gradient::Sweep([x, 0., angle]), 0.0..span, &rgb)?;
+        }
+    }
+    doc.start_page(100., 100.)?.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/FunctionType 4").count(), 5);
+    assert_eq!(text.matches("/ShadingType").count(), 12);
     Ok(())
 }

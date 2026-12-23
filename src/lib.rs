@@ -226,6 +226,7 @@ pub struct Document<W: Write> {
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
     gradients: std::collections::HashMap<GradientId, gradient::Shading>,
+    gradient_functions: gradient::Functions,
     images: image::Images,
 }
 impl<W: Write> Document<W> {
@@ -290,6 +291,7 @@ impl<W: Write> Document<W> {
             owner: Default::default(),
             states: Default::default(),
             gradients: Default::default(),
+            gradient_functions: Default::default(),
             images,
         })
     }

@@ -24,6 +24,21 @@ pub enum Gradient {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct GradientId([u8; 32]);
 
+// Keep just the last color function in each color space. In particular,
+// an interleaved grayscale opacity ramp does not displace its RGB ramp.
+#[derive(Default)]
+pub(crate) struct Functions([Option<(blake3::Hash, pdf_writer::Ref)>; 3]);
+impl Functions {
+    fn slot(&mut self, channels: usize) -> &mut Option<(blake3::Hash, pdf_writer::Ref)> {
+        &mut self.0[match channels {
+            1 => 0,
+            3 => 1,
+            4 => 2,
+            _ => unreachable!(),
+        }]
+    }
+}
+
 pub(crate) struct Shading {
     pub(crate) id: pdf_writer::Ref,
     pub(crate) center: Option<[f32; 2]>,
@@ -110,7 +125,7 @@ impl<W: Write> Document<W> {
         stops: &[(f32, Color)],
         periods: Option<spread::Periods>,
     ) -> Result<GradientId> {
-        let (key, coords, count) = shading_key(&shape, stops, periods.as_ref())?;
+        let (key, function_key, coords, count) = shading_key(&shape, stops, periods.as_ref())?;
         if self.gradients.contains_key(&key) {
             return Ok(key);
         }
@@ -159,7 +174,13 @@ impl<W: Write> Document<W> {
         } else {
             center.map(|_| [-1., 1., -1., 1.])
         };
-        let function = if let Some(p) = periods {
+        let function = if let Some((_, id)) = self
+            .gradient_functions
+            .slot(count)
+            .filter(|(key, _)| *key == function_key)
+        {
+            id
+        } else if let Some(p) = periods {
             let code = p.function(stops)?;
             let id = self.reserve()?;
             self.object(id, |chunk| {
@@ -202,6 +223,7 @@ impl<W: Write> Document<W> {
                 id
             }
         };
+        *self.gradient_functions.slot(count) = Some((function_key, function));
         let id = self.reserve()?;
         self.object(id, |chunk| {
             let mut shading = chunk.function_shading(id);
@@ -354,7 +376,7 @@ fn shading_key<'a>(
     shape: &'a Gradient,
     stops: &[(f32, Color)],
     periods: Option<&spread::Periods>,
-) -> Result<(GradientId, &'a [f32], usize)> {
+) -> Result<(GradientId, blake3::Hash, &'a [f32], usize)> {
     let coords: &[f32] = match shape {
         Gradient::Linear(v) if v[..2] != v[2..] => v,
         Gradient::Radial(v)
@@ -374,23 +396,23 @@ fn shading_key<'a>(
     }
     let count = samples(stops[0].1).1;
     let mut hash = blake3::Hasher::new();
-    hash.update(&[coords.len() as u8, count as u8]);
+    // Hash the calculator inputs separately from the geometry that
+    // places it. Sweep angles and radial cone parameters affect the code.
+    hash.update(&[count as u8])
+        .update(&stops.len().to_le_bytes());
     if let Some(p) = periods {
         hash.update(&[1, u8::from(p.reflect)])
             .update(&p.start.to_le_bytes())
             .update(&p.span.to_le_bytes());
-        hash.update(&[u8::from(p.local.is_some())]);
-        if let Some((matrix, k)) = p.local {
-            hash.update(&k.to_le_bytes());
-            for n in matrix {
-                hash.update(&n.to_le_bytes());
-            }
+        if let Some((_, k)) = p.local {
+            hash.update(&[1]).update(&k.to_le_bytes());
+        } else if let Gradient::Sweep([_, _, angle]) = shape {
+            hash.update(&[2]).update(&angle.to_le_bytes());
+        } else {
+            hash.update(&[0]);
         }
     } else {
         hash.update(&[0]);
-    }
-    for v in coords {
-        hash.update(&v.to_le_bytes());
     }
     let mut previous = -1.;
     for &(offset, color) in stops {
@@ -406,7 +428,17 @@ fn shading_key<'a>(
         hash.update(&offset.to_le_bytes()).update(&bytes);
     }
 
-    Ok((GradientId(hash.finalize().into()), coords, count))
+    let function = hash.finalize();
+    hash.update(&[coords.len() as u8]);
+    for v in coords {
+        hash.update(&v.to_le_bytes());
+    }
+    if let Some((matrix, _)) = periods.and_then(|p| p.local) {
+        for n in matrix {
+            hash.update(&n.to_le_bytes());
+        }
+    }
+    Ok((GradientId(hash.finalize().into()), function, coords, count))
 }
 pub(crate) fn check_gradient(
     shape: Gradient,

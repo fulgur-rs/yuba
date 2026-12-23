@@ -407,3 +407,84 @@ fn typed_versions_match_headers_and_validation_targets() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn large_pages_groups_and_tiles_stream_without_a_full_payload_write() -> io::Result<()> {
+    use yuba::{GroupOptions, geom::Transform};
+    #[derive(Default)]
+    struct Bounded(Vec<u8>);
+    impl Write for Bounded {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(buf.len() <= 65536, "oversized write of {} bytes", buf.len());
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Bounded::default(), (1, 7))?
+            } else {
+                Document::new(Bounded::default())?
+            };
+            doc.compress_content(compress);
+            for kind in 0..3 {
+                let mut page = doc.start_page(100., 100.)?;
+                for i in 0..6000 {
+                    page.content()
+                        .rect((i % 90) as f32, (i / 90) as f32, 1., 1.)
+                        .fill_nonzero();
+                }
+                match kind {
+                    0 => {
+                        page.finish_as_pattern(100., 100., Transform::identity())?;
+                    }
+                    1 => {
+                        page.finish_as_group(GroupOptions::default())?;
+                    }
+                    _ => page.finish()?,
+                }
+            }
+            let bytes = doc.finish()?.0;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = strict(bytes).unwrap();
+            let mut count = 0;
+            for obj in pdf.get_all_objects().unwrap() {
+                if obj.type_name().unwrap() == "stream" {
+                    let data = obj
+                        .get_stream_data(flpdf::DecodeLevel::Generalized)
+                        .unwrap();
+                    assert_eq!(data.windows(3).filter(|s| *s == b" re").count(), 6000);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 3);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_large_stream_error_prevents_a_trailer() -> io::Result<()> {
+    let pipe = Pipe {
+        limit: Some(32 * 1024),
+        ..Default::default()
+    };
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe)?;
+    doc.compress_content(false);
+    let mut page = doc.start_page(100., 100.)?;
+    for _ in 0..6000 {
+        page.content().rect(1., 1., 10., 10.).fill_nonzero();
+    }
+    assert_eq!(page.finish().unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let stopped = data.borrow().len();
+    assert!(doc.finish().is_err());
+    assert_eq!(data.borrow().len(), stopped);
+    assert!(!data.borrow().windows(9).any(|s| s == b"endstream"));
+    Ok(())
+}

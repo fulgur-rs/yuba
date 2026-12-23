@@ -273,7 +273,8 @@ With `defer_annotations` enabled, finalize the returned list with `Document::fin
 `Page::draw_pdf_page` scales each axis independently to fit the rectangle.
 Once imported, the form remains usable after you release the source PDF.
 
-Output streams incrementally. With `pdf_source`, keep the parsed input in memory during import.
+Yuba copies large image and content streams to the output in chunks, including when adding an ASCII85 filter.
+With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
@@ -304,6 +305,8 @@ cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-
 ## Large pages and resource usage
 
 For text-heavy pages, `page.stream_text()` streams chunks as the glyph count exceeds 1,024. `draw_glyphs_iter` accepts positioned glyphs directly from an iterator. Text objects stay open across chunk boundaries. For shapes, call `page.flush_content()?` between drawing commands to continue on the same page. Neither chunking method works inside Form XObjects.
+
+When a page content stream, form or tiling pattern reaches 64 KiB, Yuba writes its payload through the compression and ASCII85 filters directly to the output as needed. It writes the final length as a separate PDF object. The current drawing commands still occupy memory until you flush or finish them.
 
 Chunking reduces working buffer size. Yuba imposes no additional fixed page count or output size limit. Total memory still depends on text per glyph, shapes, images and fonts. Each stream retains a reference and an index entry.
 

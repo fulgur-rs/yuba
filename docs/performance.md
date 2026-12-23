@@ -118,3 +118,41 @@ taskset -c 0 target/release/examples/attach --stats --compress <input.bin >/dev/
 `qpdf --suppress-recovery --show-attachment=input.bin` で抽出したデータは
 `cmp` で元の入力と一致した。標準入力の末尾を読む前の出力は
 `tests/attachments.rs` の分割読み取りテストで別途確認している。
+
+## 大きな画像の符号化
+
+Linux、Ryzen 5 5600G、Rust 1.99.0。正方形の画像を 1 枚登録して 1 ページ描画し、
+PDF を `/dev/null` に出力した。各条件を CPU 0 で 3 回ずつ別プロセスで実行し、
+文書作成から完了までの時間の中央値と、VmHWM の最大値を示す。
+入力は固定シードの疑似乱数で作った。画素の準備時間は除き、原本のメモリは RSS に含めた。
+変更前のライブラリは ba57dac、測定プログラムは共通。
+
+|一辺 px|入力と出力条件|変更前 ms|分割後 ms|変更前 KiB|分割後 KiB|
+|---:|---|---:|---:|---:|---:|
+|1024|RGB|17.708|14.916|12708|6888|
+|1024|RGBA|26.953|24|14092|8000|
+|1024|不透明 RGBA|21.095|18.846|13872|7928|
+|1024|RGBA + ASCII85|32.733|28.313|18784|7988|
+|4096|RGB|283.211|232.256|152096|53064|
+|4096|RGBA|437.077|387.744|167756|69412|
+|4096|不透明 RGBA|343.611|295.855|167528|69380|
+|4096|RGBA + ASCII85|565.662|453.22|241616|69456|
+
+4096 px の RGBA 原本は 64 MiB。色とアルファの圧縮結果を別々に出力し、
+ASCII85 変換も分割すると、ASCII 出力でもピークは 68 MiB 未満だった。
+小さな画像は引き続き他のオブジェクトとまとめて書き込む。
+PNG などの復号や、画像が複数ある場合の呼び出し側の保持量は測定していない。
+
+```sh
+cargo build --release --no-default-features --example measure_image --example verify
+for side in 1024 4096; do
+  for mode in rgb rgba opaque; do
+    taskset -c 0 target/release/examples/measure_image "$side" "$mode" /dev/null
+  done
+  taskset -c 0 target/release/examples/measure_image "$side" rgba /dev/null --ascii
+done
+```
+
+1024 px の全条件で通常ファイルにも出力し、`qpdf --suppress-recovery --check` と
+`examples/verify.rs` で修復なしの読み込みを確認した。
+`tests/images.rs` では画像の色成分とソフトマスクを復号し、原本と照合する。

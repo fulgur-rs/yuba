@@ -272,3 +272,88 @@ fn custom_xmp_budget_counts_repeated_names_and_escaping() {
     assert!(render(size).is_ok());
     assert!(render(size - 1).is_err());
 }
+
+#[test]
+fn local_timestamp_is_consistent_in_info_xmp_and_both_attachment_paths() -> std::io::Result<()> {
+    for (input, pdf_zone, xmp_zone) in [
+        ("+09:00", "+09'00", "+09:00"),
+        ("-03:30", "-03'30", "-03:30"),
+        ("+05:45", "+05'45", "+05:45"),
+        ("-00:30", "-00'30", "-00:30"),
+        ("+00:00", "Z", "Z"),
+        ("-00:00", "Z", "Z"),
+        ("", "Z", "Z"),
+        ("Z", "Z", "Z"),
+    ] {
+        let created: Timestamp = format!("2024-02-29T00:15:59{input}").parse()?;
+        assert_eq!(created.components(), (2024, 2, 29, 0, 15, 59));
+        let mut doc = Document::new(Vec::new())?;
+        doc.start_page(100., 100.)?.finish()?;
+        let mut file = yuba::Attachment::new("a.txt");
+        file.modified = Some(created);
+        doc.attach(file, b"text")?;
+        file.name = "b.txt";
+        doc.attach_reader(file, b"data".as_slice())?;
+        let bytes = doc.finish_with_metadata(
+            &Metadata {
+                created: Some(created),
+                ..Default::default()
+            },
+            true,
+            |_| {},
+        )?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        let date = format!("(D:20240229001559{pdf_zone})");
+        assert_eq!(pdf.matches(&format!("/CreationDate {date}")).count(), 1);
+        assert_eq!(pdf.matches(&format!("/ModDate {date}")).count(), 3);
+        for name in ["CreateDate", "ModifyDate"] {
+            assert!(pdf.contains(&format!(
+                "<xmp:{name}>2024-02-29T00:15:59{xmp_zone}</xmp:{name}>"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_offsets_are_rejected() {
+    for suffix in [
+        "+24:00",
+        "-24:01",
+        "+05:60",
+        "-00:99",
+        "Z+01:00",
+        "+00:30Z",
+        "+09",
+        "-0:00",
+        "+0900",
+        "+08:0",
+        "+01:02:03",
+        "+00:-1",
+        "−01:00",
+        "+01:💬",
+    ] {
+        assert!(
+            format!("2026-01-01T12:00:00{suffix}")
+                .parse::<Timestamp>()
+                .is_err(),
+            "{suffix}"
+        );
+    }
+    assert!("2026-01-01+09:00".parse::<Timestamp>().is_err());
+}
+
+#[test]
+fn setting_an_offset_preserves_local_components() -> std::io::Result<()> {
+    let base: Timestamp = "2026".parse()?;
+    for minutes in [-1439, -210, -1, 0, 1, 540, 1439] {
+        let local = base.with_utc_offset_minutes(minutes)?;
+        assert_eq!(local.components(), base.components());
+        assert_eq!(local.utc_offset_minutes(), minutes);
+        assert_eq!(local.to_string().parse::<Timestamp>()?, local);
+    }
+    for bad in [i16::MIN, -1440, 1440, i16::MAX] {
+        assert!(base.with_utc_offset_minutes(bad).is_err());
+    }
+    Ok(())
+}

@@ -346,6 +346,8 @@ pdfinfo -struct-text target/tagged.pdf
 
 `finish_with_metadata` uses the final page count and writes the information dictionary and optional XMP directly at the end. PDF 2.0 stores title and author only in XMP. Call `doc.enable_content_ids()?` immediately after document creation to compute unspecified XMP identifiers incrementally from emitted objects and metadata. Missing date components default to January, the first day of the month and midnight UTC.
 
+Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
+
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 
 For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 * 1024))`. Before generating XML, Yuba counts namespace declarations, opening and closing tags, escaped values and descriptions. Standard properties are excluded. Only descriptions count for PDF/A extension schemas. There is no user limit by default. Existing exhaustive `Metadata` literals need `xmp_schemas: &[]` or `..Default::default()`.

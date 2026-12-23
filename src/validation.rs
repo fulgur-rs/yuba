@@ -107,11 +107,17 @@ impl Targets {
             .into_iter()
             .chain(self.ua1.then_some(Profile::Ua1))
     }
+    /// Header numbers selected by the requested conformance profiles.
     pub fn version(self) -> io::Result<(u8, u8)> {
+        Ok(self.pdf_version()?.numbers())
+    }
+    /// Select the output version before writing any bytes.
+    pub fn pdf_version(self) -> io::Result<crate::PdfVersion> {
+        use crate::PdfVersion;
         match (self.archive.map(|a| a.identification().0), self.ua1) {
-            (Some(1), false) => Ok((1, 4)),
-            (Some(2 | 3), _) | (None, true) => Ok((1, 7)),
-            (Some(4), false) => Ok((2, 0)),
+            (Some(1), false) => Ok(PdfVersion::V1_4),
+            (Some(2 | 3), _) | (None, true) => Ok(PdfVersion::V1_7),
+            (Some(4), false) => Ok(PdfVersion::V2_0),
             _ => Err(invalid("empty or incompatible validation targets")),
         }
     }
@@ -197,8 +203,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Start a checked document. Use [Self::finish_checked] to request validation.
     /// Archival targets enable default RGB and gray profiles.
     pub fn new_checked(out: W, targets: Targets, verifier: V) -> io::Result<Self> {
-        let version = targets.version()?;
-        let mut doc = Self::with_header(
+        let version = targets.pdf_version()?;
+        let mut doc = Self::with_version(
             CheckedWriter {
                 out,
                 targets,
@@ -206,14 +212,13 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
                 hash: blake3::Hasher::new(),
             },
             version,
-            false,
         )?;
         if targets.archive.is_some() {
             doc.use_srgb()?;
             // PDF/A-2 and later need a page blending space when transparent
             // content is present without a PDF/A output intent. Referenced
             // forms can be defined after the page has left the writer.
-            doc.colors.page_blending = version != (1, 4);
+            doc.colors.page_blending = version != crate::PdfVersion::V1_4;
         }
         doc.view.display_title = targets.ua1;
         Ok(doc)

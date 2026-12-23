@@ -351,3 +351,51 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
     assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
     assert!(!pdf.any_warnings());
 }
+
+#[test]
+fn typed_versions_match_headers_and_validation_targets() -> io::Result<()> {
+    use yuba::{
+        PdfVersion,
+        validation::{PdfA, Targets},
+    };
+    for (version, pair) in [
+        (PdfVersion::V1_4, (1, 4)),
+        (PdfVersion::V1_5, (1, 5)),
+        (PdfVersion::V1_6, (1, 6)),
+        (PdfVersion::V1_7, (1, 7)),
+        (PdfVersion::V2_0, (2, 0)),
+    ] {
+        assert_eq!(PdfVersion::try_from(pair)?, version);
+        assert_eq!(version.numbers(), pair);
+        let pipe = Pipe::default();
+        let bytes = pipe.data.clone();
+        let doc = Document::with_version(pipe, version)?;
+        assert_eq!(doc.version(), pair);
+        assert!(
+            bytes
+                .borrow()
+                .starts_with(format!("%PDF-{}.{}\n", pair.0, pair.1).as_bytes())
+        );
+    }
+    for pair in [(1, 3), (1, 8), (2, 1), (255, 255)] {
+        assert!(PdfVersion::try_from(pair).is_err());
+        let mut bytes = Vec::new();
+        assert!(Document::with_header(&mut bytes, pair, false).is_err());
+        assert!(bytes.is_empty());
+    }
+    assert_eq!(Targets::UA1.pdf_version()?, PdfVersion::V1_7);
+    for (archive, expected) in [
+        (PdfA::A1b, PdfVersion::V1_4),
+        (PdfA::A2u, PdfVersion::V1_7),
+        (PdfA::A3a, PdfVersion::V1_7),
+        (PdfA::A4f, PdfVersion::V2_0),
+    ] {
+        let targets = Targets {
+            archive: Some(archive),
+            ua1: false,
+        };
+        assert_eq!(targets.pdf_version()?, expected);
+        assert_eq!(targets.version()?, expected.numbers());
+    }
+    Ok(())
+}

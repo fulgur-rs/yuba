@@ -63,9 +63,7 @@ pub(crate) struct Writer<W> {
 }
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
-        if !matches!(version, (1, 4..=7) | (2, 0)) {
-            return Err(invalid("unsupported PDF version"));
-        }
+        crate::PdfVersion::try_from(version)?;
         let mut header = *b"%PDF-1.7\n%\x80\x80\x80\x80\n";
         header[5] = b'0' + version.0;
         header[7] = b'0' + version.1;

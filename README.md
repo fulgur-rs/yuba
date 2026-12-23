@@ -18,6 +18,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 }
 ```
 
+`Document::new` の既定は PDF 1.7 です。`Document::with_version(out, PdfVersion::V2_0)?` のように PDF 1.4〜1.7 と 2.0 を選べます。適合性を検証する場合は `Targets::pdf_version()` で出力バージョンを事前に確認できます。
+
 `Page::finish` はそのページの本文を出力先に渡します。呼び出し側のバッファを明示的に送り出すには `Document::flush` を使います。PDF としての完成には `Document::finish` が必要です。書き込みに失敗した場合は出力を破棄してください。生成途中の閲覧を保証する Linearized PDF には対応していません。
 
 ## ASCII 出力

@@ -47,6 +47,8 @@ mod spot;
 pub use spot::{Colorant, SpotColor};
 mod stream_data;
 pub mod validation;
+mod version;
+pub use version::PdfVersion;
 mod writer;
 pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
@@ -134,7 +136,12 @@ pub struct Document<W: Write> {
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
-        Self::with_header(out, (1, 7), false)
+        Self::with_version(out, PdfVersion::default())
+    }
+    /// Start a binary document with the selected PDF header version.
+    /// Imported resources must be compatible with this version.
+    pub fn with_version(out: W, version: PdfVersion) -> Result<Self> {
+        Self::with_header(out, version.numbers(), false)
     }
     /// Produce a seven-bit ASCII PDF on a non-seekable output.
     ///

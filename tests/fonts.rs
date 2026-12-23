@@ -562,3 +562,103 @@ fn glyph_foreground_belongs_to_the_current_drawing() {
     page.end_group(Default::default()).unwrap();
     assert_eq!(page.glyph_foreground(), [1, 2, 3]);
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP and pdftotext"]
+fn natural_horizontal_runs_split_at_marks_offsets_and_baselines() -> std::io::Result<()> {
+    let bytes = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let gid = face.glyph_index('日').unwrap().0;
+    let mut doc = Document::new(Vec::new())?;
+    doc.compress_content(false);
+    let font = doc.register_font(bytes, 0, &[])?;
+    let mut p = doc.start_page(300., 200.)?;
+    let g = |x, y, text| Glyph {
+        id: gid,
+        x,
+        y,
+        text,
+    };
+    p.draw_glyphs(
+        font,
+        12.,
+        &[
+            g(10., 150., "日"),
+            g(22., 150., "日"),
+            g(34., 150., "別"),
+            g(46., 150., "日"),
+            g(58., 150., "日"),
+            g(70.25, 150., "日"),
+            g(82.25, 150., "日"),
+            g(94.25, 120., "日"),
+            g(106.25, 120., "日"),
+        ],
+    )?;
+    p.finish()?;
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches(" Tm").count(), 5);
+    assert_eq!(s.matches(" Tj").count(), 5);
+    for matrix in ["10 150", "34 150", "46 150", "70.25 150", "94.25 120"] {
+        assert!(s.contains(&format!("1 0 0 1 {matrix} Tm")));
+    }
+    let mut child = Command::new("pdftotext")
+        .args(["-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&bytes)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>(),
+        "日日別日日日日日日"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP"]
+fn raw_text_spacing_can_use_per_glyph_matrices() -> std::io::Result<()> {
+    let bytes = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let id = face.glyph_index('文').unwrap().0;
+    let mut doc = Document::new(Vec::new())?;
+    doc.compress_content(false);
+    let font = doc.register_font(bytes, 0, &[])?;
+    let mut p = doc.start_page(300., 200.)?;
+    let line = |y| {
+        [10., 22., 34.].map(|x| Glyph {
+            id,
+            x,
+            y,
+            text: "文",
+        })
+    };
+    p.batch_glyphs(false);
+    p.content()
+        .save_state()
+        .begin_text()
+        .set_char_spacing(2.)
+        .set_horizontal_scaling(90.)
+        .end_text();
+    p.draw_glyphs(font, 12., &line(100.))?;
+    p.content().restore_state();
+    p.batch_glyphs(true);
+    p.draw_glyphs(font, 12., &line(80.))?;
+    p.finish()?;
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches(" 100 Tm").count(), 3);
+    assert_eq!(s.matches(" 80 Tm").count(), 1);
+    Ok(())
+}

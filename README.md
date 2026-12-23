@@ -97,6 +97,8 @@ SVG 字形の外部ファイル参照と SVG 画像の入れ子は無効です�
 
 組版済みの字形は `draw_glyphs` や `draw_glyphs_iter` に直接渡せます。`draw_clustered_glyphs` は同じキーを持つ連続した字形に先頭の抽出用文字列を一度だけ割り当てます。範囲全体の抽出文字列を指定する場合は `draw_glyphs_with_actual_text` を使います。改ページで同じ行を複数ページに描く場合は、文字抽出を担当するページ以外で `draw_glyph_outlines` を使うと、抽出文字列の重複を避けられます。これらは `default-features = false` でも利用できます。
 
+横書きの静的なアウトラインフォントでは、同じベースライン上でフォントの字幅どおりに続く字形をまとめて出力します。位置調整や `ActualText` の境界では分割します。低水準の描画命令で文字間隔（`Tc`）や水平倍率（`Tz`）を変更する場合は、`page.batch_glyphs(false)` で字形ごとの絶対位置指定に切り替えてください。既定の文字間隔と倍率に戻した後は `page.batch_glyphs(true)` で再開できます。
+
 `stroke_clustered_glyphs` は抽出可能な文字に線を引きます。最後の引数を `true` にすると、現在の塗り色で字形を塗ってから線を描きます。線を先に描く場合は `stroke_glyph_outlines` に続けて `draw_clustered_glyphs` を使います。線だけを輪郭で描くため、文字列は一度だけ抽出されます。
 
 文字の塗りにグラデーションやタイルを使うには、`Page::set_fill_pattern` を呼んでから文字を描きます。変更を局所化するには `page.content().save_state()` と `restore_state()` で囲みます。パターンで縁を描く場合は `stroke_glyph_outlines` に `GlyphStroke::Pattern(&stroke, &pattern)` を渡します。縁だけを表示する場合も、同じ位置に `draw_invisible_clustered_glyphs` で透明な文字を一度置くと文字を選択・抽出できます。

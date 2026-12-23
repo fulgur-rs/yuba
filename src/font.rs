@@ -144,6 +144,96 @@ impl Encoding {
     }
 }
 
+// Keep only the location of the validated long metrics in the shared file.
+// A static subset preserves their advances. Variable instances can acquire
+// different widths when subsetting, so keep absolute matrices for those.
+#[derive(Clone, Copy)]
+struct Advances {
+    offset: usize,
+    last: u16,
+    scale: f32,
+}
+
+impl Advances {
+    fn new(face: &Face<'_>) -> Option<Self> {
+        if face.is_variable() {
+            return None;
+        }
+        let last = face.tables().hmtx?.metrics.len().checked_sub(1)?;
+        let (_, record) = face
+            .raw_face()
+            .table_records
+            .binary_search_by(|r| r.tag.cmp(&Tag::from_bytes(b"hmtx")))?;
+        Some(Self {
+            offset: usize::try_from(record.offset).ok()?,
+            last,
+            scale: 1000. / f32::from(face.units_per_em()),
+        })
+    }
+
+    fn width(&self, data: &[u8], gid: u16) -> Option<f32> {
+        // hmtx repeats its final advance for all trailing bearings.
+        let at = self
+            .offset
+            .checked_add(4 * usize::from(gid.min(self.last)))?;
+        let [a, b, ..] = *data.get(at..)? else {
+            return None;
+        };
+        Some(f32::from(u16::from_be_bytes([a, b])) * self.scale)
+    }
+}
+
+// A bounded string of two-byte CIDs. Never spans a marked-content boundary,
+// a font change, a content stream, or an explicit positioning adjustment.
+struct GlyphString {
+    codes: [u8; 256],
+    len: usize,
+    next_x: f64,
+    y: f32,
+}
+
+impl GlyphString {
+    fn new() -> Self {
+        Self {
+            codes: [0; 256],
+            len: 0,
+            next_x: 0.,
+            y: 0.,
+        }
+    }
+    fn flush(&mut self, content: &mut pdf_writer::Content) {
+        if self.len != 0 {
+            content.show(Str(&self.codes[..self.len]));
+            self.len = 0;
+        }
+    }
+
+    fn push(
+        &mut self,
+        content: &mut pdf_writer::Content,
+        g: Glyph<'_>,
+        code: [u8; 2],
+        advance: Option<f64>,
+    ) {
+        if self.next_x != f64::from(g.x) || self.y != g.y {
+            self.flush(content);
+        }
+        if self.len == 0 {
+            content.set_text_matrix([1., 0., 0., 1., g.x, g.y]);
+            self.y = g.y;
+        }
+        self.codes[self.len..self.len + 2].copy_from_slice(&code);
+        self.len += 2;
+        if let Some(dx) = advance
+            && self.len < self.codes.len()
+        {
+            self.next_x = f64::from(g.x) + dx;
+        } else {
+            self.flush(content);
+        }
+    }
+}
+
 pub(crate) struct Font {
     pub(crate) id: FontId,
     data: FontData,
@@ -153,6 +243,7 @@ pub(crate) struct Font {
     pub key: String,
     reference: Option<Ref>,
     encoding: Encoding,
+    advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
     text: BTreeMap<u16, String>,
 }
@@ -260,6 +351,7 @@ impl<W: Write> Document<W> {
         let color = color::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
             color,
+            advances: Advances::new(&face),
             encoding,
             id,
             data,
@@ -334,6 +426,13 @@ impl<W: Write> Page<'_, W> {
     /// See [Document::font_glyph_count].
     pub fn font_glyph_count(&self, font: FontId) -> Option<u16> {
         self.doc.font_glyph_count(font)
+    }
+
+    /// Combine adjacent glyphs at their natural horizontal advance (default).
+    /// Disable this when using raw PDF character spacing or horizontal text
+    /// scaling so each glyph keeps its absolute baseline position.
+    pub fn batch_glyphs(&mut self, enabled: bool) {
+        self.drawing.batch_glyphs = enabled;
     }
 
     /// Split large text pages between complete operators without closing
@@ -522,8 +621,15 @@ impl<W: Write> Page<'_, W> {
         }
         let count = font.count;
         let mut in_cluster = false;
+        let mut pending = GlyphString::new();
+        let batch = font
+            .advances
+            .filter(|_| !bitmap && !layered && self.drawing.batch_glyphs);
         while let Some((key, g)) = glyphs.next() {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
+            if self.drawing.segment_glyphs == Some(SEGMENT_GLYPHS) {
+                pending.flush(&mut self.drawing.content);
+            }
             self.before_glyph(&g, count)?;
             let cid = self.doc.fonts[id.slot].encoding.remap(g.id);
             let mut code = cid.to_be_bytes();
@@ -561,6 +667,7 @@ impl<W: Write> Page<'_, W> {
             let open_mark = alternate || (continues && !in_cluster);
             let close_mark = alternate || (in_cluster && !continues);
             if open_mark {
+                pending.flush(content);
                 if layered && in_text {
                     content.end_text();
                     in_text = false;
@@ -583,9 +690,20 @@ impl<W: Write> Page<'_, W> {
                 content.set_text_rendering_mode(text_mode);
                 set_mode = false;
             }
-            content
-                .set_text_matrix([1., 0., 0., 1., g.x, g.y])
-                .show(Str(&code[usize::from(bitmap)..]));
+            if let Some(metrics) = batch {
+                let advance = if close_mark || glyphs.peek().is_none() {
+                    None
+                } else {
+                    metrics
+                        .width(font.data.as_ref().as_ref(), g.id)
+                        .map(|w| f64::from(w) * f64::from(size) / 1000.)
+                };
+                pending.push(content, g, code, advance);
+            } else {
+                content
+                    .set_text_matrix([1., 0., 0., 1., g.x, g.y])
+                    .show(Str(&code[usize::from(bitmap)..]));
+            }
             if artwork.is_some() || (layered && close_mark) {
                 content.end_text();
                 in_text = false;
@@ -599,6 +717,7 @@ impl<W: Write> Page<'_, W> {
             }
             in_cluster = continues;
         }
+        pending.flush(&mut self.drawing.content);
         if in_text {
             self.drawing.content.end_text();
         }
@@ -799,3 +918,29 @@ impl Font {
 }
 
 pub use color::{ColrLimits, check_colr_v1, check_colr_v1_with_foreground};
+
+#[cfg(test)]
+mod string_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_cids_split_without_losing_the_boundary_glyph() {
+        let mut content = pdf_writer::Content::new();
+        let mut string = GlyphString::new();
+        for i in 0..257 {
+            let g = Glyph {
+                id: 1,
+                x: i as f32 * 10.,
+                y: 32.,
+                text: "a",
+            };
+            string.push(&mut content, g, *b"AB", Some(10.));
+        }
+        string.flush(&mut content);
+        let buf = content.finish();
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(s.matches("AB").count(), 257);
+        assert_eq!(s.matches(" Tj").count(), 3);
+        assert!(s.ends_with("1 0 0 1 2560 32 Tm\n(AB) Tj"));
+    }
+}

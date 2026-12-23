@@ -854,7 +854,7 @@ impl<W: Write> Page<'_, W> {
         if vertical && !(2. * size).is_finite() {
             return Err(invalid("vertical spacing overflow"));
         }
-        if !bitmap {
+        let outline = if !bitmap {
             let resource = if vertical {
                 if let Some(v) = &font.vertical {
                     v.reference
@@ -870,7 +870,10 @@ impl<W: Write> Page<'_, W> {
                 font.resource(&mut self.doc.writer)?
             };
             self.drawing.fonts.insert((id, vertical), resource);
-        }
+            Some(resource)
+        } else {
+            None
+        };
         if let Some(text) = actual_text {
             self.drawing
                 .content
@@ -959,32 +962,30 @@ impl<W: Write> Page<'_, W> {
             let font = &mut self.doc.fonts[id.slot];
             let content = &mut self.drawing.content;
             // Type 3 assigns a regular named code even to source ID zero.
-            if checked && g.id == 0 && !bitmap {
-                font.notdef.get_or_insert_with(|| crate::validation::Site {
-                    id: font
-                        .reference
-                        .or_else(|| font.vertical.as_ref().map(|v| v.reference))
-                        .expect("registered outline font"),
-                    source,
-                });
+            if checked
+                && g.id == 0
+                && let Some(id) = outline
+            {
+                font.notdef
+                    .get_or_insert(crate::validation::Site { id, source });
             }
             let alternate = if in_cluster || continues {
                 if !in_cluster {
                     cluster.start(g.text);
                 }
-                cluster.record(font, cid, g.id, source);
+                cluster.record(font, cid, g.id, source, vertical);
                 false
             } else if !g.text.is_empty() {
                 font.text
                     .entry(cid)
                     .or_default()
-                    .set_explicit(g.text, source)
+                    .set_explicit(g.text, source, vertical)
                     && actual_text.is_none()
             } else {
                 if checked {
                     font.text
                         .entry(cid)
-                        .or_insert_with(|| Mapping::empty(source));
+                        .or_insert_with(|| Mapping::empty(source, vertical));
                 }
                 false
             };
@@ -1079,12 +1080,18 @@ impl Font {
             Encoding::Bitmap { codes, .. } => codes.len() as u64,
         }
     }
-    pub(crate) fn object_for_code(&self, code: u16) -> Option<Ref> {
+    pub(crate) fn object_for_code(&self, code: u16, vertical: bool) -> Option<Ref> {
         match &self.encoding {
-            Encoding::Outline(_) => self
-                .reference
-                .or_else(|| self.vertical.as_ref().map(|v| v.reference)),
+            Encoding::Outline(_) if vertical => self.vertical.as_ref().map(|v| v.reference),
+            Encoding::Outline(_) => self.reference,
             Encoding::Bitmap { banks, .. } => bitmap::bank_ref(banks, code),
+        }
+    }
+
+    pub(crate) fn diagnostic_key(&self, object: Option<Ref>) -> &str {
+        match &self.vertical {
+            Some(v) if Some(v.reference) == object => &v.key,
+            _ => &self.key,
         }
     }
 

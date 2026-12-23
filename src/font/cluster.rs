@@ -6,13 +6,17 @@ use crate::validation::SourceId;
 pub(crate) struct Mapping {
     pub value: Box<str>,
     pub source: Option<SourceId>,
+    // A shared CID can be shown by either Type 0 resource. Remember the
+    // writing mode alongside the source of the current mapping.
+    pub vertical: bool,
     inferred: bool,
 }
 
 impl Mapping {
-    pub fn empty(source: Option<SourceId>) -> Self {
+    pub fn empty(source: Option<SourceId>, vertical: bool) -> Self {
         Self {
             source,
+            vertical,
             ..Self::default()
         }
     }
@@ -20,10 +24,11 @@ impl Mapping {
     // Inferred values are only used under ActualText, so replacing them
     // cannot change the logical text of pages already emitted. Keep the
     // first explicit mapping stable and mark later alternatives instead.
-    pub fn set_explicit(&mut self, text: &str, source: Option<SourceId>) -> bool {
+    pub fn set_explicit(&mut self, text: &str, source: Option<SourceId>, vertical: bool) -> bool {
         if self.value.is_empty() || self.inferred {
             self.value = text.into();
             self.source = source;
+            self.vertical = vertical;
             self.inferred = false;
             false
         } else {
@@ -46,17 +51,25 @@ impl<'a> Cluster<'a> {
         self.source = Some(source);
     }
 
-    pub fn record(&mut self, font: &mut Font, cid: u16, gid: u16, source: Option<SourceId>) {
+    pub fn record(
+        &mut self,
+        font: &mut Font,
+        cid: u16,
+        gid: u16,
+        source: Option<SourceId>,
+        vertical: bool,
+    ) {
         let mapping = font
             .text
             .entry(cid)
-            .or_insert_with(|| Mapping::empty(source));
+            .or_insert_with(|| Mapping::empty(source, vertical));
         if mapping.value.is_empty()
             && let Some(value) = self.lookup(&font.data, font.index, gid)
         {
             mapping.value = value.into();
             mapping.inferred = true;
             mapping.source = source;
+            mapping.vertical = vertical;
         }
     }
 

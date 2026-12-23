@@ -1293,6 +1293,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "flpdf",
+ "hashbrown",
  "image",
  "iri-string",
  "lopdf",

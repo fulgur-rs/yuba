@@ -73,6 +73,8 @@ pub struct DocumentStats {
     pub index_bytes: usize,
     /// Registered embedded fonts, including faces not yet used.
     pub fonts: usize,
+    /// Heap storage for matching font instances, excluding the font list itself.
+    pub font_index_bytes: usize,
     /// Distinct viewer-supplied standard fonts used so far.
     pub standard_fonts: usize,
     /// AcroForm fields, including nonterminal groups.
@@ -110,6 +112,7 @@ pub struct Document<W: Write> {
     pages: u32,
     compress: bool,
     fonts: Vec<font::Font>,
+    font_index: Option<Box<font::Index>>,
     standard_fonts: std::collections::BTreeMap<StandardFont, Ref>,
     glyph_image_limits: ImageLimits,
     color_glyph_layer_limit: Option<usize>,
@@ -160,6 +163,7 @@ impl<W: Write> Document<W> {
             pages: 0,
             compress: false,
             fonts: Vec::new(),
+            font_index: None,
             standard_fonts: Default::default(),
             glyph_image_limits: Default::default(),
             color_glyph_layer_limit: None,
@@ -222,6 +226,7 @@ impl<W: Write> Document<W> {
             pending_bytes: self.pending_bytes(),
             index_bytes: self.index_bytes(),
             fonts: self.fonts.len(),
+            font_index_bytes: self.font_index.as_deref().map_or(0, font::Index::bytes),
             standard_fonts: self.standard_fonts.len(),
             form_fields: self.fields.as_deref().map_or(0, forms::Fields::len),
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
@@ -253,6 +258,7 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
+        drop(self.font_index.take());
         for font in self.fonts {
             font.embed(&mut self.writer)?;
         }

@@ -119,6 +119,49 @@ pub(crate) struct Font {
     map: GlyphRemapper,
     text: BTreeMap<u16, String>,
 }
+// The font arena owns the buffers and coordinates. Index only slots so
+// neither rehashing nor collisions require duplicating those resources.
+pub(crate) struct Index {
+    slots: hashbrown::HashTable<usize>,
+    state: std::hash::RandomState,
+}
+impl Index {
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.slots.allocation_size()
+    }
+
+    fn hash(
+        state: &std::hash::RandomState,
+        data: &FontData,
+        index: u32,
+        axes: &[([u8; 4], f32)],
+        palette: u16,
+    ) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = state.build_hasher();
+        (Arc::as_ptr(data).cast::<()>(), index, palette).hash(&mut h);
+        for (tag, value) in axes {
+            // Font matching considers both signed zeros equal.
+            (tag, if *value == 0. { 0 } else { value.to_bits() }).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn insert(&mut self, fonts: &[Font], slot: usize) {
+        let hash = |i: &usize| {
+            let f = &fonts[*i];
+            Self::hash(
+                &self.state,
+                &f.data,
+                f.index,
+                &f.axes,
+                f.color.as_ref().map_or(0, |c| c.palette),
+            )
+        };
+        self.slots.insert_unique(hash(&slot), slot, hash);
+    }
+}
+
 impl<W: Write> Document<W> {
     pub fn register_font(
         &mut self,
@@ -137,12 +180,22 @@ impl<W: Write> Document<W> {
         axes: &[([u8; 4], f32)],
         palette: u16,
     ) -> Result<FontId> {
-        if let Some(font) = self.fonts.iter().find(|f| {
+        let matches = |f: &Font| {
             Arc::ptr_eq(&f.data, &data)
                 && f.index == index
                 && f.axes == axes
                 && f.color.as_ref().map_or(0, |c| c.palette) == palette
-        }) {
+        };
+        let existing = if let Some(table) = &self.font_index {
+            let hash = Index::hash(&table.state, &data, index, axes, palette);
+            table
+                .slots
+                .find(hash, |&slot| matches(&self.fonts[slot]))
+                .map(|&slot| &self.fonts[slot])
+        } else {
+            self.fonts.iter().find(|f| matches(f))
+        };
+        if let Some(font) = existing {
             return Ok(font.id);
         }
         let face =
@@ -174,6 +227,19 @@ impl<W: Write> Document<W> {
             map: GlyphRemapper::new(),
             text: BTreeMap::new(),
         });
+        // Avoid allocating a table for the common small set of faces.
+        if let Some(table) = &mut self.font_index {
+            table.insert(&self.fonts, slot);
+        } else if self.fonts.len() > 128 {
+            let mut table = Box::new(Index {
+                slots: hashbrown::HashTable::with_capacity(self.fonts.len()),
+                state: Default::default(),
+            });
+            for i in 0..self.fonts.len() {
+                table.insert(&self.fonts, i);
+            }
+            self.font_index = Some(table);
+        }
         Ok(id)
     }
     pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {

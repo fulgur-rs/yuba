@@ -573,3 +573,44 @@ mod svg;
 
 #[path = "color_fonts/colr1.rs"]
 mod colr1;
+
+#[test]
+fn font_index_preserves_source_palette_and_axis_identity() -> Test {
+    let data = font(2);
+    let mut doc = Document::new(std::io::sink())?;
+    let first = doc.register_font(data.clone(), 0, &[(*b"wght", 0.)])?;
+    assert_eq!(doc.stats().font_index_bytes, 0);
+    let mut ids = Vec::new();
+    for n in 0..256u16 {
+        ids.push(doc.register_font_with_palette(
+            data.clone(),
+            0,
+            &[(*b"wght", f32::from(n))],
+            n % 2,
+        )?);
+    }
+    assert!(doc.stats().font_index_bytes > 0);
+    for n in (0..256u16).rev() {
+        assert_eq!(
+            ids[n as usize],
+            doc.register_font_with_palette(data.clone(), 0, &[(*b"wght", f32::from(n))], n % 2)?
+        );
+    }
+    assert_eq!(doc.stats().fonts, 256);
+    assert_eq!(
+        doc.register_font(data.clone(), 0, &[(*b"wght", -0.)])?,
+        first
+    );
+    assert_ne!(
+        doc.register_font_with_palette(data.clone(), 0, &[(*b"wght", 0.)], 1)?,
+        first
+    );
+    assert_ne!(doc.register_font(font(2), 0, &[(*b"wght", 0.)])?, first);
+    assert!(
+        doc.register_font(data.clone(), 0, &[(*b"wght", f32::NAN)])
+            .is_err()
+    );
+    assert_eq!(doc.stats().fonts, 258);
+    assert_eq!(Arc::strong_count(&data), 258);
+    Ok(())
+}

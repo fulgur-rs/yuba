@@ -229,7 +229,7 @@ pub(crate) struct Drawing {
     xobjects: std::collections::BTreeMap<String, XObject>,
     pub(crate) bitmap_fonts: std::collections::BTreeSet<Ref>,
     pub(crate) standard_fonts: u16,
-    pub(crate) fonts: std::collections::BTreeMap<crate::FontId, Ref>,
+    pub(crate) fonts: std::collections::BTreeMap<(crate::FontId, bool), Ref>,
 }
 impl Drawing {
     pub(crate) fn crop(&self) -> Rect {
@@ -476,8 +476,8 @@ impl<'a, W: Write> Page<'a, W> {
                 for r in self.drawing.bitmap_fonts {
                     fonts.pair(Name(format!("B{}", r.get()).as_bytes()), r);
                 }
-                for (id, r) in self.drawing.fonts {
-                    fonts.pair(Name(doc.fonts[id.slot].key.as_bytes()), r);
+                for ((id, vertical), r) in self.drawing.fonts {
+                    fonts.pair(doc.fonts[id.slot].resource_name(vertical), r);
                 }
             }
             if !self.drawing.xobjects.is_empty() {

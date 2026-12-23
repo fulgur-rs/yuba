@@ -115,7 +115,7 @@ mod external {
         Ok(())
     }
     #[test]
-    #[ignore = "requires veraPDF, qpdf and a Japanese font"]
+    #[ignore = "requires veraPDF, qpdf, pdftotext and a Japanese font"]
     fn japanese_profiles() -> Result<(), Box<dyn std::error::Error>> {
         use PdfA::*;
         let font = Arc::new(std::fs::read(
@@ -183,6 +183,20 @@ mod external {
                     page.close_tag(&link)?;
                 } else {
                     page.destination("鶴", yuba::Destination::Fit)?;
+                    // A second writing mode on a later page must share the
+                    // same subset and map newly encountered characters.
+                    page.begin_tag(&para)?;
+                    page.draw_text_with(
+                        id,
+                        15.,
+                        [360., 195.],
+                        "旅立ちの朝",
+                        yuba::text::TextOptions {
+                            direction: Some(yuba::text::Direction::TopToBottom),
+                            ..Default::default()
+                        },
+                    )?;
+                    page.end_mark()?;
                 }
                 let page_id = page.finish_with(|_| {})?;
                 doc.bookmark(i as i32, line, false, page_id, yuba::Destination::Fit)?;
@@ -217,16 +231,28 @@ mod external {
             if targets.version()? != (2, 0) && errors.is_empty() {
                 assert!(xml.contains("<pdfaProperty:name>species</pdfaProperty:name>"));
             }
+            for token in ["/Identity-H", "/Identity-V", "/Type /FontDescriptor"] {
+                assert_eq!(xml.matches(token).count(), 1, "{archive:?}: {token}");
+            }
             failures.extend(errors);
             let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("validated.pdf");
             std::fs::write(&path, &bytes)?;
-            let checked = Command::new("qpdf").arg("--check").arg(&path).output()?;
+            let checked = Command::new("qpdf")
+                .args(["--suppress-recovery", "--check"])
+                .arg(&path)
+                .output()?;
             let text = Command::new("pdftotext").arg(&path).arg("-").output()?;
             std::fs::remove_file(path)?;
             assert!(checked.status.success());
-            assert!(
-                text.status.success() && String::from_utf8(text.stdout)?.contains("飛び立つ鶴")
-            );
+            assert!(text.status.success());
+            let extracted = String::from_utf8(text.stdout)?;
+            for line in ["渡り鳥の観察記録", "飛び立つ鶴", "旅立ちの朝"] {
+                assert_eq!(
+                    extracted.matches(line).count(),
+                    1,
+                    "{archive:?}: {extracted}"
+                );
+            }
             let mut pdf = flpdf::Pdf::open_with_options(
                 std::io::Cursor::new(bytes),
                 flpdf::PdfOpenOptions {
@@ -2536,5 +2562,87 @@ fn early_font_subsets_preserve_first_issue_and_source() -> io::Result<()> {
             .iter()
             .any(|d| d.rule == "yuba.missing-unicode" && d.message.starts_with("F0 "))
     );
+    Ok(())
+}
+
+#[test]
+fn mixed_writing_diagnostics_identify_the_font_that_introduced_the_issue() -> io::Result<()> {
+    use yuba::{Glyph, GlyphPaint, WritingMode};
+    for (first, second, encoding) in [
+        (
+            WritingMode::Horizontal,
+            WritingMode::Vertical,
+            "/Identity-V",
+        ),
+        (
+            WritingMode::Vertical,
+            WritingMode::Horizontal,
+            "/Identity-H",
+        ),
+    ] {
+        let mut doc = Document::new_checked(Vec::new(), Targets::UA1, Accept(io::sink()))?;
+        let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+        for (i, (mode, id, text)) in [
+            (first, 2, ""),
+            (second, 0, "?"),
+            (second, 1, ""),
+            (second, 2, "\u{feff}"),
+            (first, 2, "later"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut page = doc.start_page(100., 100.)?;
+            page.set_source(SourceId::new(10 + i as u32));
+            page.draw_clustered_glyphs_with(
+                font,
+                12.,
+                [(
+                    0,
+                    Glyph {
+                        id,
+                        text,
+                        x: 10.,
+                        y: 50.,
+                    },
+                )],
+                mode,
+                GlyphPaint::Fill,
+            )?;
+            page.finish()?;
+        }
+        doc.finish_fonts()?;
+        let mut seen = Vec::new();
+        let (bytes, _) = doc.finish_checked_with_locations(
+            &Metadata::default(),
+            Mode::Report,
+            |_| {},
+            |issue, location| seen.push((issue.clone(), location)),
+        )?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        for (rule, source) in [
+            ("yuba.notdef", 11),
+            ("yuba.missing-unicode", 12),
+            ("yuba.invalid-unicode", 13),
+        ] {
+            let (issue, location) = seen.iter().find(|(d, _)| d.rule == rule).unwrap();
+            assert_eq!(location.source, SourceId::new(source));
+            let id = location.object.unwrap().get();
+            let object = pdf
+                .split_once(&format!("\n{id} 0 obj"))
+                .unwrap()
+                .1
+                .split_once("endobj")
+                .unwrap()
+                .0;
+            assert!(
+                object.contains(encoding),
+                "{rule}: expected {encoding} in {object}"
+            );
+            if second == WritingMode::Vertical {
+                assert!(issue.message.starts_with(&format!("V{id} ")), "{issue:?}");
+            }
+        }
+    }
     Ok(())
 }

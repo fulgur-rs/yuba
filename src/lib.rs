@@ -42,7 +42,8 @@ mod pattern;
 pub use pattern::Pattern;
 mod transparency;
 pub use font::{
-    ColrLimits, FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
+    ColrLimits, FontData, FontId, Glyph, GlyphPaint, GlyphStroke, WritingMode, check_colr_v1,
+    check_colr_v1_with_foreground,
 };
 pub use pdf_writer::types::{BlendMode, MaskType, RenderingIntent};
 pub use transparency::{Group, GroupOptions, Transparency};
@@ -217,6 +218,7 @@ pub struct Document<W: Write> {
     open: bool,
     pages: u32,
     compress: bool,
+    compress_fonts: bool,
     archival: bool,
     source: Option<validation::SourceId>,
     transparency_checks: validation::TransparencyChecks,
@@ -284,6 +286,7 @@ impl<W: Write> Document<W> {
             open: false,
             pages: 0,
             compress: false,
+            compress_fonts: false,
             archival: false,
             source: None,
             transparency_checks: Default::default(),
@@ -328,6 +331,14 @@ impl<W: Write> Document<W> {
     /// Compress newly generated page contents.
     pub fn compress_content(&mut self, enabled: bool) {
         self.compress = enabled;
+    }
+    /// Compress embedded outline font programs and their ToUnicode maps.
+    ///
+    /// Disabled by default. The current setting applies when fonts are
+    /// embedded by [Self::finish_fonts], [Self::finish_fonts_from] or document
+    /// finalization, independently of [Self::compress_content].
+    pub fn compress_fonts(&mut self, enabled: bool) {
+        self.compress_fonts = enabled;
     }
     /// Allocate a forward reference. Every reservation must be written exactly once.
     pub fn reserve(&mut self) -> Result<Ref> {
@@ -417,7 +428,7 @@ impl<W: Write> Document<W> {
         }
         drop(self.font_index.take());
         for font in self.fonts {
-            font.embed(&mut self.writer)?;
+            font.embed(&mut self.writer, self.compress_fonts)?;
         }
         let structure = self
             .tags

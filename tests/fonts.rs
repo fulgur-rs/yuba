@@ -31,6 +31,7 @@ fn check_japanese(release: bool) {
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
     assert!(std::ptr::eq(doc.font_bytes(font).unwrap(), raw.as_slice()));
     doc.compress_content(true);
+    doc.compress_fonts(release);
     for s in ["日本", "語末", "日"] {
         if release && s == "語末" {
             doc.finish_fonts().unwrap();
@@ -682,5 +683,251 @@ fn raw_text_spacing_can_use_per_glyph_matrices() -> std::io::Result<()> {
     let s = String::from_utf8_lossy(&bytes);
     assert_eq!(s.matches(" 100 Tm").count(), 3);
     assert_eq!(s.matches(" 80 Tm").count(), 1);
+    Ok(())
+}
+
+#[path = "common/test_font.rs"]
+#[allow(dead_code)]
+mod test_font;
+
+#[test]
+fn vertical_columns_batch_cids_and_share_the_horizontal_subset() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(200., 500.)?;
+    let glyph = |x, y| Glyph {
+        id: 1,
+        x,
+        y,
+        text: "一",
+    };
+    page.draw_vertical_clustered_glyphs(
+        id,
+        10.,
+        (0..40).map(|i| (i, glyph(100., 470. - 10. * i as f32))),
+    )?;
+    page.draw_vertical_clustered_glyphs(
+        id,
+        10.,
+        [
+            (0, glyph(60., 470.)),
+            (1, glyph(60., 458.)),
+            (2, glyph(60., 448.)),
+        ],
+    )?;
+    page.draw_glyphs(id, 10., &[glyph(20., 15.)])?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    for item in [
+        "/Identity-H",
+        "/Identity-V",
+        "/FontFile2",
+        "/Subtype /CIDFontType2",
+    ] {
+        assert_eq!(pdf.matches(item).count(), 1, "{item}");
+    }
+    assert_eq!(pdf.matches(" Tm").count(), 3);
+    assert_eq!(pdf.matches(" Tj").count(), 4);
+    assert_eq!(pdf.matches(" TJ").count(), 1);
+    assert!(pdf.contains(" 200 "));
+    Ok(())
+}
+
+#[test]
+fn vertical_paint_modes_share_one_font_and_keep_columns_batched() -> std::io::Result<()> {
+    use yuba::{GlyphPaint, WritingMode, paint::Stroke};
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(200., 500.)?;
+    let style = Stroke::default();
+    for (column, paint) in [
+        GlyphPaint::Stroke(&style),
+        GlyphPaint::FillStroke(&style),
+        GlyphPaint::Invisible,
+        GlyphPaint::Fill,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        page.draw_clustered_glyphs_with(
+            id,
+            10.,
+            (0..40).map(|i| {
+                (
+                    i,
+                    Glyph {
+                        id: 1,
+                        x: 150. - 20. * column as f32,
+                        y: 470. - 10. * i as f32,
+                        text: "一",
+                    },
+                )
+            }),
+            WritingMode::Vertical,
+            paint,
+        )?;
+        assert_eq!(page.content().state_nesting_depth(), 0);
+    }
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!raw.contains("/Identity-H"));
+    for token in ["/Identity-V", "/FontFile2", "1 Tr", "2 Tr", "3 Tr"] {
+        assert_eq!(raw.matches(token).count(), 1, "{token}");
+    }
+    assert_eq!(raw.matches(" Tj").count(), 8);
+    for token in [" Tm", "-20 Tc"] {
+        assert_eq!(raw.matches(token).count(), 4, "{token}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftotext and pdftoppm"]
+fn vertical_columns_keep_reading_order_across_paint_modes() -> std::io::Result<()> {
+    use yuba::{GlyphPaint, WritingMode, paint::Stroke};
+    let data = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data.clone(), 0, &[])?;
+    let mut page = doc.start_page(180., 120.)?;
+    let style = Stroke::default();
+    for (column, (text, paint)) in [
+        ("朝に花", GlyphPaint::Stroke(&style)),
+        ("が咲く", GlyphPaint::FillStroke(&style)),
+        ("小鳥が", GlyphPaint::Invisible),
+        ("歌う庭", GlyphPaint::Fill),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        page.draw_clustered_glyphs_with(
+            id,
+            24.,
+            text.char_indices().enumerate().map(|(i, (offset, c))| {
+                (
+                    offset,
+                    Glyph {
+                        id: face.glyph_index(c).unwrap().0,
+                        x: 140. - 40. * column as f32,
+                        y: 84. - 24. * i as f32,
+                        text: &text[offset..offset + c.len_utf8()],
+                    },
+                )
+            }),
+            WritingMode::Vertical,
+            paint,
+        )?;
+    }
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let run = |name: &str, args: &[&str]| -> std::io::Result<Vec<u8>> {
+        let mut child = Command::new(name)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(&pdf)?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        Ok(output.stdout)
+    };
+    let text = String::from_utf8(run("pdftotext", &["-", "-"])?).unwrap();
+    assert_eq!(
+        text.split_whitespace().collect::<String>(),
+        "朝に花が咲く小鳥が歌う庭"
+    );
+    let raster = run("pdftoppm", &["-gray", "-r", "72", "-singlefile", "-"])?;
+    let pixels = raster.strip_prefix(b"P5\n180 120\n255\n").unwrap();
+    for (x, visible) in [(140, true), (100, true), (60, false), (20, true)] {
+        assert_eq!(
+            pixels
+                .as_chunks::<180>()
+                .0
+                .iter()
+                .any(|row| row[x..x + 24].iter().any(|&p| p < 255)),
+            visible,
+            "x={x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_font_streams_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let mut baseline = None;
+    for (ascii, compress, early) in [
+        (false, false, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        doc.compress_fonts(compress);
+        let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+        let mut page = doc.start_page(200., 200.)?;
+        page.draw_glyphs(
+            id,
+            12.,
+            &[Glyph {
+                id: 1,
+                x: 10.,
+                y: 40.,
+                text: "日本",
+            }],
+        )?;
+        page.finish()?;
+        if early {
+            doc.finish_fonts()?;
+        }
+        let bytes = doc.finish()?;
+        if ascii {
+            assert!(bytes.is_ascii());
+        }
+        assert_eq!(
+            bytes.windows(12).filter(|w| *w == b"/FlateDecode").count(),
+            if compress { 2 } else { 0 }
+        );
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut streams = Vec::new();
+        let mut programs = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream" {
+                continue;
+            }
+            let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+            if let Some(n) = obj
+                .try_get_stream_dict()?
+                .try_get_key(b"/Length1")?
+                .as_integer()
+            {
+                assert_eq!(n as usize, data.len());
+                ttf_parser::Face::parse(&data, 0)?;
+                programs += 1;
+            }
+            streams.push(data);
+        }
+        assert!(!pdf.any_warnings());
+        assert_eq!(programs, 1);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(baseline.get_or_insert_with(|| streams.clone()), &streams);
+    }
     Ok(())
 }

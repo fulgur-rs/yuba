@@ -48,6 +48,8 @@ With the low-level API, assign the return value of `doc.write_content_stream(con
 
 Call `Document::register_font` with an `Arc` containing the original OpenType font, a face index and variation axes. You can also call `page.register_font(data, index, axes)?` after writing part of a page. Both methods share a document-wide registry. Yuba reuses fonts across pages and subsets them to the glyphs used when finalizing the document.
 
+Call `doc.compress_fonts(true)` to compress embedded outline font subsets and ToUnicode maps as they are written. This setting defaults to off and takes effect when the font is finalized. Use `doc.compress_content(true)` separately for page content.
+
 ### Releasing fonts between sections
 
 By default, later pages can introduce new glyphs until the document ends. To release font buffers earlier, register shared faces first, then register faces specific to a section. Once its pages and widgets are complete, call `doc.finish_fonts_from(first_section_font)?`. This embeds and releases every face starting at that handle in **original registration order**. Registering an existing face again returns its original handle. To release every active embedded font, call `doc.finish_fonts()?`. Call `doc.flush()?` to send buffered objects to the output.
@@ -125,11 +127,15 @@ With the default `text` feature, call `page.draw_text(font, 18., [40., 530.], "æ
 
 Pass shaped glyphs to `draw_glyphs` or `draw_glyphs_iter`. For consecutive glyphs with the same key, `draw_clustered_glyphs` assigns the first extraction string once. Use `draw_glyphs_with_actual_text` to provide text for a whole range. When a line spans pages, use `draw_glyph_outlines` on all but the page responsible for extraction to avoid duplicates. These APIs work with `default-features = false`.
 
-Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Position adjustments and `ActualText` boundaries split batches. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
+Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Yuba uses `TJ` to adjust spacing within a batch. Changes of baseline and `ActualText` boundaries start a new batch. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
 
 `stroke_clustered_glyphs` strokes extractable text. Pass `true` as the last argument to fill with the current color before stroking. To stroke first, call `stroke_glyph_outlines` followed by `draw_clustered_glyphs`. Only the fill contributes text for extraction.
 
 Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
+
+Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs share the same subset and Unicode mapping. For already positioned vertical columns, use `Page::draw_vertical_clustered_glyphs` with absolute outline origins. Yuba separates the first glyph from the rest of each vertical batch so PDFium keeps aligned columns in source order. The remaining glyphs share a string, with positioning adjustments where needed. Viewer selection and whitespace handling vary. In particular, Chromium can still choose the selection endpoint by the horizontal position within the last glyph.
+
+Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts support filled text in their existing Type 3 encoding.
 
 The [vertical and horizontal text example](examples/text.rs) takes a Japanese font path.
 
@@ -538,7 +544,7 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-External tests for Japanese text require NotoSansCJK-Regular.ttc, pdftotext, pdfinfo and qpdf. Set `YUBA_TEST_FONT` to override the font path. CMYK tests use Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK`. Multilingual tests use Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`). Pixel comparisons for transparency, gradients and tiles require pdftoppm and Ghostscript. Spot tint tests use Ghostscript's tiffsep and ImageMagick. Verification also uses flpdf. See [benchmark setup and results](docs/performance.md).
+External tests for Japanese text require NotoSansCJK-Regular.ttc, pdftotext, pdfinfo and qpdf. Set `YUBA_TEST_FONT` to override the font path. Set `YUBA_MUPDF_PYTHON` to a Python executable with PyMuPDF installed to also check word search and selection across Japanese columns. Set `YUBA_PDFIUM_PYTHON` to a Python executable with pypdfium2 installed to check PDFium column order and search offsets. CMYK tests use Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK`. Multilingual tests use Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`). Pixel comparisons for transparency, gradients and tiles require pdftoppm and Ghostscript. Spot tint tests use Ghostscript's tiffsep and ImageMagick. Verification also uses flpdf. See [benchmark setup and results](docs/performance.md).
 
 ## License
 

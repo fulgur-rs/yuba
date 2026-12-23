@@ -632,6 +632,12 @@ fn walk<'a>(
                 // Normal source-over is associative. Schedule simple modes
                 // directly, keeping intermediate forms for masks and blends.
                 match c.composite_mode() {
+                    // A discarded subtree emits no drawing events, but both
+                    // children must still pass cycle, offset and budget checks.
+                    CompositeMode::Xor | CompositeMode::Plus if discarded != 0 => {
+                        stack.push(Step::Visit(source, t));
+                        stack.push(Step::Visit(backdrop, t));
+                    }
                     CompositeMode::Clear => {
                         stack.push(Step::Discard(source, t));
                         stack.push(Step::Discard(backdrop, t));

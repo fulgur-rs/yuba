@@ -1305,3 +1305,54 @@ fn atop_empty_base_skips_the_mask() -> Test {
     assert!(!String::from_utf8_lossy(&doc.finish()?).contains("/SMask"));
     Ok(())
 }
+
+#[test]
+fn discarded_composites_still_validate_both_operands() -> Test {
+    use std::io::ErrorKind::{InvalidData, Unsupported};
+    let check = |paint: &[u8], limit| yuba::check_colr_v1(&layered(paint), 0, 0, [1], limit);
+    for mode in [11, 12] {
+        let mut p = composite(1); // Src keeps only the first operand.
+        p.truncate(19);
+        p.extend(composite(mode));
+        check(&p, Some(12))?;
+        assert_eq!(check(&p, Some(11)).unwrap_err().kind(), InvalidData);
+        p[4] = 2;
+        assert_eq!(check(&p, None).unwrap_err().kind(), Unsupported);
+        p[4] = 1;
+        for offset in [3, 7] {
+            let mut broken = p.clone();
+            broken[19 + offset] = 0;
+            assert_eq!(check(&broken, None).unwrap_err().kind(), InvalidData);
+        }
+        p[19 + 4] = 28;
+        assert_eq!(check(&p, None).unwrap_err().kind(), InvalidData);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn discarded_composites_leave_only_source_pixels() -> Test {
+    for mode in [11, 12] {
+        let mut p = composite(1);
+        p.truncate(19);
+        p.extend(composite(mode));
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(layered(&p), 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(font, 100., &[GLYPH])?;
+        page.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            100,
+            100,
+            &[
+                (10, 50, [0, 0, 255]),
+                (25, 50, [0, 0, 255]),
+                (40, 50, [255; 3]),
+            ],
+            4,
+        )?;
+    }
+    Ok(())
+}

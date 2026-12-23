@@ -39,3 +39,24 @@ impl TryFrom<(u8, u8)> for PdfVersion {
         }
     }
 }
+
+impl std::fmt::Display for PdfVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (major, minor) = self.numbers();
+        write!(f, "{major}.{minor}")
+    }
+}
+
+/// Parse a header version such as `1.7` or `2.0` without the `%PDF-` prefix.
+impl std::str::FromStr for PdfVersion {
+    type Err = io::Error;
+
+    fn from_str(text: &str) -> io::Result<Self> {
+        match *text.as_bytes() {
+            [major @ b'0'..=b'9', b'.', minor @ b'0'..=b'9'] => {
+                Self::try_from((major - b'0', minor - b'0'))
+            }
+            _ => Err(crate::writer::invalid("expected a PDF version such as 1.7")),
+        }
+    }
+}

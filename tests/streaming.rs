@@ -367,6 +367,9 @@ fn typed_versions_match_headers_and_validation_targets() -> io::Result<()> {
     ] {
         assert_eq!(PdfVersion::try_from(pair)?, version);
         assert_eq!(version.numbers(), pair);
+        let label = format!("{}.{}", pair.0, pair.1);
+        assert_eq!(label.parse::<PdfVersion>()?, version);
+        assert_eq!(version.to_string(), label);
         let pipe = Pipe::default();
         let bytes = pipe.data.clone();
         let doc = Document::with_version(pipe, version)?;
@@ -376,6 +379,11 @@ fn typed_versions_match_headers_and_validation_targets() -> io::Result<()> {
                 .borrow()
                 .starts_with(format!("%PDF-{}.{}\n", pair.0, pair.1).as_bytes())
         );
+    }
+    for text in [
+        "1.3", "1.8", "2.1", "1.40", "1.07", " 1.6", "2", "1,4", "PDF-1.4", "1.4\n", "１.４",
+    ] {
+        assert!(text.parse::<PdfVersion>().is_err(), "{text:?}");
     }
     for pair in [(1, 3), (1, 8), (2, 1), (255, 255)] {
         assert!(PdfVersion::try_from(pair).is_err());

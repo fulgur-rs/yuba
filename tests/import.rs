@@ -40,7 +40,12 @@ fn source() -> lopdf::Document {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn rotated_inherited_crop_and_segmented_content() -> Test {
-    for input in [source(), predicted_source(15)] {
+    for input in [
+        source(),
+        predicted_source(15),
+        tiff_source(1),
+        tiff_source(16),
+    ] {
         for ascii in [false, true] {
             let mut doc = if ascii {
                 Document::new_ascii(Vec::new(), (1, 7))?
@@ -746,6 +751,46 @@ fn flpdf_dangling_contents_cannot_become_a_blank_page() -> Test {
     Ok(())
 }
 
+// The first segment contains 26 bytes, including the trailing space.
+// Encode one row of unsigned samples independently of byte boundaries.
+fn tiff_source(bits: usize) -> lopdf::Document {
+    use std::io::Write;
+    let mut pdf = source();
+    let page = pdf.page_iter().next().unwrap();
+    let first = pdf
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Contents")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .as_reference()
+        .unwrap();
+    let stream = pdf.get_object_mut(first).unwrap().as_stream_mut().unwrap();
+    let columns = stream.content.len() * 8 / bits;
+    let mut encoded = vec![0u8; stream.content.len()];
+    let mut last = 0u16;
+    let mut value = 0u16;
+    for n in 0..stream.content.len() * 8 {
+        value = (value << 1) | u16::from((stream.content[n / 8] >> (7 - n % 8)) & 1);
+        if (n + 1) % bits == 0 {
+            let delta = value.wrapping_sub(last);
+            for k in 0..bits {
+                encoded[(n - k) / 8] |= (((delta >> k) & 1) as u8) << (7 - (n - k) % 8);
+            }
+            last = value;
+            value = 0;
+        }
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&encoded).unwrap();
+    *stream = Stream::new(
+        dictionary! {"Filter"=>"FlateDecode","DecodeParms"=>dictionary!{"Predictor"=>2,"Columns"=>columns as i64,"BitsPerComponent"=>bits as i64}},
+        encoder.finish().unwrap(),
+    );
+    pdf
+}
+
 fn predicted_source(predictor: i64) -> lopdf::Document {
     use std::io::Write;
     let mut pdf = source();
@@ -813,8 +858,11 @@ fn predicted_source(predictor: i64) -> lopdf::Document {
 
 #[test]
 fn indirect_filters_and_predictors_preserve_merged_instructions() -> Test {
-    for predictor in [1, 2, 10, 11, 12, 13, 14, 15] {
-        let input = predicted_source(predictor);
+    for input in [1, 2, 10, 11, 12, 13, 14, 15]
+        .into_iter()
+        .map(predicted_source)
+        .chain([1, 2, 4, 8, 16].into_iter().map(tiff_source))
+    {
         for file in [false, true] {
             if file && !cfg!(feature = "flpdf") {
                 continue;

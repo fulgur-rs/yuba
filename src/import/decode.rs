@@ -95,28 +95,42 @@ fn unfilter(
     if predictor == 1 {
         return Ok(());
     }
-    if !matches!(predictor, 2 | 10..=15) || number(b"BitsPerComponent", 8)? != 8 {
+    let bits = number(b"BitsPerComponent", 8)?;
+    if !matches!(predictor, 2 | 10..=15) || !matches!(bits, 1 | 2 | 4 | 8 | 16) {
         return Err(invalid("unsupported predictor in segmented content"));
     }
     let colors = number(b"Colors", 1)?;
-    let row = number(b"Columns", 1)?
+    let samples = number(b"Columns", 1)?
         .checked_mul(colors)
         .filter(|&v| v != 0)
         .ok_or_else(|| invalid("invalid predictor dimensions"))?;
-    let png = predictor != 2;
-    let stride = row
-        .checked_add(usize::from(png))
-        .ok_or_else(|| invalid("predictor row overflow"))?;
+    let row = samples
+        .checked_mul(bits)
+        .ok_or_else(|| invalid("predictor row overflow"))?
+        .div_ceil(8);
     let data = &mut bytes[start..];
+    if predictor == 2 {
+        if !data.len().is_multiple_of(row) {
+            return Err(invalid("incomplete predictor row"));
+        }
+        for line in data.chunks_exact_mut(row) {
+            tiff(line, samples, colors, bits);
+        }
+        return Ok(());
+    }
+    // PNG predicts bytes, rounding both the pixel and the row separately.
+    // colors <= samples, whose bit count was checked above.
+    let pixel = (colors * bits).div_ceil(8);
+    let stride = row + 1;
     if !data.len().is_multiple_of(stride) {
         return Err(invalid("incomplete predictor row"));
     }
     let mut dst = 0;
     for pos in (0..data.len()).step_by(stride) {
-        let method = if png { data[pos] } else { 1 };
-        let src = pos + usize::from(png);
+        let method = data[pos];
+        let src = pos + 1;
         for x in 0..row {
-            let left = if x >= colors { data[dst - colors] } else { 0 };
+            let left = if x >= pixel { data[dst - pixel] } else { 0 };
             let up = if dst >= row { data[dst - row] } else { 0 };
             let prediction = match method {
                 0 => 0,
@@ -124,8 +138,8 @@ fn unfilter(
                 2 => up,
                 3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
                 4 => {
-                    let corner = if dst >= row && x >= colors {
-                        data[dst - row - colors]
+                    let corner = if dst >= row && x >= pixel {
+                        data[dst - row - pixel]
                     } else {
                         0
                     };
@@ -139,6 +153,40 @@ fn unfilter(
     }
     bytes.truncate(start + dst);
     Ok(())
+}
+
+// TIFF differences are per component. Each row starts with a literal
+// pixel. Samples are MSB-first, and padding is outside the sample count.
+fn tiff(line: &mut [u8], samples: usize, colors: usize, bits: usize) {
+    match bits {
+        8 => {
+            for i in colors..samples {
+                line[i] = line[i].wrapping_add(line[i - colors]);
+            }
+        }
+        16 => {
+            let words = line.as_chunks_mut::<2>().0;
+            for i in colors..samples {
+                let delta = u16::from_be_bytes(words[i]);
+                let left = u16::from_be_bytes(words[i - colors]);
+                words[i] = delta.wrapping_add(left).to_be_bytes();
+            }
+        }
+        _ => {
+            let mask = (1u8 << bits) - 1;
+            let position = |i: usize| {
+                let offset = i * bits;
+                (offset / 8, 8 - bits - offset % 8)
+            };
+            for i in colors..samples {
+                let (a, s) = position(i - colors);
+                let (b, t) = position(i);
+                let left = (line[a] >> s) & mask;
+                let value = ((line[b] >> t) & mask) + left;
+                line[b] = (line[b] & !(mask << t)) | ((value & mask) << t);
+            }
+        }
+    }
 }
 
 fn paeth(left: u8, up: u8, corner: u8) -> u8 {
@@ -236,5 +284,64 @@ mod tests {
         }
         params.set("BitsPerComponent", 16);
         assert!(unfilter(&pdf, Some(&params), &mut vec![0; 7], 0).is_err());
+    }
+
+    #[test]
+    fn tiff_reconstructs_components_without_changing_padding() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        // Three RGB pixels. Packed rows have all padding bits set.
+        for (bits, encoded, plain) in [
+            (1, &[239, 255][..], &[241, 255][..]),
+            (2, &[246, 117, 255], &[245, 9, 255]),
+            (4, &[255, 82, 27, 209, 127], &[255, 81, 0, 225, 127]),
+            (
+                16,
+                &[
+                    255, 255, 0, 255, 0, 5, 0, 2, 0, 1, 255, 251, 255, 253, 255, 1, 0, 7,
+                ],
+                &[
+                    255, 255, 0, 255, 0, 5, 0, 1, 1, 0, 0, 0, 255, 254, 0, 1, 0, 7,
+                ],
+            ),
+        ] {
+            let params =
+                dictionary! {"Predictor"=>2,"Columns"=>3,"Colors"=>3,"BitsPerComponent"=>bits};
+            let mut data = vec![77];
+            data.extend(encoded.repeat(2));
+            unfilter(&pdf, Some(&params), &mut data, 1).unwrap();
+            assert_eq!(data[0], 77);
+            assert_eq!(data[1..], plain.repeat(2), "bits={bits}");
+        }
+    }
+
+    #[test]
+    fn png_predicts_whole_bytes_with_rounded_pixel_stride() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        for (bits, row, pixel) in [(1, 2, 1), (2, 3, 1), (4, 5, 2), (16, 18, 6)] {
+            let params =
+                dictionary! {"Predictor"=>15,"Columns"=>3,"Colors"=>3,"BitsPerComponent"=>bits};
+            let mut data = vec![1];
+            data.extend(vec![1; row]);
+            data.push(2);
+            data.extend(vec![255; row]);
+            unfilter(&pdf, Some(&params), &mut data, 0).unwrap();
+            let expected: Vec<_> = (0..row).map(|x| (x / pixel) as u8).collect();
+            assert_eq!(
+                data[..row],
+                expected.iter().map(|v| v + 1).collect::<Vec<_>>()
+            );
+            assert_eq!(data[row..], expected);
+        }
+    }
+    #[test]
+    fn invalid_sample_widths_and_overflow_are_rejected() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        for (bits, columns) in [(0, 1), (3, 1), (12, 1), (32, 1), (16, i64::MAX)] {
+            let params = dictionary! {"Predictor"=>2,"Columns"=>columns,"BitsPerComponent"=>bits};
+            assert!(unfilter(&pdf, Some(&params), &mut Vec::new(), 0).is_err());
+        }
     }
 }

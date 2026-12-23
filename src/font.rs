@@ -218,8 +218,8 @@ struct GlyphString {
     unit: f64,
     origin_x: f64,
     fractional: u8,
-    next_x: f64,
-    y: f32,
+    next_position: f64,
+    cross_axis: f32,
 }
 
 impl GlyphString {
@@ -231,8 +231,8 @@ impl GlyphString {
             adjustments: Vec::new(),
             codes: [0; 256],
             len: 0,
-            next_x: 0.,
-            y: 0.,
+            next_position: 0.,
+            cross_axis: 0.,
         }
     }
     fn flush(&mut self, content: &mut pdf_writer::Content) {
@@ -255,6 +255,40 @@ impl GlyphString {
         self.fractional = 0;
     }
 
+    fn adjust(&mut self, content: &mut pdf_writer::Content, position: f64) {
+        let amount = ((self.next_position - position) / self.unit) as f32;
+        let adjusted = self.next_position - f64::from(amount) * self.unit;
+        if amount.abs() <= 32767. && (adjusted - position).abs() <= TOLERANCE {
+            self.adjustments.push((self.len, amount));
+            self.next_position = adjusted;
+        } else {
+            self.flush(content);
+        }
+    }
+
+    fn push_vertical(
+        &mut self,
+        content: &mut pdf_writer::Content,
+        x: f32,
+        y: f32,
+        code: [u8; 2],
+        advance: Option<f64>,
+    ) {
+        if self.len != 0 {
+            if self.cross_axis != x {
+                self.flush(content);
+            } else if (self.next_position - f64::from(y)).abs() > TOLERANCE {
+                self.adjust(content, f64::from(y));
+            }
+        }
+        if self.len == 0 {
+            content.set_text_matrix([1., 0., 0., 1., x, y]);
+            self.next_position = f64::from(y);
+            self.cross_axis = x;
+        }
+        self.append(content, code, advance);
+    }
+
     fn push(
         &mut self,
         content: &mut pdf_writer::Content,
@@ -264,27 +298,20 @@ impl GlyphString {
     ) {
         let x = f64::from(g.x);
         let mut relative_x = None;
-        if self.len != 0 && self.y != g.y {
+        if self.len != 0 && self.cross_axis != g.y {
             // Identity-H cannot move vertically with TJ. Td moves the line
             // matrix, ignoring the preceding glyph's horizontal advance.
-            let dy = g.y - self.y;
+            let dy = g.y - self.cross_axis;
             let vertical = self.len == 2
                 && self.origin_x == x
-                && f64::from(self.y) + f64::from(dy) == f64::from(g.y);
+                && f64::from(self.cross_axis) + f64::from(dy) == f64::from(g.y);
             self.flush(content);
             if vertical {
                 content.next_line(0., dy);
                 relative_x = Some(x);
             }
-        } else if self.len != 0 && (self.next_x - x).abs() > TOLERANCE {
-            let amount = ((self.next_x - x) / self.unit) as f32;
-            let adjusted = self.next_x - f64::from(amount) * self.unit;
-            if amount.abs() <= 32767. && (adjusted - x).abs() <= TOLERANCE {
-                self.adjustments.push((self.len, amount));
-                self.next_x = adjusted;
-            } else {
-                self.flush(content);
-            }
+        } else if self.len != 0 && (self.next_position - x).abs() > TOLERANCE {
+            self.adjust(content, x);
         } else if self.fractional >= 12 {
             // Some interpreters round each fractional advance internally.
             // Periodically restore the pen from the line matrix, independent
@@ -302,16 +329,20 @@ impl GlyphString {
                 content.set_text_matrix([1., 0., 0., 1., g.x, g.y]);
             }
             self.origin_x = relative_x.unwrap_or(x);
-            self.next_x = self.origin_x;
-            self.y = g.y;
+            self.next_position = self.origin_x;
+            self.cross_axis = g.y;
         }
+        self.append(content, code, advance);
+    }
+
+    fn append(&mut self, content: &mut pdf_writer::Content, code: [u8; 2], advance: Option<f64>) {
         self.codes[self.len..self.len + 2].copy_from_slice(&code);
         self.len += 2;
         if let Some(dx) = advance
             && self.len < self.codes.len()
         {
             // Accumulate from the actual PDF position, including rounded TJ.
-            self.next_x += dx;
+            self.next_position += dx;
             self.fractional += u8::from(f64::from(dx as f32) != dx);
         } else {
             self.flush(content);
@@ -327,6 +358,7 @@ pub(crate) struct Font {
     count: u16,
     pub key: String,
     reference: Option<Ref>,
+    vertical: Option<Ref>,
     encoding: Encoding,
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
@@ -454,6 +486,7 @@ impl<W: Write> Document<W> {
             count,
             key: format!("F{number}"),
             reference: None,
+            vertical: None,
             notdef: None,
             text: BTreeMap::new(),
         });
@@ -594,7 +627,7 @@ impl<W: Write> Page<'_, W> {
     }
 
     /// Combine adjacent glyphs and use relative positioning (default).
-    /// Horizontal differences up to 0.005 pt from the PDF pen are ignored.
+    /// Differences along the writing axis up to 0.005 pt from the PDF pen are ignored.
     /// Disable this when using raw PDF character spacing or horizontal text
     /// scaling so each glyph keeps its absolute baseline position.
     pub fn batch_glyphs(&mut self, enabled: bool) {
@@ -633,7 +666,14 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.draw_run(id, size, glyphs.into_iter().map(|g| (None, g)), None, None)
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|g| (None, g)),
+            None,
+            None,
+            false,
+        )
     }
 
     /// Draw positioned glyphs in visual order with one logical replacement
@@ -655,6 +695,7 @@ impl<W: Write> Page<'_, W> {
             glyphs.into_iter().map(|g| (None, g)),
             Some(actual_text),
             None,
+            false,
         )
     }
 
@@ -678,6 +719,25 @@ impl<W: Write> Page<'_, W> {
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
             None,
+            false,
+        )
+    }
+
+    /// Draw upright vertical clusters with the same absolute outline origins
+    /// as [Self::draw_clustered_glyphs]. The PDF uses vertical writing mode.
+    pub fn draw_vertical_clustered_glyphs<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
+    ) -> Result<()> {
+        self.draw_run(
+            id,
+            size,
+            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
+            None,
+            None,
+            true,
         )
     }
 
@@ -700,6 +760,7 @@ impl<W: Write> Page<'_, W> {
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
             Some(RunMode::Stroke(stroke, fill)),
+            false,
         )
     }
 
@@ -717,6 +778,7 @@ impl<W: Write> Page<'_, W> {
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
             Some(RunMode::Invisible),
+            false,
         )
     }
 
@@ -727,6 +789,7 @@ impl<W: Write> Page<'_, W> {
         glyphs: impl Iterator<Item = (Option<usize>, Glyph<'t>)>,
         actual_text: Option<&str>,
         mode: Option<RunMode<'_>>,
+        vertical: bool,
     ) -> Result<()> {
         let mut glyphs = glyphs.peekable();
         let font = self
@@ -749,10 +812,27 @@ impl<W: Write> Page<'_, W> {
         if bitmap && mode.is_some() {
             return Err(invalid("bitmap fonts require filled text"));
         }
+        let vertical = vertical && !bitmap;
+        if vertical && !(2. * size).is_finite() {
+            return Err(invalid("vertical spacing overflow"));
+        }
+        let mut vertical_key = None;
         if !bitmap {
-            self.drawing
-                .fonts
-                .insert(id, font.resource(&mut self.doc.writer)?);
+            let resource = if vertical {
+                let r = match font.vertical {
+                    Some(r) => r,
+                    None => {
+                        let r = self.doc.writer.reserve()?;
+                        font.vertical = Some(r);
+                        r
+                    }
+                };
+                vertical_key = Some(format!("V{}", r.get()));
+                r
+            } else {
+                font.resource(&mut self.doc.writer)?
+            };
+            self.drawing.fonts.insert((id, vertical), resource);
         }
         if let Some(text) = actual_text {
             self.drawing
@@ -764,12 +844,13 @@ impl<W: Write> Page<'_, W> {
         let batch = font
             .advances
             .filter(|_| !bitmap && !layered && self.drawing.batch_glyphs);
-        let mut column = (batch.is_some()
+        let mut column = (!vertical
+            && batch.is_some()
             && glyphs
                 .peek()
                 .is_some_and(|(_, next)| start.y != next.y && Column::aligned(start.x, next.x)))
         .then(Column::default);
-        let scoped = mode.is_some() || layered || column.is_some();
+        let scoped = vertical || mode.is_some() || layered || column.is_some();
         if scoped {
             self.drawing.content.save_state();
             if let Some(RunMode::Stroke(style, _)) = mode {
@@ -781,9 +862,16 @@ impl<W: Write> Page<'_, W> {
             self.drawing.content.begin_text();
         }
         if !bitmap && !layered {
-            self.drawing
-                .content
-                .set_font(Name(font.key.as_bytes()), size);
+            self.drawing.content.set_font(
+                Name(vertical_key.as_deref().unwrap_or(&font.key).as_bytes()),
+                size,
+            );
+        }
+        // A positive one-em W2 gives extractors the span from the top of
+        // the glyph to its baseline. Tc makes the net movement one em down,
+        // keeping a whole column in a single string without per-glyph TJ.
+        if vertical && in_text {
+            self.drawing.content.set_char_spacing(-2. * size);
         }
         let mut active_bank = None;
         use pdf_writer::types::TextRenderingMode;
@@ -837,7 +925,10 @@ impl<W: Write> Page<'_, W> {
             // Type 3 assigns a regular named code even to source ID zero.
             if checked && g.id == 0 && !bitmap {
                 font.notdef.get_or_insert_with(|| crate::validation::Site {
-                    id: font.reference.expect("registered outline font"),
+                    id: font
+                        .reference
+                        .or(font.vertical)
+                        .expect("registered outline font"),
                     source,
                 });
             }
@@ -877,9 +968,13 @@ impl<W: Write> Page<'_, W> {
                     .actual_text(pdf_writer::TextStr(g.text));
             }
             if !in_text {
-                content
-                    .begin_text()
-                    .set_font(Name(font.key.as_bytes()), size);
+                content.begin_text().set_font(
+                    Name(vertical_key.as_deref().unwrap_or(&font.key).as_bytes()),
+                    size,
+                );
+                if vertical {
+                    content.set_char_spacing(-2. * size);
+                }
                 in_text = true;
             }
             if artwork.is_some() {
@@ -889,7 +984,18 @@ impl<W: Write> Page<'_, W> {
                 content.set_text_rendering_mode(text_mode);
                 set_mode = false;
             }
-            if let Some(column) = &mut column {
+            if vertical {
+                let keep =
+                    !layered && !close_mark && glyphs.peek().is_some() && self.drawing.batch_glyphs;
+                // W2 offsets are relative to the horizontal outline origin.
+                let x = g.x + 0.5 * size;
+                let y = g.y + 0.88 * size;
+                if !x.is_finite() || !y.is_finite() {
+                    self.doc.writer.invalidate();
+                    return Err(invalid("vertical text origin overflow"));
+                }
+                pending.push_vertical(content, x, y, code, keep.then_some(-f64::from(size)));
+            } else if let Some(column) = &mut column {
                 column.push(content, g, code);
             } else if let Some(metrics) = batch {
                 let advance = if close_mark || glyphs.peek().is_none() {
@@ -940,7 +1046,7 @@ impl Font {
     }
     pub(crate) fn object_for_code(&self, code: u16) -> Option<Ref> {
         match &self.encoding {
-            Encoding::Outline(_) => self.reference,
+            Encoding::Outline(_) => self.reference.or(self.vertical),
             Encoding::Bitmap { banks, .. } => bitmap::bank_ref(banks, code),
         }
     }
@@ -959,7 +1065,7 @@ impl Font {
             Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
             Encoding::Outline(map) => map,
         };
-        let Some(root) = self.reference else {
+        let Some(root) = self.reference.or(self.vertical) else {
             return Ok(());
         };
         let axes: Vec<_> = self
@@ -1018,13 +1124,20 @@ impl Font {
             ordering: Str(b"Identity"),
             supplement: 0,
         };
-        w.object(root, |c| {
-            c.type0_font(root)
-                .base_font(name)
-                .encoding_predefined(Name(b"Identity-H"))
-                .descendant_font(cid)
-                .to_unicode(unicode);
-        })?;
+        for (resource, encoding) in [
+            (self.reference, b"Identity-H"),
+            (self.vertical, b"Identity-V"),
+        ] {
+            if let Some(resource) = resource {
+                w.object(resource, |c| {
+                    c.type0_font(resource)
+                        .base_font(name)
+                        .encoding_predefined(Name(encoding))
+                        .descendant_font(cid)
+                        .to_unicode(unicode);
+                })?;
+            }
+        }
         w.object(cid, |c| {
             let mut f = c.cid_font(cid);
             f.subtype(if cff.is_some() {
@@ -1037,6 +1150,15 @@ impl Font {
             .font_descriptor(descriptor);
             if cff.is_none() {
                 f.cid_to_gid_map_predefined(Name(b"Identity"));
+            }
+            if self.vertical.is_some() {
+                f.insert(Name(b"W2")).array().items([
+                    0,
+                    i32::from(map.num_gids()) - 1,
+                    1000,
+                    500,
+                    880,
+                ]);
             }
             f.widths().consecutive(
                 0,

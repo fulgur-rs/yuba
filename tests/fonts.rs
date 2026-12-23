@@ -684,3 +684,51 @@ fn raw_text_spacing_can_use_per_glyph_matrices() -> std::io::Result<()> {
     assert_eq!(s.matches(" 80 Tm").count(), 1);
     Ok(())
 }
+
+#[path = "common/test_font.rs"]
+#[allow(dead_code)]
+mod test_font;
+
+#[test]
+fn vertical_columns_batch_cids_and_share_the_horizontal_subset() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(200., 500.)?;
+    let glyph = |x, y| Glyph {
+        id: 1,
+        x,
+        y,
+        text: "一",
+    };
+    page.draw_vertical_clustered_glyphs(
+        id,
+        10.,
+        (0..40).map(|i| (i, glyph(100., 470. - 10. * i as f32))),
+    )?;
+    page.draw_vertical_clustered_glyphs(
+        id,
+        10.,
+        [
+            (0, glyph(60., 470.)),
+            (1, glyph(60., 458.)),
+            (2, glyph(60., 448.)),
+        ],
+    )?;
+    page.draw_glyphs(id, 10., &[glyph(20., 15.)])?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    for item in [
+        "/Identity-H",
+        "/Identity-V",
+        "/FontFile2",
+        "/Subtype /CIDFontType2",
+    ] {
+        assert_eq!(pdf.matches(item).count(), 1, "{item}");
+    }
+    assert_eq!(pdf.matches(" Tm").count(), 3);
+    assert_eq!(pdf.matches(" Tj").count(), 2);
+    assert_eq!(pdf.matches(" TJ").count(), 1);
+    assert!(pdf.contains(" 200 "));
+    Ok(())
+}

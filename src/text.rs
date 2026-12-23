@@ -55,8 +55,16 @@ impl<W: Write> Page<'_, W> {
         if text.is_empty() {
             return Ok(origin);
         }
+        let vertical = matches!(
+            options.direction,
+            Some(Direction::TopToBottom | Direction::BottomToTop)
+        );
         let run = ShapedRun::new(registered, size, origin, text, options)?;
-        self.draw_clustered_glyphs(font, size, run.glyphs(origin, text))?;
+        if vertical {
+            self.draw_vertical_clustered_glyphs(font, size, run.glyphs(origin, text))?;
+        } else {
+            self.draw_clustered_glyphs(font, size, run.glyphs(origin, text))?;
+        }
         Ok(run.end)
     }
 }

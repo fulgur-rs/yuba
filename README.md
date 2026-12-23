@@ -131,6 +131,8 @@ Yuba batches horizontal glyphs from static outline fonts when they share a basel
 
 Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
 
+Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs share the same subset and Unicode mapping. For already positioned vertical columns, use `Page::draw_vertical_clustered_glyphs` with absolute outline origins. Adjacent glyphs share one string, with positioning adjustments where needed. Viewer selection and whitespace handling vary. In particular, Chromium can still choose the selection endpoint by the horizontal position within the last glyph.
+
 The [vertical and horizontal text example](examples/text.rs) takes a Japanese font path.
 
 ```sh
@@ -538,7 +540,7 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-External tests for Japanese text require NotoSansCJK-Regular.ttc, pdftotext, pdfinfo and qpdf. Set `YUBA_TEST_FONT` to override the font path. CMYK tests use Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK`. Multilingual tests use Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`). Pixel comparisons for transparency, gradients and tiles require pdftoppm and Ghostscript. Spot tint tests use Ghostscript's tiffsep and ImageMagick. Verification also uses flpdf. See [benchmark setup and results](docs/performance.md).
+External tests for Japanese text require NotoSansCJK-Regular.ttc, pdftotext, pdfinfo and qpdf. Set `YUBA_TEST_FONT` to override the font path. Set `YUBA_MUPDF_PYTHON` to a Python executable with PyMuPDF installed to also check word search and selection across Japanese columns. CMYK tests use Ghostscript's `default_cmyk.icc` or the profile specified by `YUBA_TEST_CMYK`. Multilingual tests use Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`). Pixel comparisons for transparency, gradients and tiles require pdftoppm and Ghostscript. Spot tint tests use Ghostscript's tiffsep and ImageMagick. Verification also uses flpdf. See [benchmark setup and results](docs/performance.md).
 
 ## License
 

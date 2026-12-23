@@ -5,7 +5,7 @@ use crate::{
     paint::{self, Color, FillRule, samples},
     writer::invalid,
 };
-use pdf_writer::{Name, types::FunctionShadingType};
+use pdf_writer::{Name, Ref, types::FunctionShadingType};
 pub use spread::GradientSpread;
 use std::io::{Result, Write};
 
@@ -21,8 +21,21 @@ pub enum Gradient {
     Sweep([f32; 3]),
 }
 
+/// Document-local shading reference. Remains usable after cache eviction.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct GradientId([u8; 32]);
+pub struct GradientId {
+    owner: u64,
+    id: Ref,
+    center: Option<[u32; 2]>,
+}
+impl GradientId {
+    pub(crate) fn resolve(self, doc: &Document<impl Write>) -> Result<(Ref, Option<[f32; 2]>)> {
+        if self.owner != doc.serial {
+            return Err(invalid("unregistered gradient"));
+        }
+        Ok((self.id, self.center.map(|p| p.map(f32::from_bits))))
+    }
+}
 
 // Keep just the last color function in each color space. In particular,
 // an interleaved grayscale opacity ramp does not displace its RGB ramp.
@@ -39,18 +52,28 @@ impl Functions {
     }
 }
 
-pub(crate) struct Shading {
-    pub(crate) id: pdf_writer::Ref,
-    pub(crate) center: Option<[f32; 2]>,
-    // Keep one placement per shading, even for a long series of unique transforms.
-    pub(crate) last_pattern: Option<(crate::geom::Transform, pdf_writer::Ref)>,
-}
-
 fn components(color: Color) -> impl Iterator<Item = f32> {
     let (values, n) = samples(color);
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)
 }
 impl<W: Write> Document<W> {
+    /// Limit each deduplication index for gradients, gradient placements
+    /// and transparency states. When full, the next distinct entry starts a
+    /// fresh batch. Use None for document-wide reuse (default) or Some(0)
+    /// for no indexing. A fixed last color function per color space remains.
+    pub fn set_paint_cache_limit(&mut self, limit: Option<usize>) {
+        self.gradients.set_limit(limit);
+        self.gradient_patterns.set_limit(limit);
+        self.states.set_limit(limit);
+    }
+    /// Release paint indexes and recent functions without invalidating
+    /// existing gradients, groups or patterns. Image caching is independent.
+    pub fn clear_paint_cache(&mut self) {
+        self.gradients.clear();
+        self.gradient_patterns.clear();
+        self.states.clear();
+        self.gradient_functions = Default::default();
+    }
     /// Register a gradient with nondecreasing stops from 0 to 1.
     /// Repeated interior offsets make a hard edge between the first
     /// and last colors at that offset. Each endpoint must occur once.
@@ -126,8 +149,14 @@ impl<W: Write> Document<W> {
         periods: Option<spread::Periods>,
     ) -> Result<GradientId> {
         let (key, function_key, coords, count) = shading_key(&shape, stops, periods.as_ref())?;
-        if self.gradients.contains_key(&key) {
-            return Ok(key);
+        let center = match shape {
+            Gradient::Sweep([x, y, _]) => Some([x.to_bits(), y.to_bits()]),
+            _ => None,
+        };
+        let owner = self.serial;
+        let handle = |id| GradientId { owner, id, center };
+        if let Some(&id) = self.gradients.get(&key) {
+            return Ok(handle(id));
         }
         let colors = self.colors;
         let local = periods.as_ref().and_then(|p| p.local);
@@ -136,7 +165,7 @@ impl<W: Write> Document<W> {
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
-            Gradient::Sweep([x, y, start]) => {
+            Gradient::Sweep([_, _, start]) => {
                 let mesh_bytes = sweep_mesh(start, stops);
                 let data = self.writer.stream_data(&mesh_bytes)?;
                 let id = self.reserve()?;
@@ -154,20 +183,10 @@ impl<W: Write> Document<W> {
                         );
                     colors.write(mesh.color_space(), count);
                 })?;
-                self.gradients.insert(
-                    key,
-                    Shading {
-                        id,
-                        center: Some([x, y]),
-                        last_pattern: None,
-                    },
-                );
-                return Ok(key);
+                self.gradients.insert(key, id);
+                self.colors_locked = true;
+                return Ok(handle(id));
             }
-        };
-        let center = match shape {
-            Gradient::Sweep([x, y, _]) => Some([x, y]),
-            _ => None,
         };
         let domain = if let Some((_, k)) = local {
             Some([if k > 0. { -1. } else { 0. }, 1., -1., 1.])
@@ -238,15 +257,9 @@ impl<W: Write> Document<W> {
             }
             colors.write(shading.color_space(), count);
         })?;
-        self.gradients.insert(
-            key,
-            Shading {
-                id,
-                center,
-                last_pattern: None,
-            },
-        );
-        Ok(key)
+        self.gradients.insert(key, id);
+        self.colors_locked = true;
+        Ok(handle(id))
     }
 }
 
@@ -292,14 +305,9 @@ impl<W: Write> Page<'_, W> {
         path: &Path,
         rule: FillRule,
     ) -> Result<()> {
-        let shading = self
-            .doc
-            .gradients
-            .get(&gradient)
-            .ok_or_else(|| invalid("unregistered gradient"))?;
-        let id = shading.id;
+        let (id, center) = gradient.resolve(self.doc)?;
         let mut matrix = None;
-        if let Some([x, y]) = shading.center {
+        if let Some([x, y]) = center {
             let bounds = path.bounds();
             let dx = (bounds.left() - x).abs().max((bounds.right() - x).abs());
             let dy = (bounds.top() - y).abs().max((bounds.bottom() - y).abs());
@@ -376,7 +384,7 @@ fn shading_key<'a>(
     shape: &'a Gradient,
     stops: &[(f32, Color)],
     periods: Option<&spread::Periods>,
-) -> Result<(GradientId, blake3::Hash, &'a [f32], usize)> {
+) -> Result<(blake3::Hash, blake3::Hash, &'a [f32], usize)> {
     let coords: &[f32] = match shape {
         Gradient::Linear(v) if v[..2] != v[2..] => v,
         Gradient::Radial(v)
@@ -438,7 +446,7 @@ fn shading_key<'a>(
             hash.update(&n.to_le_bytes());
         }
     }
-    Ok((GradientId(hash.finalize().into()), function, coords, count))
+    Ok((hash.finalize(), function, coords, count))
 }
 pub(crate) fn check_gradient(
     shape: Gradient,

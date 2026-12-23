@@ -34,22 +34,20 @@ pub struct ImageId {
 pub(crate) struct Images {
     owner: u64,
     pub count: usize,
-    pub index: hashbrown::HashMap<blake3::Hash, Ref, std::hash::RandomState>,
+    pub index: crate::cache::Index<blake3::Hash, Ref>,
     last_png: Option<(blake3::Hash, ImageId)>,
-    limit: Option<usize>,
 }
 impl Images {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            owner: crate::handle_serial()?,
+    pub fn new(owner: u64) -> Self {
+        Self {
+            owner,
             count: 0,
             index: Default::default(),
             last_png: None,
-            limit: None,
-        })
+        }
     }
     fn hasher(&self) -> Option<blake3::Hasher> {
-        (self.limit != Some(0)).then(blake3::Hasher::new)
+        self.index.enabled().then(blake3::Hasher::new)
     }
     fn lookup(&self, key: Option<blake3::Hash>) -> Option<ImageId> {
         Some(ImageId {
@@ -58,12 +56,10 @@ impl Images {
         })
     }
     fn record(&mut self, key: Option<blake3::Hash>, reference: Ref) -> ImageId {
-        if let Some(key) = key {
-            if self.limit == Some(self.index.len()) {
-                self.index.clear();
-                self.last_png = None;
-            }
-            self.index.insert(key, reference);
+        if let Some(key) = key
+            && self.index.insert(key, reference)
+        {
+            self.last_png = None;
         }
         self.count += 1;
         ImageId {
@@ -450,7 +446,7 @@ impl<W: Write> Document<W> {
     /// Release the image deduplication index. Existing [ImageId]s still
     /// draw their original objects, but re-registering data creates a new one.
     pub fn clear_image_cache(&mut self) {
-        self.images.index = Default::default();
+        self.images.index.clear();
         self.images.last_png = None;
     }
 
@@ -460,10 +456,9 @@ impl<W: Write> Document<W> {
     /// hashing and indexing. Existing handles remain usable in all modes.
     /// Lowering the limit below the current entry count releases the table.
     pub fn set_image_cache_limit(&mut self, limit: Option<usize>) {
-        if limit.is_some_and(|n| n < self.images.index.len()) {
-            self.clear_image_cache();
+        if self.images.index.set_limit(limit) {
+            self.images.last_png = None;
         }
-        self.images.limit = limit;
     }
 
     fn image_space(

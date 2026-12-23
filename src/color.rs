@@ -308,7 +308,7 @@ impl<W: Write> Document<W> {
     }
 
     fn check_color_defaults(&self) -> Result<()> {
-        if self.colors_locked || self.images.count != 0 || !self.gradients.is_empty() {
+        if self.colors_locked || self.images.count != 0 {
             return Err(invalid(
                 "set color defaults before drawing or registering paint resources",
             ));

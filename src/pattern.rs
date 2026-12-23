@@ -101,20 +101,21 @@ impl<W: Write> Page<'_, W> {
         gradient: crate::GradientId,
         transform: Transform,
     ) -> Result<Pattern> {
-        let shading = self
-            .doc
-            .gradients
-            .get(&gradient)
-            .ok_or_else(|| invalid("unregistered gradient"))?;
-        let transform = match shading.center {
+        let (shading_id, center) = gradient.resolve(self.doc)?;
+        let transform = match center {
             Some([x, y]) => transform.pre_translate(x, y),
             None => transform,
         };
         validate_matrix(transform)?;
-        let id = if let Some((_, id)) = shading.last_pattern.filter(|(t, _)| *t == transform) {
+        let id = if let Some((_, id)) = self
+            .doc
+            .gradient_patterns
+            .get(&shading_id)
+            .copied()
+            .filter(|(t, _)| *t == transform)
+        {
             id
         } else {
-            let shading_id = shading.id;
             let id = self.doc.reserve()?;
             self.doc.object(id, |chunk| {
                 chunk
@@ -123,10 +124,8 @@ impl<W: Write> Page<'_, W> {
                     .matrix(paint::matrix(transform));
             })?;
             self.doc
-                .gradients
-                .get_mut(&gradient)
-                .expect("registered shading")
-                .last_pattern = Some((transform, id));
+                .gradient_patterns
+                .insert(shading_id, (transform, id));
             id
         };
         Ok(Pattern {

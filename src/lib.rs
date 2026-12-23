@@ -1,5 +1,6 @@
 //! Streaming PDF generation for non-seekable output.
 mod attachment;
+mod cache;
 mod name_tree;
 mod navigation;
 mod outline;
@@ -169,6 +170,14 @@ pub struct DocumentStats {
     pub cached_images: usize,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,
+    /// Indexed gradient definitions, excluding patterns.
+    pub cached_gradients: usize,
+    /// Gradients with a cached placement transform.
+    pub cached_gradient_patterns: usize,
+    /// Indexed transparency states, including masks.
+    pub cached_graphics_states: usize,
+    /// Combined heap storage of the three paint indexes.
+    pub paint_index_bytes: usize,
     /// Distinct glyphs per active face, excluding the implicit .notdef.
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
@@ -224,8 +233,10 @@ pub struct Document<W: Write> {
     #[cfg(feature = "svg")]
     svg_glyph_renderer: Option<svg::GlyphRenderer>,
     owner: std::sync::Arc<()>,
-    states: std::collections::HashMap<transparency::StateKey, Ref>,
-    gradients: std::collections::HashMap<GradientId, gradient::Shading>,
+    serial: u64,
+    states: cache::Index<transparency::StateKey, Ref>,
+    gradients: cache::Index<blake3::Hash, Ref>,
+    gradient_patterns: cache::Index<Ref, (geom::Transform, Ref)>,
     gradient_functions: gradient::Functions,
     images: image::Images,
 }
@@ -251,7 +262,7 @@ impl<W: Write> Document<W> {
     /// Choose the PDF version and whether the header marker must be ASCII.
     /// The caller is responsible for matching imported resources to this version.
     pub fn with_header(out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
-        let images = image::Images::new()?;
+        let serial = handle_serial()?;
         let mut writer = Writer::new(out, version, ascii_marker)?;
         let catalog = writer.reserve()?;
         Ok(Self {
@@ -292,7 +303,9 @@ impl<W: Write> Document<W> {
             states: Default::default(),
             gradients: Default::default(),
             gradient_functions: Default::default(),
-            images,
+            serial,
+            images: image::Images::new(serial),
+            gradient_patterns: Default::default(),
         })
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.
@@ -360,7 +373,13 @@ impl<W: Write> Document<W> {
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
             images: self.images.count,
             cached_images: self.images.index.len(),
-            image_index_bytes: self.images.index.allocation_size(),
+            image_index_bytes: self.images.index.bytes(),
+            cached_gradients: self.gradients.len(),
+            cached_gradient_patterns: self.gradient_patterns.len(),
+            cached_graphics_states: self.states.len(),
+            paint_index_bytes: self.gradients.bytes()
+                + self.gradient_patterns.bytes()
+                + self.states.bytes(),
             pending_tag_parent_bytes: self.tags.as_ref().map_or(0, |tree| tree.parent_bytes),
             pending_tag_pages: self
                 .tags

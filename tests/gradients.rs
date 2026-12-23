@@ -90,6 +90,7 @@ fn gradient_pixels() -> Result<(), Box<dyn std::error::Error>> {
         Gradient::Radial([100., 50., 0., 100., 50., 100.]),
         &[(0., Color::Gray(0)), (1., Color::Gray(255))],
     )?;
+    doc.clear_paint_cache();
     let mut p = doc.start_page(200., 200.)?;
     for (y, id) in [(100., linear), (0., radial)] {
         let path = PathBuilder::from_rect(Rect::from_xywh(0., y, 200., 100.).unwrap());
@@ -126,6 +127,7 @@ fn sweep_pdf() -> std::io::Result<Vec<u8>> {
             .is_err()
     );
     assert_eq!(doc.stats().objects, objects);
+    doc.clear_paint_cache();
     let mut page = doc.start_page(200., 200.)?;
     let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 200., 200.).unwrap());
     page.fill_gradient(sweep, &path, FillRule::NonZero)?;
@@ -691,5 +693,89 @@ fn shared_functions_distinguish_period_domain_angle_and_color_space() -> std::io
     let text = String::from_utf8_lossy(&pdf);
     assert_eq!(text.matches("/FunctionType 4").count(), 5);
     assert_eq!(text.matches("/ShadingType").count(), 12);
+    Ok(())
+}
+
+#[test]
+fn bounded_paint_indexes_preserve_handles_and_color_lock() -> std::io::Result<()> {
+    use yuba::{Transparency, geom::Transform};
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_paint_cache_limit(Some(2));
+    let colors = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let shape = Gradient::Sweep([10., 10., 0.]);
+    let sweep = doc.register_gradient(shape, &colors)?;
+    let mut other = Document::new(Vec::new())?;
+    let foreign = other.register_gradient(shape, &colors)?;
+    assert_ne!(sweep, foreign);
+    doc.clear_paint_cache();
+    assert!(doc.use_srgb().is_err());
+    assert_ne!(doc.register_gradient(shape, &colors)?, sweep);
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 20., 20.).unwrap());
+    for i in 1..=20 {
+        let mut p = doc.start_page(20., 20.)?;
+        let t = Transform::from_scale(i as f32, i as f32);
+        assert!(p.fill_gradient(foreign, &path, FillRule::EvenOdd).is_err());
+        assert!(p.gradient_pattern(foreign, t).is_err());
+        let g = p.register_gradient(Gradient::Linear([0., 0., i as f32, 0.]), &colors)?;
+        let pattern = p.gradient_pattern(g, t)?;
+        p.fill_pattern(&pattern, &path, FillRule::NonZero)?;
+        p.with_transparency(Transparency::opacity(i as f32 / 20.), |p| {
+            p.fill_gradient(sweep, &path, FillRule::EvenOdd)
+        })?;
+        p.finish()?;
+        let s = doc.stats();
+        assert!((1..=2).contains(&s.cached_gradients));
+        assert!((1..=2).contains(&s.cached_gradient_patterns));
+        assert!((1..=2).contains(&s.cached_graphics_states));
+        assert!(s.paint_index_bytes > 0);
+    }
+    doc.set_paint_cache_limit(Some(0));
+    assert_eq!(doc.stats().paint_index_bytes, 0);
+    let mut p = doc.start_page(20., 20.)?;
+    let pat = p.gradient_pattern(sweep, Transform::identity())?;
+    p.with_transparency(Transparency::opacity(0.5), |p| {
+        p.fill_pattern(&pat, &path, FillRule::EvenOdd)
+    })?;
+    p.register_gradient(shape, &colors)?;
+    p.finish()?;
+    assert_eq!(doc.stats().paint_index_bytes, 0);
+    let bytes = doc.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 21);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn full_pattern_index_updates_one_transform_without_evicting_others() -> std::io::Result<()> {
+    use yuba::geom::Transform;
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_paint_cache_limit(Some(2));
+    let colors = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let a = doc.register_gradient(Gradient::Linear([0., 0., 10., 0.]), &colors)?;
+    let b = doc.register_gradient(Gradient::Linear([0., 0., 20., 0.]), &colors)?;
+    let mut page = doc.start_page(100., 100.)?;
+    for (g, x) in [(a, 1.), (b, 2.), (a, 3.), (b, 2.)] {
+        let pattern = page.gradient_pattern(g, Transform::from_translate(x, 0.))?;
+        page.fill_pattern_rect(&pattern, Rect::from_xywh(0., 0., 10., 10.).unwrap())?;
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().cached_gradient_patterns, 2);
+    doc.clear_paint_cache();
+    assert_eq!(doc.stats().paint_index_bytes, 0);
+    let pdf = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches("/PatternType 2")
+            .count(),
+        3
+    );
     Ok(())
 }

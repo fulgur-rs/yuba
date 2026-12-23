@@ -125,13 +125,15 @@ With the default `text` feature, call `page.draw_text(font, 18., [40., 530.], "æ
 
 Pass shaped glyphs to `draw_glyphs` or `draw_glyphs_iter`. For consecutive glyphs with the same key, `draw_clustered_glyphs` assigns the first extraction string once. Use `draw_glyphs_with_actual_text` to provide text for a whole range. When a line spans pages, use `draw_glyph_outlines` on all but the page responsible for extraction to avoid duplicates. These APIs work with `default-features = false`.
 
-Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Position adjustments and `ActualText` boundaries split batches. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
+Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Yuba uses `TJ` to adjust spacing within a batch. Changes of baseline and `ActualText` boundaries start a new batch. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
 
 `stroke_clustered_glyphs` strokes extractable text. Pass `true` as the last argument to fill with the current color before stroking. To stroke first, call `stroke_glyph_outlines` followed by `draw_clustered_glyphs`. Only the fill contributes text for extraction.
 
 Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
 
 Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs share the same subset and Unicode mapping. For already positioned vertical columns, use `Page::draw_vertical_clustered_glyphs` with absolute outline origins. Adjacent glyphs share one string, with positioning adjustments where needed. Viewer selection and whitespace handling vary. In particular, Chromium can still choose the selection endpoint by the horizontal position within the last glyph.
+
+Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts support filled text in their existing Type 3 encoding.
 
 The [vertical and horizontal text example](examples/text.rs) takes a Japanese font path.
 

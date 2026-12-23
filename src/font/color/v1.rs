@@ -19,8 +19,8 @@ enum Step<'a> {
     FinishMask(u16, Transform, Option<Rect>),
     Discard(Paint<'a>, Transform),
     Resume,
-    Source(Composite, Paint<'a>, Transform),
-    Compose(Composite, Option<Rect>),
+    Source(Composite, Paint<'a>, Transform, usize),
+    Compose(Composite, Option<Rect>, usize),
 }
 
 fn unsupported(message: &'static str) -> std::io::Error {
@@ -566,7 +566,7 @@ fn walk<'a>(
                 }
                 continue;
             }
-            Step::Source(mode, second, t) => {
+            Step::Source(mode, second, t, start) => {
                 // The second operand only contributes within the first
                 // one's extent. Use the accumulated glyph bounds as a
                 // conservative rectangle, including transformed outlines.
@@ -584,14 +584,26 @@ fn walk<'a>(
                 } else {
                     mode
                 };
-                stack.push(Step::Compose(mode, clip));
+                stack.push(Step::Compose(mode, clip, start));
                 stack.push(Step::Visit(second, t));
-                if !matches!(mode, Composite::Blend(_)) && clip.is_none() {
+                if !matches!(mode, Composite::Blend(_) | Composite::Arithmetic { .. })
+                    && clip.is_none()
+                {
                     clip = Some(bounds);
                 }
                 continue;
             }
-            Step::Compose(mode, previous) => {
+            Step::Compose(mode, previous, start) => {
+                // The alpha form is read twice (unassociation and masking).
+                // RGB reads each operand once, plus once for the opposite
+                // alpha in Xor. Charge repeated visits including any nested
+                // arithmetic before emitting a reusable composite.
+                if let Composite::Arithmetic { xor } = mode {
+                    left = (start - left)
+                        .checked_mul(if xor { 3 } else { 2 })
+                        .and_then(|extra| left.checked_sub(extra))
+                        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
+                }
                 clip = previous;
                 if discarded == 0 {
                     composite_depth -= 1;
@@ -687,7 +699,7 @@ fn walk<'a>(
                             composite_depth += 1;
                         }
                         send(Event::Backdrop(matches!(mode, Composite::Atop)))?;
-                        stack.push(Step::Source(mode, second, t));
+                        stack.push(Step::Source(mode, second, t, left));
                         stack.push(Step::Visit(first, t));
                     }
                 }

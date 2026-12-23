@@ -367,7 +367,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
     assert!(inspect(&good, vec![9]).is_err());
     inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])?;
     assert_eq!(
-        inspect(&layered(&composite(12)), vec![1])
+        inspect(&layered(&multicolor_atop()), vec![1])
             .unwrap_err()
             .kind(),
         Unsupported
@@ -383,7 +383,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
 
 #[test]
 fn unsupported_paint_does_not_hide_later_invalid_glyph() {
-    let error = yuba::check_colr_v1(&layered(&composite(12)), 0, 0, [1, 9], None).unwrap_err();
+    let error = yuba::check_colr_v1(&layered(&multicolor_atop()), 0, 0, [1, 9], None).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
@@ -658,7 +658,7 @@ fn composite(mode: u8) -> Vec<u8> {
 
 #[test]
 fn check_composite_branches_and_budget() -> Test {
-    use std::io::ErrorKind::{InvalidData, Unsupported};
+    use std::io::ErrorKind::InvalidData;
     let check = |paint: &[u8], limit| yuba::check_colr_v1(&layered(paint), 0, 0, [1], limit);
     for mode in (0..=10).chain(13..=27) {
         check(&composite(mode), Some(9))?;
@@ -667,7 +667,7 @@ fn check_composite_branches_and_budget() -> Test {
             InvalidData
         );
     }
-    assert_eq!(check(&composite(12), None).unwrap_err().kind(), Unsupported);
+
     assert_eq!(check(&composite(28), None).unwrap_err().kind(), InvalidData);
     for index in [3, 7] {
         let mut p = composite(0);
@@ -1191,12 +1191,16 @@ fn translated_mask_brush_draws_within_the_opposite_outline() -> Test {
     )
 }
 
-#[test]
-fn atop_rejects_multicolor_base_in_preflight_and_output() -> Test {
+fn multicolor_atop() -> Vec<u8> {
     let mut p = vec![32, 0, 0, 8, 9, 0, 0, 19];
     p.extend([10, 0, 0, 6, 0, 2, 2, 0, 1, 0x40, 0]);
     p.extend(composite(3));
-    let font = layered(&p);
+    p
+}
+
+#[test]
+fn atop_rejects_multicolor_base_in_preflight_and_output() -> Test {
+    let font = layered(&multicolor_atop());
     let err = yuba::check_colr_v1(&font, 0, 0, [1], None).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     let mut doc = Document::new(Vec::new())?;
@@ -1308,7 +1312,7 @@ fn atop_empty_base_skips_the_mask() -> Test {
 
 #[test]
 fn discarded_composites_still_validate_both_operands() -> Test {
-    use std::io::ErrorKind::{InvalidData, Unsupported};
+    use std::io::ErrorKind::InvalidData;
     let check = |paint: &[u8], limit| yuba::check_colr_v1(&layered(paint), 0, 0, [1], limit);
     for mode in [11, 12] {
         let mut p = composite(1); // Src keeps only the first operand.
@@ -1317,7 +1321,7 @@ fn discarded_composites_still_validate_both_operands() -> Test {
         check(&p, Some(12))?;
         assert_eq!(check(&p, Some(11)).unwrap_err().kind(), InvalidData);
         p[4] = 2;
-        assert_eq!(check(&p, None).unwrap_err().kind(), Unsupported);
+        check(&p, None)?;
         p[4] = 1;
         for offset in [3, 7] {
             let mut broken = p.clone();
@@ -1355,4 +1359,95 @@ fn discarded_composites_leave_only_source_pixels() -> Test {
         )?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn xor_and_plus_use_premultiplied_channels() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut ids = vec![];
+    for alpha in [64, 32, 16] {
+        for mode in [11, 12] {
+            let mut p = composite(mode);
+            p[17] = alpha;
+            p[36] = alpha;
+            ids.push(doc.register_font(layered(&p), 0, &[])?);
+        }
+    }
+    let mut page = doc.start_page(360., 100.)?;
+    for (i, id) in ids.into_iter().enumerate() {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: (i * 60) as f32,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(!String::from_utf8_lossy(&pdf).contains("/Subtype /Image"));
+    common::check_pixels(
+        pdf,
+        360,
+        100,
+        &[
+            (10, 50, [0, 0, 255]),
+            (25, 50, [255, 127, 127]),
+            (40, 50, [255, 0, 0]),
+            (85, 50, [255, 0, 255]),
+            (100, 50, [255, 0, 0]),
+            (145, 50, [191, 64, 127]),
+            (205, 50, [128, 0, 128]),
+            (265, 50, [207, 80, 128]),
+            (325, 50, [191, 64, 128]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn arithmetic_composite_charges_repeated_form_visits() -> Test {
+    for (mode, cost) in [(11, 20), (12, 16)] {
+        let font = layered(&chain(1, mode));
+        yuba::check_colr_v1(&font, 0, 0, [1], Some(cost))?;
+        let err = yuba::check_colr_v1(&font, 0, 0, [1], Some(cost - 1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let nested = layered(&chain(12, mode));
+        let err = yuba::check_colr_v1(&nested, 0, 0, [1], None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(nested, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert_eq!(
+            page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err().kind(),
+            err.kind()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn arithmetic_composites_keep_inherited_foreground() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut p = composite(12);
+    p[15..17].fill(255);
+    let id = doc.register_font(layered(&p), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.content().set_fill_rgb(0.5, 1., 0.);
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (10, 50, [128, 255, 0]),
+            (25, 50, [255, 255, 0]),
+            (40, 50, [255, 0, 0]),
+        ],
+        4,
+    )
 }

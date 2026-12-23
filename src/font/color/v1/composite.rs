@@ -1,4 +1,5 @@
 use super::*;
+mod arithmetic;
 use crate::{BlendMode, MaskType};
 use read_fonts::tables::colr::CompositeMode as Mode;
 
@@ -7,6 +8,7 @@ pub(super) enum Composite {
     Mask { swap: bool, invert: bool },
     Blend(BlendMode),
     Atop,
+    Arithmetic { xor: bool },
     Empty,
 }
 
@@ -47,6 +49,9 @@ impl Composite {
                 invert: matches!(mode, Mode::SrcOut | Mode::DestOut),
             },
             Mode::SrcAtop | Mode::DestAtop => Self::Atop,
+            Mode::Xor | Mode::Plus => Self::Arithmetic {
+                xor: mode == Mode::Xor,
+            },
             Mode::Screen => Self::Blend(BlendMode::Screen),
             Mode::Overlay => Self::Blend(BlendMode::Overlay),
             Mode::Darken => Self::Blend(BlendMode::Darken),
@@ -76,6 +81,7 @@ impl Composite {
     ) -> Result<()> {
         match self {
             Self::Empty => Ok(()),
+            Self::Arithmetic { xor } => arithmetic::draw(page, bounds, backdrop, source, xor),
             Self::Atop => page.with_transparency(
                 Transparency {
                     mask: Some((backdrop, MaskType::Alpha)),
@@ -90,32 +96,10 @@ impl Composite {
                     (backdrop, source)
                 };
                 let mask = if invert {
-                    // A white rectangle with black painted through the alpha
-                    // mask has luminosity 1 - alpha, including fractional edges.
-                    page.begin_group(bounds)?;
-                    let rect = |p: &mut Page<'_, _>, gray| {
-                        p.content()
-                            .set_fill_gray(gray)
-                            .rect(
-                                bounds.x1,
-                                bounds.y1,
-                                bounds.x2 - bounds.x1,
-                                bounds.y2 - bounds.y1,
-                            )
-                            .fill_nonzero();
-                    };
-                    rect(page, 1.);
-                    page.with_transparency(
-                        Transparency {
-                            mask: Some((mask, MaskType::Alpha)),
-                            ..Default::default()
-                        },
-                        |p| {
-                            rect(p, 0.);
-                            Ok(())
-                        },
-                    )?;
-                    (page.end_group(Default::default())?, MaskType::Luminosity)
+                    (
+                        arithmetic::inverse(page, bounds, mask, MaskType::Alpha)?,
+                        MaskType::Luminosity,
+                    )
                 } else {
                     (mask, MaskType::Alpha)
                 };

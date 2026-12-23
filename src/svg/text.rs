@@ -65,7 +65,17 @@ impl Fonts {
         node: &usvg::Text,
     ) -> Result<bool> {
         let mut direct = true;
-        for span in node.layouted().iter().filter(|s| s.visible) {
+        let visible = node.layouted().iter().filter(|s| {
+            s.visible
+                && (s
+                    .fill
+                    .as_ref()
+                    .is_some_and(|f| super::path::visible(f.paint()))
+                    || s.stroke
+                        .as_ref()
+                        .is_some_and(|s| super::path::visible(s.paint())))
+        });
+        for span in visible.clone() {
             direct &= span.stroke.is_none()
                 && span.underline.is_none()
                 && span.overline.is_none()
@@ -74,13 +84,13 @@ impl Fonts {
                     matches!(f.paint(), usvg::Paint::Color(_)) && f.opacity().get() == 1.
                 });
             for g in &span.positioned_glyphs {
+                if g.id.0 > u32::from(u16::MAX) {
+                    return Err(invalid("SVG glyph ID exceeds the PDF font range"));
+                }
                 direct &= !self.resolve(page, db, g.font)?.color;
             }
         }
-        for span in node.layouted().iter().filter(|s| s.visible) {
-            if span.fill.is_none() && span.stroke.is_none() {
-                continue;
-            }
+        for span in visible {
             let size = span.font_size.get();
             // A change in translation only needs another text matrix.
             // Keep the font and the linear part of the transform for the run.
@@ -117,7 +127,7 @@ impl Fonts {
                     let mut point = crate::geom::Point::from_xy(t.tx, t.ty);
                     inverse.map_point(&mut point);
                     Glyph {
-                        id: g.id.0,
+                        id: g.id.0 as u16, // checked before emitting text
                         x: point.x,
                         y: point.y,
                         text: &g.text,

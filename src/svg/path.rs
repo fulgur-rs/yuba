@@ -33,7 +33,7 @@ pub(super) fn draw(
     let stroke_first = path.paint_order() == PaintOrder::StrokeAndFill;
     for stroke in [stroke_first, !stroke_first] {
         if stroke {
-            if let Some(s) = path.stroke() {
+            if let Some(s) = path.stroke().filter(|s| visible(s.paint())) {
                 let dash = s.dasharray().unwrap_or_default().to_vec();
                 let period = dash.iter().sum::<f32>() * if dash.len() % 2 == 1 { 2. } else { 1. };
                 let style = Stroke {
@@ -69,7 +69,7 @@ pub(super) fn draw(
                     patterns,
                 )?;
             }
-        } else if let Some(f) = path.fill()
+        } else if let Some(f) = path.fill().filter(|f| visible(f.paint()))
             && path.data().bounds().to_non_zero_rect().is_some()
         {
             apply(page, path, f.paint(), f.opacity().get(), None, patterns)?;
@@ -80,6 +80,13 @@ pub(super) fn draw(
 fn color(c: usvg::Color) -> Color {
     Color::Rgb(c.red, c.green, c.blue)
 }
+// SVG 2 §14.2.3.2 leaves the background untouched when both circles
+// coincide. The other paint pass and clipping geometry remain independent.
+pub(super) fn visible(ink: &Paint) -> bool {
+    !matches!(ink, Paint::RadialGradient(g)
+        if g.fx() == g.cx() && g.fy() == g.cy() && g.fr().get() == g.r().get())
+}
+
 fn apply(
     page: &mut Page<'_, impl Write>,
     path: &usvg::Path,
@@ -116,7 +123,7 @@ fn apply(
         }
         Paint::LinearGradient(g) => (Gradient::Linear([g.x1(), g.y1(), g.x2(), g.y2()]), g),
         Paint::RadialGradient(g) => (
-            Gradient::Radial([g.fx(), g.fy(), 0., g.cx(), g.cy(), g.r().get()]),
+            Gradient::Radial([g.fx(), g.fy(), g.fr().get(), g.cx(), g.cy(), g.r().get()]),
             g,
         ),
         Paint::Pattern(p) => return draw(page, &patterns[&std::sync::Arc::as_ptr(p)]),

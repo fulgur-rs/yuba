@@ -118,8 +118,10 @@ fn japanese_svg_text() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     options.fontdb_mut().load_font_data(bytes);
     let input = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
- <g font-family="Noto Sans CJK JP" font-size="22" fill="navy"><text x="10" y="35">日本語</text>
- <text x="10" y="80" stroke="navy" stroke-width=".3">飛ぶ鶴</text></g></svg>"#;
+ <defs><radialGradient id="empty" fr="50%"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs>
+ <g font-family="Noto Sans CJK JP" font-size="22" fill="navy">
+ <text x="100" y="35" fill="url(#empty)">非表示</text><text x="10" y="35">日本語</text>
+ <text x="10" y="80" fill="url(#empty)" stroke="navy" stroke-width=".3">飛ぶ鶴</text></g></svg>"#;
     let tree = usvg::Tree::from_str(input, &options)?;
     let mut doc = Document::new(Vec::new())?;
     let mut page = doc.start_page(200., 100.)?;
@@ -259,5 +261,40 @@ fn embedded_png_is_upright_and_shared() -> Result<(), Box<dyn std::error::Error>
         40,
         &[(10, 4, [255, 0, 0]), (30, 35, [0, 0, 255])],
         3,
+    )
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn svg_radial_focal_radius_and_coincident_circles() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+        <defs>
+          <radialGradient id="g" fx="100%" fr="75%" spreadMethod="repeat">
+            <stop stop-color="red"/><stop offset="1" stop-color="blue"/>
+          </radialGradient>
+          <radialGradient id="empty" fr="50%" spreadMethod="reflect">
+            <stop stop-color="black"/><stop offset="1" stop-color="black"/>
+          </radialGradient>
+        </defs>
+        <rect width="160" height="100" fill="url(#g)"/>
+        <rect x="10" y="10" width="140" height="80" fill="url(#empty)" stroke="lime" stroke-width="6"/>
+        </svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(160., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 160., 100.), &Options::default())?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        160,
+        100,
+        &[
+            (10, 50, [0, 255, 0]),
+            (70, 50, [64, 0, 191]),
+            (130, 50, [191, 0, 64]),
+        ],
+        10,
     )
 }

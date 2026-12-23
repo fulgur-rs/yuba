@@ -146,6 +146,7 @@ fn select(
         xml::ParsingOptions {
             allow_dtd: false,
             nodes_limit: limits.max_nodes,
+            entity_resolver: None,
         },
     )
     .map_err(|_| invalid("invalid SVG glyph XML or node budget exceeded"))?;

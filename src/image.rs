@@ -446,6 +446,16 @@ impl<W: Write> Page<'_, W> {
         self.doc.register_sized_image(data, limits, options)
     }
 
+    /// Try direct JPEG registration while painting. See [Document::register_direct_jpeg].
+    pub fn register_direct_jpeg(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
+        self.doc.register_direct_jpeg(data, limits, options)
+    }
+
     /// Draw a registered image in a rectangle in the current PDF coordinate system.
     pub fn draw_image(&mut self, image: ImageId, bounds: PageBox) -> Result<()> {
         let id = *self
@@ -493,6 +503,70 @@ impl<W: Write> Document<W> {
         self.register_sized_image(data, limits, options)
             .map(|(id, _, _)| id)
     }
+    /// Register JPEG bytes only when PDF can use their compressed samples.
+    /// Returns the image ID and dimensions, or `None` without writing anything
+    /// when decoding is needed. This lets callers reuse existing decoded pixels.
+    /// Checks the header, dimension limits and end marker, not entropy data.
+    /// The caller handles orientation and embedded color profiles.
+    pub fn register_direct_jpeg(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        mut options: ImageOptions,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
+        use zune_jpeg::{
+            JpegDecoder,
+            zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
+        };
+        options.interpolate &= !self.archival;
+        if !data.ends_with(&[0xff, 0xd9]) {
+            return Err(invalid("missing JPEG end marker"));
+        }
+        let mut jpeg = JpegDecoder::new(ZCursor::new(data));
+        jpeg.decode_headers()
+            .map_err(|_| invalid("invalid JPEG header"))?;
+        let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
+        let (w, h) = (u32::from(info.width), u32::from(info.height));
+        limits
+            .check_dimensions(w, h)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let direct = match (info.components, jpeg.input_colorspace()) {
+            (1, Some(ColorSpace::Luma)) | (3, Some(ColorSpace::YCbCr)) => true,
+            (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
+                let keep_inks = match options.profile {
+                    Some(profile) => profile.channels() == 4,
+                    None => self.colors.profile(4).is_some() || self.colors.profile(3).is_none(),
+                };
+                keep_inks
+                    && matches!(
+                        (color, adobe_transform(data)),
+                        (ColorSpace::CMYK, Some(0)) | (ColorSpace::YCCK, Some(2))
+                    )
+            }
+            _ => false,
+        };
+        if info.pixel_density == 8 && direct {
+            i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
+            let mut hash = blake3::Hasher::new();
+            let space = self.image_space(info.components as usize, options, &mut hash)?;
+            hash.update(b"JPEG")
+                .update(&[options.interpolate as u8])
+                .update(data);
+            let key = ImageId(hash.finalize().into());
+            if !self.images.contains_key(&key) {
+                let plane = ImagePlane {
+                    width: w,
+                    height: h,
+                    interpolate: options.interpolate,
+                };
+                let id = plane.write(&mut self.writer, space, None, PlaneData::Jpeg(data))?;
+                self.images.insert(key, id);
+            }
+            return Ok(Some((key, w, h)));
+        }
+        Ok(None)
+    }
+
     /// Register encoded data and return the image ID, width and height in pixels.
     /// This uses the same decoder and limits as [Document::register_image_with_options].
     pub fn register_sized_image(
@@ -504,59 +578,12 @@ impl<W: Write> Document<W> {
         // Normalize before hashing direct JPEG and PNG payloads as well as decoded pixels.
         options.interpolate &= !self.archival;
         use ::image::{DynamicImage, ImageFormat, ImageReader};
-        use zune_jpeg::{
-            JpegDecoder,
-            zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
-        };
         let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
         let mut reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
         match reader.format() {
             Some(ImageFormat::Jpeg) => {
-                if !data.ends_with(&[0xff, 0xd9]) {
-                    return Err(invalid("missing JPEG end marker"));
-                }
-                let mut jpeg = JpegDecoder::new(ZCursor::new(data));
-                jpeg.decode_headers()
-                    .map_err(|_| invalid("invalid JPEG header"))?;
-                let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
-                let (w, h) = (u32::from(info.width), u32::from(info.height));
-                limits.check_dimensions(w, h).map_err(error)?;
-                let direct = match (info.components, jpeg.input_colorspace()) {
-                    (1, Some(ColorSpace::Luma)) | (3, Some(ColorSpace::YCbCr)) => true,
-                    (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
-                        let keep_inks = match options.profile {
-                            Some(profile) => profile.channels() == 4,
-                            None => {
-                                self.colors.profile(4).is_some() || self.colors.profile(3).is_none()
-                            }
-                        };
-                        keep_inks
-                            && matches!(
-                                (color, adobe_transform(data)),
-                                (ColorSpace::CMYK, Some(0)) | (ColorSpace::YCCK, Some(2))
-                            )
-                    }
-                    _ => false,
-                };
-                if info.pixel_density == 8 && direct {
-                    i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
-                    let mut hash = blake3::Hasher::new();
-                    let space = self.image_space(info.components as usize, options, &mut hash)?;
-                    hash.update(b"JPEG")
-                        .update(&[options.interpolate as u8])
-                        .update(data);
-                    let key = ImageId(hash.finalize().into());
-                    if !self.images.contains_key(&key) {
-                        let plane = ImagePlane {
-                            width: w,
-                            height: h,
-                            interpolate: options.interpolate,
-                        };
-                        let id =
-                            plane.write(&mut self.writer, space, None, PlaneData::Jpeg(data))?;
-                        self.images.insert(key, id);
-                    }
-                    return Ok((key, w, h));
+                if let Some(image) = self.register_direct_jpeg(data, limits.clone(), options)? {
+                    return Ok(image);
                 }
             }
             Some(ImageFormat::Png) => {

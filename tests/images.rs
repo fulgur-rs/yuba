@@ -588,3 +588,29 @@ fn ambiguous_ink_polarity_and_rgb_profiles_keep_the_rgb_decoder()
     }
     Ok(())
 }
+
+#[test]
+fn direct_jpeg_declines_rgb_conversion_without_writing_an_image() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let mut page = doc.start_page(64., 16.)?;
+    assert!(
+        page.register_direct_jpeg(INKS[0], Default::default(), Default::default())?
+            .is_none()
+    );
+    page.finish()?;
+    assert!(!String::from_utf8_lossy(&doc.finish()?).contains("/Subtype /Image"));
+    let mut doc = Document::new(Vec::new())?;
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_width = Some(255);
+    assert!(
+        doc.register_direct_jpeg(INKS[0], limits, Default::default())
+            .is_err()
+    );
+    let (id, w, h) = doc
+        .register_direct_jpeg(INKS[0], Default::default(), Default::default())?
+        .unwrap();
+    assert_eq!((w, h), (256, 16));
+    assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
+    Ok(())
+}

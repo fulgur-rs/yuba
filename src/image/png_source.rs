@@ -4,12 +4,33 @@ use crate::{Document, ImageLimits, writer::invalid};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io::{self, Cursor, Read, Result, Write};
 
+// The decoder treats undecodable and over-budget iCCP chunks as absent.
+// Detect the declaration separately so we never silently change color space.
+pub(super) fn declares_profile(data: &[u8]) -> bool {
+    let Some(mut rest) = data.get(8..) else {
+        return false;
+    };
+    while let Some(header) = rest.first_chunk::<8>() {
+        match &header[4..] {
+            b"iCCP" => return true,
+            b"IDAT" | b"IEND" => break,
+            _ => {}
+        }
+        let n = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some(next) = rest.get(n.saturating_add(12)..) else {
+            break;
+        };
+        rest = next;
+    }
+    false
+}
+
 impl<W: Write> Document<W> {
     pub(super) fn direct_png(
         &mut self,
         data: &[u8],
         limits: &ImageLimits,
-        options: ImageOptions,
+        mut options: ImageOptions,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         let err = |e| io::Error::new(io::ErrorKind::InvalidData, e);
         let budget = limits.max_alloc.unwrap_or(u64::MAX);
@@ -20,7 +41,7 @@ impl<W: Write> Document<W> {
             },
         );
         decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_ignore_iccp_chunk(options.profile.is_some());
         decoder.ignore_checksums(false);
         let header = decoder.read_header_info().map_err(err)?;
         let (width, height) = header.size();
@@ -46,6 +67,13 @@ impl<W: Write> Document<W> {
         let info = reader.info();
         if info.trns.is_some() || info.animation_control.is_some() || info.frame_control.is_some() {
             return Ok(None);
+        }
+        if options.profile.is_none() {
+            if let Some(icc) = info.icc_profile.as_deref() {
+                options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
+            } else if declares_profile(data) {
+                return Err(invalid("invalid or oversized PNG ICC profile"));
+            }
         }
         let mut hash = blake3::Hasher::new();
         let space = self.image_space(channels, options, &mut hash)?;

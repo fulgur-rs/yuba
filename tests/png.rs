@@ -248,3 +248,26 @@ fn repeated_png_checks_limits_options_and_all_bytes() -> std::io::Result<()> {
     assert_eq!(doc.stats().images, 3);
     Ok(())
 }
+
+#[test]
+fn broken_or_oversized_iccp_is_not_treated_as_untagged() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let count = doc.stats().objects;
+    for (compressed, budget) in [
+        (vec![1, 2, 3], None),
+        (zip(yuba::SRGB), Some(256)),
+        (zip(yuba::SGRAY), None),
+    ] {
+        let mut data = png(3, &zip(&[0; 26]));
+        let mut profile = b"profile\0\0".to_vec();
+        profile.extend(compressed);
+        let mut bytes = Vec::new();
+        chunk(&mut bytes, b"iCCP", &profile);
+        data.splice(33..33, bytes);
+        let mut limits = ImageLimits::default();
+        limits.max_alloc = budget;
+        assert!(doc.register_image(&data, limits).is_err());
+        assert_eq!(doc.stats().objects, count);
+    }
+    Ok(())
+}

@@ -999,3 +999,59 @@ fn split_jpeg_profile_precedes_document_defaults() -> Result<(), Box<dyn std::er
     assert_eq!(raw.matches("/N 4").count(), 1);
     Ok(())
 }
+
+#[test]
+fn embedded_png_webp_profiles_follow_color_planes() -> Result<(), Box<dyn std::error::Error>> {
+    use image::{
+        ExtendedColorType as C, ImageEncoder,
+        codecs::{png::PngEncoder, webp::WebPEncoder},
+    };
+    for (webp, color, values, icc) in [
+        (false, C::L8, &[127][..], yuba::SGRAY),
+        (false, C::La8, &[127, 150], yuba::SGRAY),
+        (false, C::Rgb8, &[5, 100, 190], yuba::SRGB),
+        (false, C::Rgba8, &[5, 100, 190, 127], yuba::SRGB),
+        (true, C::Rgba8, &[5, 100, 190, 127], yuba::SRGB),
+    ] {
+        let mut data = Vec::new();
+        if webp {
+            let mut encoder = WebPEncoder::new_lossless(&mut data);
+            encoder.set_icc_profile(icc.to_vec())?;
+            encoder.write_image(values, 1, 1, color)?;
+        } else {
+            let mut encoder = PngEncoder::new(&mut data);
+            encoder.set_icc_profile(icc.to_vec())?;
+            encoder.write_image(values, 1, 1, color)?;
+        }
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_image(&data, Default::default())?;
+        let count = doc.stats().objects;
+        let profile = doc.register_icc_profile(icc)?;
+        assert_eq!(doc.stats().objects, count, "{color:?} webp={webp}");
+        let options = yuba::ImageOptions {
+            profile: Some(profile),
+            ..Default::default()
+        };
+        assert_eq!(
+            id,
+            doc.register_image_with_options(&data, Default::default(), options)?
+        );
+        let reference = doc.icc_profile_ref(profile)?.get();
+        let mut page = doc.start_page(20., 20.)?;
+        page.draw_image(id, PageBox::new(0., 0., 20., 20.))?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(
+            text.matches(&format!("/ColorSpace [/ICCBased {reference} 0 R]"))
+                .count(),
+            1
+        );
+        if matches!(color, C::La8 | C::Rgba8) {
+            assert!(text.contains("/SMask ") && text.contains("/DeviceGray"));
+        } else {
+            assert!(text.contains("/Predictor 15"));
+        }
+    }
+    Ok(())
+}

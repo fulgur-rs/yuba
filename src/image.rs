@@ -515,6 +515,9 @@ impl<W: Write> Page<'_, W> {
 
 impl<W: Write> Document<W> {
     /// Embed a JPEG, PNG, GIF or WebP. Animated images use the first frame.
+    /// Embedded ICC profiles on JPEG, PNG and WebP images override document
+    /// defaults. An incompatible profile returns an error. To override the
+    /// embedded interpretation use [Self::register_image_with_options].
     /// Width and height limits are strict. Decoder allocation limits are best effort.
     /// Direct JPEG embedding checks headers and the end marker, not the entropy data.
     pub fn register_image(&mut self, data: &[u8], limits: crate::ImageLimits) -> Result<ImageId> {
@@ -630,12 +633,15 @@ impl<W: Write> Document<W> {
         limits: crate::ImageLimits,
         mut options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
+        use ::image::ImageDecoder;
+        use std::borrow::Cow;
         // Normalize before hashing direct JPEG and PNG payloads as well as decoded pixels.
         options.interpolate &= !self.archival;
         use ::image::{DynamicImage, ImageFormat, ImageReader};
         let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
         let mut reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        match reader.format() {
+        let encoded = reader.format();
+        match encoded {
             Some(ImageFormat::Jpeg) => {
                 if let Some(image) = self.register_direct_jpeg(data, limits.clone(), options)? {
                     return Ok(image);
@@ -649,8 +655,35 @@ impl<W: Write> Document<W> {
             Some(ImageFormat::Gif | ImageFormat::WebP) => {}
             _ => return Err(invalid("unsupported image format")),
         }
-        reader.limits(limits);
-        let image = reader.decode().map_err(error)?;
+        reader.limits(limits.clone());
+        let mut decoder = reader.into_decoder().map_err(error)?;
+        let mut budget = limits;
+        budget.reserve(decoder.total_bytes()).map_err(error)?;
+        let icc = if options.profile.is_some() {
+            None
+        } else {
+            match encoded {
+                Some(ImageFormat::WebP) => webp_profile(data)?.map(Cow::Borrowed),
+                Some(ImageFormat::Png) if png_source::declares_profile(data) => Some(Cow::Owned(
+                    decoder
+                        .icc_profile()
+                        .map_err(error)?
+                        .ok_or_else(|| invalid("invalid or oversized PNG ICC profile"))?,
+                )),
+                Some(ImageFormat::Jpeg) if jpeg_metadata(data)?.icc_bytes != 0 => Some(Cow::Owned(
+                    decoder
+                        .icc_profile()
+                        .map_err(error)?
+                        .ok_or_else(|| invalid("inconsistent JPEG ICC profile"))?,
+                )),
+                _ => None,
+            }
+        };
+        if let Some(Cow::Owned(bytes)) = &icc {
+            budget.reserve_usize(bytes.len()).map_err(error)?;
+        }
+        decoder.set_limits(budget).map_err(error)?;
+        let image = DynamicImage::from_decoder(decoder).map_err(error)?;
         let format = match &image {
             DynamicImage::ImageLuma8(_) => PixelFormat::Gray,
             DynamicImage::ImageLumaA8(_) => PixelFormat::GrayAlpha,
@@ -658,6 +691,14 @@ impl<W: Write> Document<W> {
             DynamicImage::ImageRgba8(_) => PixelFormat::Rgba,
             _ => return Err(invalid("expected 8-bit image samples")),
         };
+        if let Some(icc) = icc {
+            let channels = if matches!(format, PixelFormat::Gray | PixelFormat::GrayAlpha) {
+                1
+            } else {
+                3
+            };
+            options.profile = Some(self.register_profile(&icc, Some(channels))?);
+        }
         let id = self.register_pixels_with_options(
             image.width(),
             image.height(),
@@ -667,4 +708,27 @@ impl<W: Write> Document<W> {
         )?;
         Ok((id, image.width(), image.height()))
     }
+}
+
+// Borrow WebP metadata from the input. Do not allocate a second buffer
+// based on a RIFF chunk length before checking that it fits the file.
+fn webp_profile(data: &[u8]) -> Result<Option<&[u8]>> {
+    let bad = || invalid("invalid WebP chunk");
+    let size = u32::from_le_bytes(
+        *data
+            .get(4..)
+            .and_then(|b| b.first_chunk())
+            .ok_or_else(bad)?,
+    ) as usize;
+    let riff = data[8..].get(..size).ok_or_else(bad)?;
+    let mut rest = riff.get(4..).ok_or_else(bad)?;
+    while let Some(header) = rest.first_chunk::<8>() {
+        let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let payload = &rest[8..];
+        if &header[..4] == b"ICCP" {
+            return Ok(Some(payload.get(..n).ok_or_else(bad)?));
+        }
+        rest = payload.get(n.saturating_add(n % 2)..).ok_or_else(bad)?;
+    }
+    Ok(None)
 }

@@ -37,9 +37,15 @@ fn claims_are_gated_by_validation() {
         let mut candidate = vec![];
         let mut doc =
             Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, pass)).unwrap();
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document)).unwrap();
         doc.start_page(100., 100.).unwrap().finish().unwrap();
         doc.flush().unwrap();
-        let result = doc.finish_checked(&Metadata::default(), mode, |_| {});
+        let meta = Metadata {
+            title: Some("Review"),
+            language: Some("en"),
+            ..Default::default()
+        };
+        let result = doc.finish_checked(&meta, mode, |_| {});
         if pass {
             assert!(result.unwrap().1.is_empty());
             assert_eq!(out, candidate);
@@ -103,7 +109,8 @@ mod external {
         let mut doc = Document::new_checked(Vec::new(), Targets::UA1, vera()?)?;
         doc.start_page(50., 50.)?.finish()?;
         let (bytes, errors) = doc.finish_checked(&Metadata::default(), Mode::Report, |_| {})?;
-        assert!(!errors.is_empty());
+        assert!(!errors[0].rule.starts_with("yuba."));
+        assert!(errors.iter().any(|e| e.rule == "yuba.structure"));
         assert!(!String::from_utf8_lossy(&bytes).contains("pdfuaid:part"));
         Ok(())
     }
@@ -324,7 +331,7 @@ fn candidate_budget_counts_the_entire_pdf_before_invoking_verapdf() {
     let mut doc =
         Document::new_checked(Vec::new(), Targets::UA1, Probe(&mut candidate, true)).unwrap();
     doc.start_page(50., 50.).unwrap().finish().unwrap();
-    doc.finish_checked(&Metadata::default(), Mode::Strict, |_| {})
+    doc.finish_checked(&Metadata::default(), Mode::Report, |_| {})
         .unwrap();
     let size = candidate.len() as u64;
     let dir = tempfile::tempdir().unwrap();
@@ -380,4 +387,96 @@ fn report_budget_aborts_validation_before_publishing_any_tail() -> io::Result<()
         assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
     }
     Ok(())
+}
+
+#[test]
+fn local_checks_gate_claims_even_if_verifier_misses_defects() {
+    for mode in [Mode::Strict, Mode::Report] {
+        let mut out = vec![];
+        let mut candidate = vec![];
+        let mut doc =
+            Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, true)).unwrap();
+        doc.set_viewer_preferences(Default::default()).unwrap();
+        doc.start_page(50., 50.).unwrap().finish().unwrap();
+        let meta = Metadata {
+            title: Some("  "),
+            ..Default::default()
+        };
+        let result = doc.finish_checked(&meta, mode, |_| {});
+        let diagnostics = match mode {
+            Mode::Report => result.unwrap().1,
+            Mode::Strict => {
+                result
+                    .expect_err("invalid candidate accepted")
+                    .into_inner()
+                    .unwrap()
+                    .downcast::<Rejected>()
+                    .unwrap()
+                    .0
+            }
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.rule.as_str())
+                .collect::<Vec<_>>(),
+            ["yuba.structure", "yuba.title", "yuba.display-title"]
+        );
+        assert!(diagnostics.iter().all(|d| d.profile == Profile::Ua1));
+        assert_eq!(out.ends_with(b"%%EOF\n"), mode == Mode::Report);
+        assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+    }
+}
+
+#[test]
+fn local_structure_diagnostics_are_profile_specific() {
+    struct Accept(io::Sink);
+    impl Write for Accept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Verifier for Accept {
+        fn verify(self, _: Targets) -> io::Result<Vec<Diagnostic>> {
+            Ok(vec![])
+        }
+    }
+    use PdfA::*;
+    for archive in [A1a, A1b, A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
+        for ua1 in [true, false] {
+            let targets = Targets {
+                archive: Some(archive),
+                ua1,
+            };
+            if targets.pdf_version().is_err() {
+                continue;
+            }
+            let mut doc = Document::new_checked(Vec::new(), targets, Accept(io::sink())).unwrap();
+            doc.start_page(50., 50.).unwrap().finish().unwrap();
+            let meta = Metadata {
+                title: Some("Review"),
+                language: Some("en"),
+                ..Default::default()
+            };
+            let (bytes, diagnostics) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+            let mut expected = vec![];
+            if matches!(archive, A1a | A2a | A3a) {
+                expected.push(Profile::Archive(archive));
+            }
+            if ua1 {
+                expected.push(Profile::Ua1);
+            }
+            assert_eq!(
+                diagnostics.iter().map(|d| d.profile).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(diagnostics.iter().all(|d| d.rule == "yuba.structure"));
+            let pdf = String::from_utf8_lossy(&bytes);
+            assert_eq!(pdf.contains("pdfaid:part"), expected.is_empty());
+            assert!(!pdf.contains("pdfuaid:part"));
+        }
+    }
 }

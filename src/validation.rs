@@ -83,6 +83,14 @@ pub enum Profile {
     Archive(PdfA),
     Ua1,
 }
+impl Profile {
+    fn requires_tagging(self) -> bool {
+        matches!(
+            self,
+            Self::Ua1 | Self::Archive(PdfA::A1a | PdfA::A2a | PdfA::A3a)
+        )
+    }
+}
 impl std::fmt::Display for Profile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -110,7 +118,7 @@ impl Targets {
     /// Whether any requested profile requires a tagged document.
     /// Check [Self::pdf_version] separately for incompatible combinations.
     pub fn requires_tagging(self) -> bool {
-        self.ua1 || matches!(self.archive, Some(PdfA::A1a | PdfA::A2a | PdfA::A3a))
+        self.profiles().any(Profile::requires_tagging)
     }
 
     /// Header numbers selected by the requested conformance profiles.
@@ -127,6 +135,35 @@ impl Targets {
             _ => Err(invalid("empty or incompatible validation targets")),
         }
     }
+    fn check_document(
+        self,
+        tagged: bool,
+        display_title: bool,
+        metadata: &Metadata<'_>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for profile in self.profiles() {
+            let mut report = |rule: &str, message: &str| {
+                diagnostics.push(Diagnostic {
+                    profile,
+                    rule: rule.into(),
+                    message: message.into(),
+                })
+            };
+            if !tagged && profile.requires_tagging() {
+                report("yuba.structure", "missing document structure tree");
+            }
+            if profile == Profile::Ua1 {
+                if metadata.title.is_none_or(|title| title.trim().is_empty()) {
+                    report("yuba.title", "missing document title in XMP");
+                }
+                if !display_title {
+                    report("yuba.display-title", "DisplayDocTitle must be true");
+                }
+            }
+        }
+    }
+
     fn declare<'a>(self, x: &mut XmpWriter<'a>, custom: &[crate::XmpSchema<'a>]) {
         if let Some(a) = self.archive {
             let (part, level) = a.identification();
@@ -230,6 +267,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         Ok(doc)
     }
     /// Validate the exact candidate. Validator I/O errors abort both modes.
+    /// Diagnostics from the verifier come first. Yuba also checks its structure
+    /// tree for tagged profiles and the XMP title and viewer preference for UA-1.
+    /// These checks cover only part of each profile and still require a verifier.
     pub fn finish_checked(
         mut self,
         metadata: &Metadata<'_>,
@@ -247,6 +287,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let root = self.catalog;
         let version = self.version();
         let pages = self.pages;
+        let tagged = self.tags.is_some();
+        let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {
             catalog.metadata(id);
             if let Some(lang) = metadata.language {
@@ -273,7 +315,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             .to_hex();
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
-        let diagnostics = verifier.verify(targets)?;
+        let mut diagnostics = verifier.verify(targets)?;
+        targets.check_document(tagged, display_title, metadata, &mut diagnostics);
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;
         } else if mode == Mode::Report {

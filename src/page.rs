@@ -72,6 +72,23 @@ pub(crate) fn finish_tree<W: Write>(w: &mut Writer<W>, tree: &mut Vec<Node>) -> 
     Ok(tree[level].id)
 }
 
+/// A Form XObject reserved in one document. Reuse it by reference on
+/// earlier pages, then consume it once with [Page::finish_deferred_form].
+#[derive(Debug)]
+#[must_use = "complete the form before finishing its document"]
+pub struct DeferredForm {
+    owner: std::sync::Arc<()>,
+    id: Ref,
+}
+impl DeferredForm {
+    pub(crate) fn reference(&self, doc: &Document<impl Write>) -> Result<Ref> {
+        if !std::sync::Arc::ptr_eq(&self.owner, &doc.owner) {
+            return Err(invalid("foreign form reservation"));
+        }
+        Ok(self.id)
+    }
+}
+
 /// Physical page boundaries, in PDF points with y increasing upwards.
 /// Optional boxes are omitted when absent, preserving PDF inheritance.
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +305,7 @@ impl<'a, W: Write> Page<'a, W> {
     }
     pub(crate) fn bind_xobject(&mut self, name: &str, id: Ref) -> Result<()> {
         if name.is_empty()
+            || name.as_bytes().contains(&0)
             || self
                 .drawing
                 .xobjects
@@ -299,6 +317,21 @@ impl<'a, W: Write> Page<'a, W> {
         self.drawing.xobjects.insert(name.to_owned(), id);
         Ok(())
     }
+    /// Draw a form that will be supplied later in this document.
+    pub fn draw_deferred_form(&mut self, name: &str, form: &DeferredForm) -> Result<()> {
+        self.draw_form(name, form.reference(self.doc)?)
+    }
+
+    /// Complete a pending form without adding a page to the page tree.
+    pub fn finish_deferred_form(self, form: DeferredForm) -> Result<Ref> {
+        let id = form.reference(self.doc)?;
+        if self.drawing.xobjects.values().any(|object| *object == id) {
+            return Err(invalid("self-referencing form"));
+        }
+        self.finish_as_form(id)?;
+        Ok(form.id)
+    }
+
     /// Paint a Form XObject. Its definition can follow this page.
     pub fn draw_form(&mut self, name: &str, id: Ref) -> Result<()> {
         self.bind_xobject(name, id)?;
@@ -495,6 +528,15 @@ impl<'a, W: Write> Page<'a, W> {
 }
 
 impl<W: Write> Document<W> {
+    /// Reserve artwork that can be placed before its contents are known.
+    /// Unfinished reservations prevent a successful document finish.
+    pub fn reserve_form(&mut self) -> Result<DeferredForm> {
+        Ok(DeferredForm {
+            owner: self.owner.clone(),
+            id: self.reserve()?,
+        })
+    }
+
     /// Write a standalone page content stream using this document's filters.
     /// A trailing newline separates operators when concatenating streams.
     /// Attach the result to a page and supply its resource dictionary.
@@ -521,7 +563,7 @@ impl<W: Write> Document<W> {
         let (id, annotations) = self.write_page_inner(true, build)?;
         Ok((id, annotations.unwrap()))
     }
-    fn write_page_inner(
+    pub(crate) fn write_page_inner(
         &mut self,
         defer: bool,
         build: impl FnOnce(&mut pdf_writer::writers::Page<'_>),

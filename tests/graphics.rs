@@ -227,3 +227,24 @@ fn stroke_outline_uses_local_coordinates_and_checks_inputs() {
         assert!(stroke_outline(&path, &style, transform).is_err());
     }
 }
+
+#[test]
+fn deferred_forms_reject_foreign_unfinished_and_recursive_drawings() -> std::io::Result<()> {
+    let mut doc = yuba::Document::new(Vec::new())?;
+    let mut other = yuba::Document::new(Vec::new())?;
+    let pending = doc.reserve_form()?;
+    let mut foreign = other.start_page(100., 100.)?;
+    assert!(foreign.draw_deferred_form("F", &pending).is_err());
+    foreign.finish()?;
+    other.finish()?;
+    doc.start_page(100., 100.)?.finish()?;
+    assert!(doc.finish().is_err());
+
+    let mut doc = yuba::Document::new(Vec::new())?;
+    let pending = doc.reserve_form()?;
+    let mut form = doc.start_page(100., 100.)?;
+    assert!(form.draw_deferred_form("F\0", &pending).is_err());
+    form.draw_deferred_form("F", &pending)?;
+    assert!(form.finish_deferred_form(pending).is_err());
+    Ok(())
+}

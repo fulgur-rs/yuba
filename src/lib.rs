@@ -50,7 +50,7 @@ pub mod validation;
 mod version;
 pub use version::PdfVersion;
 mod writer;
-pub use page::{Page, PageSettings};
+pub use page::{DeferredForm, Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
 pub use writer::LimitError;
 pub mod paint;

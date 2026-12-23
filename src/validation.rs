@@ -8,6 +8,7 @@ use crate::{Document, Metadata, writer::invalid};
 use pdf_writer::{Ref, TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
+mod fonts;
 mod headings;
 #[derive(Default)]
 pub(crate) struct UaChecks {
@@ -406,6 +407,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Visible links created by the link APIs on managed pages require
     /// a Link parent and nonempty Contents. Raw annotation callbacks and
     /// external page dictionaries still require independent verification.
+    /// For positioned text, report the first .notdef use, missing Unicode
+    /// mapping and forbidden ToUnicode value as applicable to each profile.
+    /// These checks use the final mappings, including those from later pages.
     /// PDF/A-1 reports the first image soft mask.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
@@ -430,6 +434,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let transparency = self.transparency_checks;
         let files = self.files.associations();
         let ua_checks = self.ua_checks.take();
+        let fonts = fonts::inspect(&self.fonts);
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {
@@ -459,6 +464,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
+        fonts.report(targets, &mut diagnostics);
         targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
         if let Some(checks) = ua_checks {
             checks.report(&mut diagnostics);

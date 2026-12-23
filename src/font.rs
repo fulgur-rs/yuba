@@ -347,7 +347,8 @@ pub(crate) struct Font {
     encoding: Encoding,
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
-    text: BTreeMap<u16, String>,
+    pub(crate) used_notdef: bool,
+    pub(crate) text: BTreeMap<u16, String>,
 }
 // The font arena owns the buffers and coordinates. Index only slots so
 // neither rehashing nor collisions require duplicating those resources.
@@ -462,6 +463,7 @@ impl<W: Write> Document<W> {
             count,
             key: format!("F{slot}"),
             reference: None,
+            used_notdef: false,
             text: BTreeMap::new(),
         });
         // Avoid allocating a table for the common small set of faces.
@@ -676,6 +678,7 @@ impl<W: Write> Page<'_, W> {
         let Some((_, start)) = first else {
             return Ok(());
         };
+        let checked = self.doc.archival || self.doc.ua_checks.is_some();
         let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, Some(RunMode::Invisible));
         if bitmap && mode.is_some() {
@@ -765,13 +768,28 @@ impl<W: Write> Page<'_, W> {
             };
             let font = &mut self.doc.fonts[id.slot];
             let content = &mut self.drawing.content;
+            // Type 3 assigns a regular named code even to source ID zero.
+            if g.id == 0 && !bitmap {
+                font.used_notdef = true;
+            }
             // A single glyph can stand for several Unicode sequences. Keep
             // the first ToUnicode mapping stable for pages already emitted.
-            let alternate = !in_cluster
-                && !continues
-                && !g.text.is_empty()
-                && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text
-                && actual_text.is_none();
+            let alternate = if !in_cluster && !continues && !g.text.is_empty() {
+                let mapping = font.text.entry(cid).or_default();
+                if mapping.is_empty() {
+                    *mapping = g.text.into();
+                    false
+                } else {
+                    mapping != g.text && actual_text.is_none()
+                }
+            } else {
+                // Track only codes actually shown. A later page may supply
+                // the mapping before finish_checked builds the CMap.
+                if checked {
+                    font.text.entry(cid).or_default();
+                }
+                false
+            };
             // A cluster may include both text and Form XObjects. Keep
             // its BDC/EMC pair outside all the constituent text objects.
             let open_mark = alternate || (continues && !in_cluster);
@@ -993,7 +1011,9 @@ impl Font {
             },
         );
         for (id, text) in self.text {
-            cmap.pair_with_multiple(id, text.chars());
+            if !text.is_empty() {
+                cmap.pair_with_multiple(id, text.chars());
+            }
         }
         w.object(unicode, |c| {
             c.stream(unicode, &cmap.finish());

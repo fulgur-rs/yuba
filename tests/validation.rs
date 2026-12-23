@@ -1220,3 +1220,161 @@ fn ua_deferred_links_check_only_successful_insertions() -> io::Result<()> {
     }
     Ok(())
 }
+
+fn font_issues(
+    targets: Targets,
+    verifier: impl Verifier,
+    data: std::sync::Arc<Vec<u8>>,
+    runs: &[(u16, &str, Option<&str>)],
+) -> Vec<Diagnostic> {
+    use yuba::{Glyph, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier).unwrap();
+    let id = doc.register_font(data, 0, &[]).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let para = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    for &(gid, text, actual) in runs {
+        let mut page = doc.start_page(100., 100.).unwrap();
+        page.begin_tag(&para).unwrap();
+        let glyph = Glyph {
+            id: gid,
+            text,
+            x: 10.,
+            y: 40.,
+        };
+        if let Some(actual) = actual {
+            page.draw_glyphs_with_actual_text(id, 12., [glyph], actual)
+                .unwrap();
+        } else {
+            page.draw_glyphs(id, 12., &[glyph]).unwrap();
+        }
+        page.end_mark().unwrap();
+        page.finish().unwrap();
+    }
+    let metadata = Metadata {
+        title: Some("Report"),
+        language: Some("ja"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {}).unwrap();
+    if targets.ua1 {
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+            issues.is_empty()
+        );
+    }
+    issues
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF and a Japanese font"]
+fn external_font_checks() {
+    let data = std::sync::Arc::new(
+        std::fs::read(
+            std::env::var_os("YUBA_TEST_FONT")
+                .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let gid = ttf_parser::Face::parse(&data, 0)
+        .unwrap()
+        .glyph_index('日')
+        .unwrap()
+        .0;
+    let targets = Targets {
+        archive: Some(PdfA::A2u),
+        ua1: true,
+    };
+    for (runs, rules) in [
+        (vec![(gid, "", None), (gid, "日", None)], vec![]),
+        (
+            vec![(0, "?", None)],
+            vec!["6.2.11.8-1", "7.21.8-1", "yuba.notdef"],
+        ),
+        (
+            vec![(gid, "日\u{feff}", None)],
+            vec!["6.2.11.7.2-2", "7.21.7-2", "yuba.invalid-unicode"],
+        ),
+        (
+            vec![(gid, "", Some("日"))],
+            vec!["6.2.11.7.2-1", "7.21.7-1", "yuba.missing-unicode"],
+        ),
+    ] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = font_issues(targets, verifier, data.clone(), &runs);
+        assert_eq!(issues.is_empty(), rules.is_empty(), "{issues:?}");
+        for rule in rules {
+            assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+        }
+    }
+}
+
+#[path = "common/test_font.rs"]
+mod test_font;
+
+#[test]
+fn checked_font_rules_follow_profile_and_final_mappings() {
+    use PdfA::*;
+    let data = test_font::fixture(vec![]);
+    let check = |targets, runs: &[(u16, &str, Option<&str>)]| {
+        font_issues(targets, Accept(io::sink()), data.clone(), runs)
+    };
+    for archive in [A1a, A1b, A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
+        let targets = Targets {
+            archive: Some(archive),
+            ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
+        };
+        let issues = check(
+            targets,
+            &[
+                (0, "?", None),
+                (1, "", Some("山")),
+                (2, "ab\u{fffe}", None),
+                (3, "\0", None),
+            ],
+        );
+        for profile in targets.profiles() {
+            let has = |rule: &str| {
+                issues
+                    .iter()
+                    .filter(|d| d.profile == profile && d.rule == rule)
+                    .count()
+            };
+            assert_eq!(
+                has("yuba.notdef"),
+                usize::from(!matches!(profile, Profile::Archive(A1a | A1b))),
+                "{profile:?}"
+            );
+            assert_eq!(
+                has("yuba.missing-unicode"),
+                usize::from(matches!(
+                    profile,
+                    Profile::Ua1 | Profile::Archive(A1a | A2a | A2u | A3a | A3u)
+                )),
+                "{profile:?}"
+            );
+            assert_eq!(
+                has("yuba.invalid-unicode"),
+                usize::from(!matches!(profile, Profile::Archive(A1a | A1b | A2b | A3b))),
+                "{profile:?}"
+            );
+        }
+    }
+    let valid = check(
+        Targets::UA1,
+        &[(1, "", None), (1, "山", None), (1, "\u{feff}", None)],
+    );
+    assert!(valid.is_empty(), "{valid:?}");
+}
+
+#[test]
+fn type3_source_zero_uses_a_named_code() {
+    let issues = font_issues(
+        Targets::UA1,
+        Accept(io::sink()),
+        test_font::cbdt_fixture(0, false).unwrap(),
+        &[(0, "欠", None)],
+    );
+    assert!(issues.is_empty(), "{issues:?}");
+}

@@ -8,9 +8,9 @@ use yuba::{Document, Glyph};
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
-fn words(values: &[u16]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_be_bytes()).collect()
-}
+#[path = "common/test_font.rs"]
+mod test_font;
+use test_font::{cbdt_fixture, fixture, words};
 
 // Minimal outline font. The base glyph is a solid square. Its color
 // replacement consists of two separate bars and a foreground stripe.
@@ -28,74 +28,6 @@ fn font(last_color: u16) -> Arc<Vec<u8>> {
     ])
 }
 
-fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
-    let mut head = vec![0; 54];
-    head[0..2].copy_from_slice(&1u16.to_be_bytes());
-    head[12..16].copy_from_slice(&0x5f0f3cf5u32.to_be_bytes());
-    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
-    head[40..44].copy_from_slice(&words(&[1000, 1000]));
-    let mut hhea = vec![0; 36];
-    hhea[0..2].copy_from_slice(&1u16.to_be_bytes());
-    hhea[4..6].copy_from_slice(&1000u16.to_be_bytes());
-    hhea[34..36].copy_from_slice(&5u16.to_be_bytes());
-    let mut glyf = Vec::new();
-    let mut loca = vec![0, 0];
-    for (x, w) in [(0, 1000), (0, 300), (400, 300), (800, 200)] {
-        glyf.extend(words(&[
-            1,
-            x,
-            0,
-            x + w,
-            1000,
-            3,
-            0,
-            0x0101,
-            0x0101,
-            x,
-            w,
-            0,
-            0u16.wrapping_sub(w),
-            0,
-            0,
-            1000,
-            0,
-        ]));
-        loca.push((glyf.len() / 2) as u16);
-    }
-    // A contourless glyph with a nonzero lsb exercises sbix origins.
-    if tables.iter().any(|(tag, _)| *tag == b"sbix") {
-        loca[5] = loca[4];
-    }
-    tables.extend([
-        (b"OS/2", vec![0; 78]),
-        (b"glyf", glyf),
-        (b"head", head),
-        (b"hhea", hhea),
-        (
-            b"hmtx",
-            words(&[1000, 0, 1000, 0, 1000, 0, 1000, 100, 1000, 800]),
-        ),
-        (b"loca", words(&loca)),
-        (
-            b"maxp",
-            words(&[1, 0, 5, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
-        ),
-    ]);
-    tables.sort_by_key(|v| v.0);
-    let count = tables.len() as u16;
-    let mut buf = words(&[1, 0, count, 128, 3, 16 * (count - 8)]);
-    buf.resize(12 + tables.len() * 16, 0);
-    for (i, (tag, data)) in tables.into_iter().enumerate() {
-        let offset = buf.len() as u32;
-        let record = &mut buf[12 + 16 * i..][..16];
-        record[..4].copy_from_slice(tag);
-        record[8..12].copy_from_slice(&offset.to_be_bytes());
-        record[12..].copy_from_slice(&(data.len() as u32).to_be_bytes());
-        buf.extend(data);
-        buf.resize(buf.len().next_multiple_of(4), 0);
-    }
-    Arc::new(buf)
-}
 const GLYPH: Glyph = Glyph {
     id: 1,
     x: 0.,
@@ -491,55 +423,6 @@ fn sbix_does_not_add_side_bearing_without_contours() -> Test {
         &[(5, 70, [255; 3]), (15, 70, [255, 0, 0]), (95, 70, [255; 3])],
         2,
     )
-}
-
-fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
-    use image::ImageEncoder;
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png).write_image(
-        &[255, 0, 0].repeat(16),
-        4,
-        4,
-        image::ExtendedColorType::Rgb8,
-    )?;
-    // One small-metrics PNG strike at (2,1) in a 10 ppem cell.
-    let mut cbdt = words(&[3, 0]);
-    cbdt.extend([4, 4, 2, 5, 10]);
-    cbdt.extend((png.len() as u32).to_be_bytes());
-    cbdt.extend(png);
-    let mut cblc = words(&[3, 0, 0, 1, 0, 56, 0, 24, 0, 1]);
-    cblc.resize(48, 0);
-    cblc.extend(words(&[
-        gid,
-        gid,
-        0x0a0a,
-        0x2001,
-        gid,
-        gid,
-        0,
-        8,
-        1,
-        17,
-        0,
-        4,
-        0,
-        0,
-        0,
-        cbdt.len() as u16 - 4,
-    ]));
-    let mut data = fixture(vec![(b"CBDT", cbdt), (b"CBLC", cblc)]);
-    if !scalable {
-        // Hide the outline table without changing directory order.
-        let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
-        let record = Arc::make_mut(&mut data)[12..12 + 16 * count]
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .find(|r| &r[..4] == b"glyf")
-            .unwrap();
-        record[..4].copy_from_slice(b"gzzz");
-    }
-    Ok(data)
 }
 
 #[test]

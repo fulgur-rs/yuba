@@ -32,32 +32,43 @@ fn name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn text(s: &str) -> bool {
-    s.chars().all(|c| match c {
-        '\t' | '\n' | '\r' => true,
-        '\u{fffe}' | '\u{ffff}' => false,
-        _ => c >= ' ',
-    })
-}
-
 fn uri(s: &str) -> bool {
-    let Some((scheme, rest)) = s.split_once(':') else {
-        return false;
-    };
-    !rest.is_empty()
-        && scheme
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'&' | b'<' | b'>'))
+    // The namespace URL is written directly into a double-quoted XML attribute.
+    !s.contains('&')
+        && s.split_once(':').is_some_and(|(_, rest)| !rest.is_empty())
+        && iri_string::types::UriStr::new(s).is_ok()
 }
 
-pub(super) fn validate(schemas: &[XmpSchema<'_>]) -> io::Result<()> {
+struct Budget(usize);
+impl Budget {
+    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid("custom XMP exceeds byte limit"))?;
+        Ok(())
+    }
+
+    fn text(&mut self, s: &str) -> io::Result<()> {
+        self.charge(s.len())?;
+        for c in s.chars() {
+            match c {
+                '\t' | '\n' | '\r' => {}
+                '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                    return Err(invalid("invalid XML character"));
+                }
+                '<' | '>' => self.charge(3)?,
+                '&' => self.charge(4)?,
+                '\'' | '"' => self.charge(5)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate(schemas: &[XmpSchema<'_>], limit: Option<usize>) -> io::Result<()> {
+    let mut budget = Budget(limit.unwrap_or(usize::MAX).min(i32::MAX as usize));
     let mut prefixes = BTreeSet::new();
     let mut uris = BTreeSet::new();
     for schema in schemas {
@@ -88,16 +99,21 @@ pub(super) fn validate(schemas: &[XmpSchema<'_>]) -> io::Result<()> {
         {
             return Err(invalid("invalid, reserved or repeated XMP namespace"));
         }
+        budget.charge(r#" xmlns:="" "#.len())?;
+        budget.charge(prefix.len())?;
+        budget.charge(url.len())?;
         let mut names = BTreeSet::new();
         for p in properties {
-            if !name(p.name)
-                || !names.insert(p.name)
-                || p.description.trim().is_empty()
-                || !text(p.description)
-                || !text(p.value)
-            {
+            if !name(p.name) || !names.insert(p.name) || p.description.trim().is_empty() {
                 return Err(invalid("invalid or repeated XMP text property"));
             }
+            budget.charge("<:></:>".len())?;
+            for _ in 0..2 {
+                budget.charge(prefix.len())?;
+                budget.charge(p.name.len())?;
+            }
+            budget.text(p.value)?;
+            budget.text(p.description)?;
         }
     }
     Ok(())
@@ -131,4 +147,29 @@ impl<'a> XmpSchema<'a> {
                 .description(p.description);
         }
     }
+}
+
+#[test]
+fn amplified_prefix_exceeds_stream_length_before_serialization() {
+    let prefix = "p".repeat(65536);
+    let names: Vec<_> = (0..16384).map(|i| format!("p{i}")).collect();
+    let properties: Vec<_> = names
+        .iter()
+        .map(|name| XmpProperty {
+            name,
+            description: "field",
+            value: "",
+        })
+        .collect();
+    assert!(
+        validate(
+            &[XmpSchema {
+                prefix: &prefix,
+                uri: "urn:test",
+                properties: &properties
+            }],
+            None
+        )
+        .is_err()
+    );
 }

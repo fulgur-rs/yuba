@@ -227,3 +227,29 @@ fn unavailable_validator_aborts_even_in_report_mode() {
     assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
     assert!(!out.ends_with(b"%%EOF\n"));
 }
+
+#[test]
+fn custom_xmp_limit_applies_before_candidate_and_fallback() {
+    let mut out = Vec::new();
+    let mut candidate = Vec::new();
+    let mut doc =
+        Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, false)).unwrap();
+    doc.set_custom_xmp_limit(Some(10));
+    doc.start_page(100., 100.).unwrap().finish().unwrap();
+    let meta = Metadata {
+        xmp_schemas: &[yuba::XmpSchema {
+            prefix: "rec",
+            uri: "urn:records:",
+            properties: &[yuba::XmpProperty {
+                name: "id",
+                description: "Record",
+                value: "1234",
+            }],
+        }],
+        ..Default::default()
+    };
+    let error = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap_err();
+    assert!(error.to_string().contains("byte limit"), "{error}");
+    assert_eq!(candidate, out);
+    assert!(!String::from_utf8_lossy(&out).contains("startxref"));
+}

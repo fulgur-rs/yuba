@@ -208,6 +208,9 @@ fn application_xmp_is_escaped_and_cannot_override_claims() {
         ("xmlFoo", uri, "key", ""),
         ("r", "urn:a\" xmlns:x=\"bad", "key", ""),
         ("r", uri, "a:b", ""),
+        ("r", "https://example.org/%ZZ", "key", ""),
+        ("r", "urn:a|b", "key", ""),
+        ("r", "/relative", "key", ""),
         ("r", uri, "a", "\0"),
     ] {
         assert!(render(prefix, url, name, value, 1, true).is_err());
@@ -230,4 +233,42 @@ fn language_is_written_as_xml_text() -> std::io::Result<()> {
     )?;
     assert!(String::from_utf8_lossy(&pdf).contains("<rdf:li>en &amp; &lt;fr&gt;</rdf:li>"));
     Ok(())
+}
+
+#[test]
+fn custom_xmp_budget_counts_repeated_names_and_escaping() {
+    use yuba::{XmpProperty, XmpSchema};
+    let props = [
+        XmpProperty {
+            name: "a",
+            description: "A",
+            value: "&",
+        },
+        XmpProperty {
+            name: "b",
+            description: "B",
+            value: "<",
+        },
+    ];
+    let schemas = [XmpSchema {
+        prefix: "rec",
+        uri: "urn:rec",
+        properties: &props,
+    }];
+    let render = |limit| {
+        let mut doc = Document::new(Vec::new()).unwrap();
+        doc.set_custom_xmp_limit(Some(limit));
+        doc.start_page(100., 100.).unwrap().finish().unwrap();
+        doc.finish_with_metadata(
+            &Metadata {
+                xmp_schemas: &schemas,
+                ..Default::default()
+            },
+            true,
+            |_| {},
+        )
+    };
+    let size = r#" xmlns:rec="urn:rec" <rec:a>&amp;</rec:a><rec:b>&lt;</rec:b>AB"#.len();
+    assert!(render(size).is_ok());
+    assert!(render(size - 1).is_err());
 }

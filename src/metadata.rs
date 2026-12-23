@@ -88,6 +88,15 @@ pub struct Metadata<'a> {
 }
 
 impl<W: Write> Document<W> {
+    /// Set a budget for custom XMP in bytes, checked before building XML.
+    /// Counts namespace declarations, serialized text elements (including
+    /// repeated prefixes), and escaped descriptions even outside PDF/A.
+    /// Excludes standard metadata and fixed PDF/A extension markup.
+    /// None removes the application budget. Stream length limits still apply.
+    pub fn set_custom_xmp_limit(&mut self, limit: Option<usize>) {
+        self.custom_xmp_limit = limit;
+    }
+
     /// Generate a missing XMP instance ID (also used as the default document ID)
     /// as a UUIDv8 from the serialized PDF objects and
     /// metadata when calling [`Self::finish_with_metadata`] with XMP enabled.
@@ -108,7 +117,7 @@ impl<W: Write> Document<W> {
         if !include_xmp && !metadata.xmp_schemas.is_empty() {
             return Err(invalid("custom properties require XMP"));
         }
-        metadata.validate_schemas()?;
+        metadata.validate_schemas(self.custom_xmp_limit)?;
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
         let xmp = include_xmp.then(|| metadata.xmp(self.version(), self.pages));
@@ -199,8 +208,8 @@ impl<W: Write> Document<W> {
 }
 
 impl<'a> Metadata<'a> {
-    pub(crate) fn validate_schemas(&self) -> io::Result<()> {
-        schema::validate(self.xmp_schemas)
+    pub(crate) fn validate_schemas(&self, limit: Option<usize>) -> io::Result<()> {
+        schema::validate(self.xmp_schemas, limit)
     }
 
     pub(crate) fn xmp(&self, version: (u8, u8), pages: u32) -> XmpWriter<'a> {

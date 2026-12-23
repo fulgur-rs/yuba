@@ -760,10 +760,43 @@ fn header_errors_leave_structure_usable_and_missing_targets_fail_at_finish() {
     );
 }
 
+#[test]
+fn closed_notes_have_unique_indexed_ids() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    for i in 0..35 {
+        let mut note = Tag::new(Role::Note);
+        note.custom = (i % 2 == 0).then(|| "Footnote".into());
+        let id = page.tag(&root, note)?;
+        page.begin_tag(&id)?;
+        page.content().rect(i as f32, 5., 1., 1.).fill_nonzero();
+        page.end_mark()?;
+        page.close_tag(&id)?;
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().open_tags, 1);
+    assert_eq!(doc.stats().table_header_ids, 0);
+    assert_eq!(doc.stats().note_ids, 35);
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    let ids: std::collections::HashSet<_> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("/ID "))
+        .collect();
+    assert_eq!(ids.len(), 35);
+    assert!(text.contains("/IDTree "));
+    for key in ids {
+        assert!(text.matches(key).count() >= 2, "{key}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "verapdf")]
 #[test]
 #[ignore = "requires veraPDF and qpdf"]
-fn explicit_table_headers_pass_ua_without_scope() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dyn std::error::Error>>
+{
     use yuba::validation::{Mode, Targets, VeraPdf};
     let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
     let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
@@ -788,6 +821,11 @@ fn explicit_table_headers_pass_ua_without_scope() -> Result<(), Box<dyn std::err
             page.close_tag(&id)?;
         }
         page.close_tag(&row)?;
+        let note = page.tag(&root, Tag::new(Role::Note))?;
+        page.begin_tag(&note)?;
+        page.content().rect(10., 10., 5., 5.).fill_nonzero();
+        page.end_mark()?;
+        page.close_tag(&note)?;
         page.finish()?;
     }
     let metadata = yuba::Metadata {

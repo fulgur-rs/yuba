@@ -143,6 +143,8 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
+    /// Note references retained for the structure ID tree.
+    pub note_ids: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
     /// Retained ID key bytes, excluding map overhead and open tag attributes.
@@ -306,6 +308,7 @@ impl<W: Write> Document<W> {
             .unwrap_or_default();
         DocumentStats {
             table_header_ids,
+            note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,
             pending_table_headers,
             pages: self.pages,

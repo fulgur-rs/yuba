@@ -326,6 +326,8 @@ impl Element {
             let headers = self.tag.table_headers.as_deref();
             if let Some(name) = headers.and_then(|h| h.id.as_ref()) {
                 node.id(Str(name.as_bytes()));
+            } else if self.tag.role == Role::Note {
+                node.id(Str(&note_id(id)));
             }
             let names = headers.map_or(&[][..], |h| h.headers.as_slice());
             if !names.is_empty()
@@ -427,6 +429,17 @@ impl TagChecks {
     }
 }
 
+// Table header IDs are UTF-8. A UTF-16BE BOM sorts after every such key,
+// and fixed-width hex preserves object number order in the shared IDTree.
+fn note_id(id: Ref) -> [u8; 20] {
+    let mut key = [0; 20];
+    key[..4].copy_from_slice(&[0xfe, 0xff, 0, b'N']);
+    for (i, digit) in key[5..].iter_mut().step_by(2).enumerate() {
+        *digit = b"0123456789ABCDEF"[((id.get() >> (28 - 4 * i)) & 15) as usize];
+    }
+    key
+}
+
 pub(crate) struct Structure {
     pub(crate) checks: TagChecks,
     root: Ref,
@@ -434,6 +447,7 @@ pub(crate) struct Structure {
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
     headers: HeaderIndex,
+    pub(crate) notes: Vec<Ref>,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
     // A form belongs to one page, shared by all its MCIDs. Keeping this
@@ -473,19 +487,22 @@ impl Structure {
         self.next = next;
         Ok(key)
     }
-    pub(crate) fn finish(self, w: &mut Writer<impl Write>) -> Result<Ref> {
+    pub(crate) fn finish(mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
         if !self.pending.is_empty() {
             return Err(invalid("unattached marked content"));
         }
         if self.headers.pending != 0 {
             return Err(invalid("unresolved table header"));
         }
+        // Deferred tags can be attached in a different order than reserved.
+        self.notes.sort_unstable();
         let ids = crate::name_tree::write_sorted(
             w,
             self.headers
                 .entries
                 .into_iter()
                 .map(|(key, (_, target))| (key, target.unwrap())),
+            self.notes.into_iter().map(|id| (note_id(id).to_vec(), id)),
         )?;
         for (id, element) in self.open {
             element.write(w, id)?;
@@ -620,6 +637,7 @@ impl<W: Write> Document<W> {
                 open: Default::default(),
                 roles: Default::default(),
                 headers: Default::default(),
+                notes: Vec::new(),
                 parents: Default::default(),
                 pending: Default::default(),
                 form_pages: Default::default(),
@@ -630,6 +648,9 @@ impl<W: Write> Document<W> {
             (document, root, tag.role, None)
         };
         let tree = self.tags.as_mut().unwrap();
+        if tag.role == Role::Note {
+            tree.notes.push(id);
+        }
         if let Some(name) = &tag.custom {
             tree.roles.insert(name.clone(), tag.role);
         }

@@ -269,6 +269,8 @@ cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-
 
 `Tag` には言語、代替説明、置換テキスト、リストの番号形式、表の見出し範囲やセルの結合数を指定できます。`page.tagged_annotation` はリンクなどの注釈を構造要素と関連付けます。独自のロール名には `Yuba.` が付き、指定した標準ロールへの対応が RoleMap に記録されます。
 
+脚注や後注には `Tag::new(Role::Note)` を使います。Yuba は各注に文書内で一意な ID を付け、表の見出しと共通の `IDTree` に登録します。タグを閉じた後も索引用に注ごとにオブジェクト参照を1つ保持します。件数は `doc.stats().note_ids` で確認できます。
+
 PDF 1.6 以降では `Tag::table_headers` に `Some(Box::new(TableHeaders { id, headers }))` を設定できます。見出しセル（`TH`）の `id` は文書内で一意な空でない文字列です。見出しセルとデータセル（`TD`）の `headers` には同じ表にある見出しの ID を読み順で指定します。後続ページの見出しも参照できます。未解決の ID は最終化時にエラーになります。セルを閉じた後は ID ごとに表と見出しの参照を保持し、最終化時に `IDTree` を出力します。`doc.stats()` の `table_header_ids`、`table_header_id_bytes`、`pending_table_headers` で、ID の種類数、キーのバイト数、未解決の ID 数を確認できます。キーのバイト数には索引の管理領域や開いているタグの属性を含みません。
 
 `page.tag` で描画の途中にも子要素を追加できます。子要素と本文の順序は追加順です。`close_tag` は要素の属性と子への参照を書き出し、メモリを解放します。開いている親には子への参照が残り、未確定の要素数は `doc.stats().open_tags` で確認できます。ParentTree はページや注釈の確定に合わせて分割して出力します。

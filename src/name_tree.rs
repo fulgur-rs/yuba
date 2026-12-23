@@ -15,18 +15,20 @@ pub fn write(
     w: &mut Writer<impl Write>,
     entries: std::collections::BTreeMap<Vec<u8>, Ref>,
 ) -> Result<Option<Ref>> {
-    write_sorted(w, entries.into_iter())
+    write_sorted(w, entries.into_iter(), std::iter::empty())
 }
 
 // Keys must be unique and sorted by their serialized bytes.
 pub(crate) fn write_sorted(
     w: &mut Writer<impl Write>,
-    mut entries: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
+    first: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
+    second: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
 ) -> Result<Option<Ref>> {
-    if entries.len() == 0 {
+    let count = first.len() + second.len();
+    if count == 0 {
         return Ok(None);
     }
-    let count = entries.len();
+    let mut entries = first.chain(second);
     let mut span = FANOUT;
     while count > span {
         span *= FANOUT;

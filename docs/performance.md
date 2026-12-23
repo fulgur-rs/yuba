@@ -154,3 +154,37 @@ Yuba fee9915 で上記と同じ CPU、Rust、ページ配置、非圧縮設定�
 各条件の最終ファイルに `qpdf --suppress-recovery --check` と `examples/verify.rs` を実行し、
 自動修復なしでページ数が一致し、警告がないことを確認した。
 字形の種類を増やしたときのキャッシュ使用量や HTML 組版はこの測定に含まない。
+
+## 添付をパイプから読み込む場合の保持量
+
+Linux、Ryzen 5 5600G。1 ページの PDF に添付を 1 件埋め込み、標準出力を
+`/dev/null` に向けた。入力は標準入力にリダイレクトしたファイルで、
+大きさは 1、32、256 MiB。各条件を CPU 0 に固定した別プロセスで 3 回実行した。
+時間は文書作成前から出力の flush までの中央値、RSS は各プロセスの
+`/proc/self/status` の VmHWM の最大値。入力ファイルの作成時間は含めていない。
+
+```sh
+cargo build --release --no-default-features --example attach --example verify
+taskset -c 0 target/release/examples/attach --stats <input.bin >/dev/null
+taskset -c 0 target/release/examples/attach --stats --compress <input.bin >/dev/null
+```
+
+|入力|MiB|圧縮なし ms|圧縮なし KiB|Flate ms|Flate KiB|
+|---|---:|---:|---:|---:|---:|
+|ゼロ列|1|0.428|3520|0.514|3804|
+|ゼロ列|32|9.056|3432|6.966|3764|
+|ゼロ列|256|75.643|3372|53.880|3760|
+|乱数列|1|0.468|3416|7.923|3836|
+|乱数列|32|9.437|3428|171.833|3784|
+|乱数列|256|71.997|3520|1316.835|3764|
+
+ゼロ列は空ファイルを `truncate` で拡張し、乱数列は `/dev/urandom` から取得した。
+全条件で添付完了時の索引容量は 128 バイト、未送信のオブジェクトは 161〜168 バイト。
+この値は符号化中の作業バッファを含まない。ピーク RSS はいずれも 4 MiB 未満だった。
+圧縮しにくい乱数列では Flate の処理時間が大きいため、圧縮は呼び出し側が選択する。
+
+32 MiB の両入力を圧縮あり・なしでファイルにも出力し、
+`qpdf --suppress-recovery --check` と `examples/verify.rs` で修復なしの読み込みを確認した。
+`qpdf --suppress-recovery --show-attachment=input.bin` で抽出したデータは
+`cmp` で元の入力と一致した。標準入力の末尾を読む前の出力は
+`tests/attachments.rs` の分割読み取りテストで別途確認している。

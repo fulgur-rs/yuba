@@ -1,7 +1,7 @@
 //! Page-local destinations and links. Names can be resolved after a page
 //! has left the writer, without retaining the page or its annotations.
 use crate::{
-    Page, TagId, name_tree,
+    AnnotationParent, Page, name_tree,
     writer::{Writer, invalid},
 };
 use pdf_writer::{
@@ -60,12 +60,12 @@ impl<W: Write> Page<'_, W> {
         Ok(id)
     }
     /// Add a borderless link. Internal targets must be defined by document finish.
-    pub fn link(
+    pub fn link<'t>(
         &mut self,
         area: Rect,
         target: LinkTarget<'_>,
         description: Option<&str>,
-        tag: Option<&TagId>,
+        tag: impl Into<AnnotationParent<'t>>,
     ) -> Result<Ref> {
         if ![area.x1, area.y1, area.x2, area.y2]
             .into_iter()
@@ -85,12 +85,12 @@ impl<W: Write> Page<'_, W> {
     ///
     /// Requires PDF 1.6 or later. For earlier versions, use [Self::link]
     /// with a rectangle for each desired hit area.
-    pub fn link_quads(
+    pub fn link_quads<'t>(
         &mut self,
         quads: &[[[f32; 2]; 4]],
         target: LinkTarget<'_>,
         description: Option<&str>,
-        tag: Option<&TagId>,
+        tag: impl Into<AnnotationParent<'t>>,
     ) -> Result<Ref> {
         if self.doc.version() < (1, 6) {
             return Err(invalid("link quadrilaterals require PDF 1.6"));
@@ -118,13 +118,13 @@ impl<W: Write> Page<'_, W> {
         self.write_link(area, quads, target, description, tag)
     }
 
-    fn write_link(
+    fn write_link<'t>(
         &mut self,
         area: Rect,
         quads: &[[[f32; 2]; 4]],
         target: LinkTarget<'_>,
         description: Option<&str>,
-        tag: Option<&TagId>,
+        tag: impl Into<AnnotationParent<'t>>,
     ) -> Result<Ref> {
         let named = match target {
             LinkTarget::Named(name) => Some(key(name)?),

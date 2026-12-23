@@ -36,6 +36,26 @@ pub struct AnnotationTag {
     more: Vec<(Ref, Ref)>,
 }
 
+/// Structural owner of an immediate annotation. Pass `None` or `Some(&tag)`
+/// for an ordinary annotation, or `&mut reserved` to defer its reading order.
+pub enum AnnotationParent<'a> {
+    Untagged,
+    Open(&'a TagId),
+    Reserved(&'a mut AnnotationTag),
+}
+
+impl<'a> From<Option<&'a TagId>> for AnnotationParent<'a> {
+    fn from(tag: Option<&'a TagId>) -> Self {
+        tag.map_or(Self::Untagged, Self::Open)
+    }
+}
+
+impl<'a> From<&'a mut AnnotationTag> for AnnotationParent<'a> {
+    fn from(tag: &'a mut AnnotationTag) -> Self {
+        Self::Reserved(tag)
+    }
+}
+
 /// A marked sequence whose position in reading order is still unknown.
 /// Attach once after finishing the page, before finishing the document.
 #[derive(Debug, Clone)]
@@ -942,10 +962,17 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<Ref> {
         self.annotation(Some(tag), write)
     }
-    /// Write an immediate annotation, optionally linked to a structure element.
-    pub fn annotation(
+    /// Reserve a structural parent while painting the page. Resolve it
+    /// later in reading order with [Document::tag_annotations].
+    pub fn reserve_annotation_tag(&mut self) -> Result<AnnotationTag> {
+        self.check_mark()?;
+        self.doc.reserve_annotation_tag()
+    }
+
+    /// Write an immediate annotation with an optional open or reserved parent.
+    pub fn annotation<'t>(
         &mut self,
-        tag: Option<&TagId>,
+        tag: impl Into<AnnotationParent<'t>>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
         self.check_mark()?;
@@ -954,7 +981,13 @@ impl<W: Write> Page<'_, W> {
             return Err(invalid("annotations already deferred"));
         }
         let page = marks.page(&mut self.doc.writer)?;
-        let object = self.doc.emit_annotation(page, tag, write)?;
+        let object = match tag.into() {
+            AnnotationParent::Untagged => self.doc.emit_annotation(page, None, write)?,
+            AnnotationParent::Open(parent) => {
+                self.doc.emit_annotation(page, Some(parent), write)?
+            }
+            AnnotationParent::Reserved(parent) => self.doc.emit_reserved(page, parent, write)?,
+        };
         marks.annotations.push(object);
         Ok(object)
     }
@@ -1070,15 +1103,28 @@ impl<W: Write> Document<W> {
         reserved: &mut AnnotationTag,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        if !Arc::ptr_eq(&self.owner, &list.owner) || !Arc::ptr_eq(&self.owner, &reserved.owner) {
-            return Err(invalid("foreign annotation array or tag"));
+        if !Arc::ptr_eq(&self.owner, &list.owner) {
+            return Err(invalid("foreign annotation array"));
         }
-        let object = self.write_annotation(list.page, Some(reserved.id), write)?;
+        let object = self.emit_reserved(list.page, reserved, write)?;
         list.objects.push(Some(object));
+        Ok(object)
+    }
+
+    fn emit_reserved(
+        &mut self,
+        page: Ref,
+        reserved: &mut AnnotationTag,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &reserved.owner) {
+            return Err(invalid("foreign annotation tag"));
+        }
+        let object = self.write_annotation(page, Some(reserved.id), write)?;
         if reserved.first.is_none() {
-            reserved.first = Some((list.page, object));
+            reserved.first = Some((page, object));
         } else {
-            reserved.more.push((list.page, object));
+            reserved.more.push((page, object));
         }
         Ok(object)
     }

@@ -981,3 +981,41 @@ fn annotation_tag_can_follow_multiple_pages_and_marked_content()
     );
     Ok(())
 }
+
+#[test]
+fn immediate_links_can_wait_for_their_reading_order() -> std::io::Result<()> {
+    use yuba::LinkTarget;
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut other = Document::new(Vec::new())?;
+    other.tag(None, Tag::new(Role::Document))?;
+    let mut foreign = other.reserve_annotation_tag()?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(page.annotation(&mut foreign, |_| panic!()).is_err());
+    let mut link = page.reserve_annotation_tag()?;
+    page.link(
+        Rect::new(0., 0., 5., 5.),
+        LinkTarget::Named("next"),
+        Some("next"),
+        &mut link,
+    )?;
+    page.finish()?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.destination("next", yuba::Destination::Fit)?;
+    page.link_quads(
+        &[[[1., 1.], [9., 1.], [9., 9.], [1., 9.]]],
+        LinkTarget::Uri("https://example.com"),
+        None,
+        &mut link,
+    )?;
+    page.finish()?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let id = doc.tag_annotations(&para, Tag::new(Role::Link), link)?;
+    doc.close_tag(&id)?;
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches("/Type /OBJR").count(), 2);
+    assert_eq!(s.matches("/StructParent ").count(), 2);
+    assert_eq!(s.matches("/Subtype /Link").count(), 2);
+    Ok(())
+}

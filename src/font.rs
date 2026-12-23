@@ -86,7 +86,7 @@ pub enum WritingMode {
     Vertical,
 }
 
-/// Paint for selectable, positioned text. Bitmap-only fonts require [Self::Fill].
+/// Paint for selectable, positioned text. Bitmap-only fonts support [Self::Fill] and [Self::Invisible].
 #[derive(Clone, Copy, Debug, Default)]
 pub enum GlyphPaint<'a> {
     /// Use the current nonstroking color.
@@ -768,7 +768,7 @@ impl<W: Write> Page<'_, W> {
     /// Stroke selectable glyphs, optionally filling them first with the
     /// current fill color. The text mode and stroke style are scoped to this run.
     /// In mixed fonts, color glyphs retain their artwork in place of a
-    /// stroked base outline. Bitmap-only fonts require filled text.
+    /// stroked base outline. Bitmap-only fonts cannot be stroked.
     pub fn stroke_clustered_glyphs<'t>(
         &mut self,
         id: FontId,
@@ -860,8 +860,8 @@ impl<W: Write> Page<'_, W> {
         let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, GlyphPaint::Invisible);
         let special_paint = !matches!(mode, GlyphPaint::Fill);
-        if bitmap && special_paint {
-            return Err(invalid("bitmap fonts require filled text"));
+        if bitmap && matches!(mode, GlyphPaint::Stroke(_) | GlyphPaint::FillStroke(_)) {
+            return Err(invalid("bitmap fonts cannot be stroked"));
         }
         let vertical = writing == WritingMode::Vertical && !bitmap;
         if vertical && !(2. * size).is_finite() {
@@ -955,7 +955,7 @@ impl<W: Write> Page<'_, W> {
             if bitmap {
                 let (bank, byte) = self
                     .doc
-                    .bitmap_glyph(id, g.id, cid)
+                    .bitmap_glyph(id, g.id, cid, matches!(mode, GlyphPaint::Invisible))
                     .inspect_err(|_| self.doc.writer.invalidate())?;
                 code[1] = byte;
                 if active_bank != Some(bank) {

@@ -11,14 +11,17 @@ pub(super) fn supported(face: &Face<'_>) -> bool {
 }
 
 pub(super) struct Bank {
-    root: Ref,
+    // Type 3 glyph programs can paint even under Tr 3. The invisible
+    // font shares codes and ToUnicode but has width-only programs.
+    visible: Option<Ref>,
+    invisible: Option<Ref>,
     bounds: [f32; 4],
     entries: Vec<Entry>,
 }
 
 struct Entry {
     width: f32,
-    proc: Ref,
+    proc: Option<Ref>,
     image: Option<Ref>,
     bounds: [f32; 4],
 }
@@ -26,7 +29,9 @@ struct Entry {
 const CAPACITY: usize = 255;
 
 pub(super) fn bank_ref(banks: &[Bank], cid: u16) -> Option<Ref> {
-    banks.get(usize::from(cid) / CAPACITY).map(|bank| bank.root)
+    banks
+        .get(usize::from(cid) / CAPACITY)
+        .and_then(|bank| bank.visible.or(bank.invisible))
 }
 
 impl<W: Write> Document<W> {
@@ -59,20 +64,45 @@ impl<W: Write> Document<W> {
         Ok((key, [x, y, w, h]))
     }
 
-    pub(super) fn bitmap_glyph(&mut self, id: FontId, gid: u16, cid: u16) -> Result<(Ref, u8)> {
+    pub(super) fn bitmap_glyph(
+        &mut self,
+        id: FontId,
+        gid: u16,
+        cid: u16,
+        invisible: bool,
+    ) -> Result<(Ref, u8)> {
         // Type 3 uses codes 1..=255 within each bank. The source glyph
         // ID, including zero, has no bearing on the assigned code.
         let index = usize::from(cid);
         let slot = index / CAPACITY;
         let code = (index % CAPACITY + 1) as u8;
-        let font = &self.fonts[id.slot];
-        let Encoding::Bitmap { banks, .. } = &font.encoding else {
+        let font = &mut self.fonts[id.slot];
+        let Encoding::Bitmap { banks, .. } = &mut font.encoding else {
             return Err(invalid("expected bitmap font"));
         };
-        if let Some(bank) = banks.get(slot)
-            && bank.entries.len() >= usize::from(code)
+        if slot == banks.len() {
+            banks.push(Bank {
+                visible: None,
+                invisible: None,
+                bounds: [0.; 4],
+                entries: Vec::new(),
+            });
+        }
+        let bank = &mut banks[slot];
+        let root = if invisible {
+            &mut bank.invisible
+        } else {
+            &mut bank.visible
+        };
+        let root = match *root {
+            Some(r) => r,
+            None => *root.insert(self.writer.reserve()?),
+        };
+        let pos = usize::from(code) - 1;
+        if let Some(entry) = bank.entries.get(pos)
+            && (invisible || entry.proc.is_some())
         {
-            return Ok((bank.root, code));
+            return Ok((root, code));
         }
         let data = font.data.clone();
         let face = Face::parse(data.as_ref().as_ref(), font.index)
@@ -80,6 +110,15 @@ impl<W: Write> Document<W> {
         let glyph = GlyphId(gid);
         let width = f32::from(face.glyph_hor_advance(glyph).unwrap_or_default()) * 1000.
             / f32::from(face.units_per_em());
+        if invisible {
+            bank.entries.push(Entry {
+                width,
+                proc: None,
+                image: None,
+                bounds: [0.; 4],
+            });
+            return Ok((root, code));
+        }
         let mut content = pdf_writer::Content::new();
         content.start_color_glyph(width);
         let mut bounds = [0.; 4];
@@ -103,25 +142,24 @@ impl<W: Write> Document<W> {
         let Encoding::Bitmap { banks, .. } = &mut self.fonts[id.slot].encoding else {
             return Err(invalid("expected bitmap font"));
         };
-        if slot == banks.len() {
-            banks.push(Bank {
-                root: self.writer.reserve()?,
-                bounds,
-                entries: Vec::new(),
-            });
-        }
         let bank = &mut banks[slot];
         bank.bounds[0] = bank.bounds[0].min(bounds[0]);
         bank.bounds[1] = bank.bounds[1].min(bounds[1]);
         bank.bounds[2] = bank.bounds[2].max(bounds[2]);
         bank.bounds[3] = bank.bounds[3].max(bounds[3]);
-        bank.entries.push(Entry {
+        let entry = Entry {
             width,
-            proc,
+            proc: Some(proc),
             image,
             bounds,
-        });
-        Ok((bank.root, code))
+        };
+        if pos == bank.entries.len() {
+            bank.entries.push(entry);
+        } else {
+            // First visible use after a previous invisible placement.
+            bank.entries[pos] = entry;
+        }
+        Ok((root, code))
     }
 }
 
@@ -130,10 +168,12 @@ pub(super) fn embed(
     text: BTreeMap<u16, Mapping>,
     w: &mut Writer<impl Write>,
 ) -> Result<()> {
+    let mut blanks = BTreeMap::new();
     for (
         slot,
         Bank {
-            root,
+            visible,
+            invisible,
             bounds,
             entries,
         },
@@ -160,32 +200,58 @@ pub(super) fn embed(
         w.object(unicode, |c| {
             c.stream(unicode, &cmap.finish());
         })?;
-        w.object(root, |c| {
-            let mut f = c.type3_font(root);
-            let [x, y, r, t] = bounds;
-            f.bbox(Rect::new(x, y, r, t))
-                .matrix([0.001, 0., 0., 0.001, 0., 0.])
-                .first_char(1)
-                .last_char(entries.len() as u8)
-                .widths(entries.iter().map(|e| e.width))
-                .to_unicode(unicode);
-            f.encoding_custom()
-                .differences()
-                .consecutive(1, names.iter().map(|n| Name(n.as_bytes())));
-            {
-                let mut procs = f.char_procs();
+        if invisible.is_some() {
+            for entry in &entries {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    blanks.entry(entry.width.to_bits())
+                {
+                    let mut program = pdf_writer::Content::new();
+                    program.start_color_glyph(entry.width);
+                    let bytes = w.finish_content(program)?;
+                    let id = w.reserve()?;
+                    w.object(id, |c| {
+                        c.stream(id, &bytes);
+                    })?;
+                    slot.insert(id);
+                }
+            }
+        }
+        for root in [visible, invisible].into_iter().flatten() {
+            let hidden = Some(root) == invisible;
+            w.object(root, |c| {
+                let mut f = c.type3_font(root);
+                let [x, y, r, t] = bounds;
+                f.bbox(Rect::new(x, y, r, t))
+                    .matrix([0.001, 0., 0., 0.001, 0., 0.])
+                    .first_char(1)
+                    .last_char(entries.len() as u8)
+                    .widths(entries.iter().map(|e| e.width))
+                    .to_unicode(unicode);
+                f.encoding_custom()
+                    .differences()
+                    .consecutive(1, names.iter().map(|n| Name(n.as_bytes())));
+                {
+                    let mut procs = f.char_procs();
+                    for (name, e) in names.iter().zip(&entries) {
+                        let proc = match e.proc {
+                            Some(proc) if !hidden => proc,
+                            _ => blanks[&e.width.to_bits()],
+                        };
+                        procs.pair(Name(name.as_bytes()), proc);
+                    }
+                }
+                let mut resources = f.resources();
+                if hidden {
+                    return;
+                }
+                let mut images = resources.x_objects();
                 for (name, e) in names.iter().zip(&entries) {
-                    procs.pair(Name(name.as_bytes()), e.proc);
+                    if let Some(image) = e.image {
+                        images.pair(Name(name.as_bytes()), image);
+                    }
                 }
-            }
-            let mut resources = f.resources();
-            let mut images = resources.x_objects();
-            for (name, e) in names.iter().zip(entries) {
-                if let Some(image) = e.image {
-                    images.pair(Name(name.as_bytes()), image);
-                }
-            }
-        })?;
+            })?;
+        }
     }
     Ok(())
 }
@@ -204,7 +270,7 @@ impl<W: Write> Page<'_, W> {
             let cid = self.doc.fonts[id.slot].encoding.remap(glyph.id);
             let (_, code) = self
                 .doc
-                .bitmap_glyph(id, glyph.id, cid)
+                .bitmap_glyph(id, glyph.id, cid, false)
                 .inspect_err(|_| self.doc.writer.invalidate())?;
             let Encoding::Bitmap { banks, .. } = &self.doc.fonts[id.slot].encoding else {
                 return Err(invalid("expected bitmap font"));

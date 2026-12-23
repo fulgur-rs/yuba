@@ -2646,3 +2646,39 @@ fn mixed_writing_diagnostics_identify_the_font_that_introduced_the_issue() -> io
     }
     Ok(())
 }
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_invisible_bitmap_text() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Glyph, Role, Tag};
+    let targets = Targets {
+        archive: Some(PdfA::A2u),
+        ua1: true,
+    };
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier)?;
+    let font = doc.register_font(test_font::cbdt_fixture(1, false)?, 0, &[])?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_tag(&para)?;
+    let glyph = Glyph {
+        id: 1,
+        x: 10.,
+        y: 40.,
+        text: "😀",
+    };
+    page.draw_glyph_outlines(font, 40., [glyph])?;
+    page.draw_invisible_clustered_glyphs(font, 40., [(0, glyph)])?;
+    page.end_mark()?;
+    page.finish()?;
+    let metadata = Metadata {
+        title: Some("Emoji"),
+        language: Some("ja"),
+        ..Default::default()
+    };
+    let (_, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}

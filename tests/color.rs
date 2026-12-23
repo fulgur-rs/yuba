@@ -328,3 +328,61 @@ fn explicit_vector_profiles_are_checked_and_scoped() -> std::io::Result<()> {
     assert!(!text.contains("/DefaultRGB"));
     Ok(())
 }
+
+#[cfg(feature = "pdf")]
+#[test]
+fn rendering_intents_are_scoped_without_declaring_an_output_condition()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::RenderingIntent::*;
+    let mut doc = Document::new(Vec::new())?;
+    let rgb = doc.register_icc_profile(SRGB)?;
+    let mut page = doc.start_page(40., 10.)?;
+    for (i, intent) in [
+        RelativeColorimetric,
+        AbsoluteColorimetric,
+        Perceptual,
+        Saturation,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        page.content().save_state();
+        page.set_rendering_intent(intent);
+        page.set_fill_icc(rgb, Color::Rgb(50, 100, 150))?;
+        page.content()
+            .rect(i as f32 * 10., 0., 10., 10.)
+            .fill_nonzero()
+            .restore_state();
+    }
+    page.finish()?;
+    let pdf = lopdf::Document::load_mem(&doc.finish()?)?;
+    assert!(!pdf.catalog()?.has(b"OutputIntents"));
+    let stream = pdf.get_page_content(pdf.get_pages()[&1]);
+    let content = lopdf::content::Content::decode(&stream)?;
+    let mut names = Vec::new();
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" | "Q" => names.push(op.operator.as_str()),
+            "ri" => names.push(std::str::from_utf8(op.operands[0].as_name()?)?),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        names,
+        [
+            "q",
+            "RelativeColorimetric",
+            "Q",
+            "q",
+            "AbsoluteColorimetric",
+            "Q",
+            "q",
+            "Perceptual",
+            "Q",
+            "q",
+            "Saturation",
+            "Q"
+        ]
+    );
+    Ok(())
+}

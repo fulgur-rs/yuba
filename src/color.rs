@@ -53,6 +53,14 @@ pub(crate) struct ColorSpaces {
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Set the color conversion intent for subsequent painting in the current
+    /// graphics state. Saving and restoring that state also scopes this setting.
+    /// The viewer performs the conversion using the available color profiles.
+    /// Use [Document::set_output_intent] to describe the output condition.
+    pub fn set_rendering_intent(&mut self, intent: crate::RenderingIntent) {
+        self.drawing.content.set_rendering_intent(intent);
+    }
+
     /// Select an explicit ICC color for fills and text, independently of the
     /// document defaults. The registered profile must match the color model.
     pub fn set_fill_icc(&mut self, profile: IccProfileId, color: Color) -> Result<()> {

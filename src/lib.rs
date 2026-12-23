@@ -39,7 +39,7 @@ mod transparency;
 pub use font::{
     ColrLimits, FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
 };
-pub use pdf_writer::types::{BlendMode, MaskType};
+pub use pdf_writer::types::{BlendMode, MaskType, RenderingIntent};
 pub use transparency::{Group, GroupOptions, Transparency};
 mod viewer;
 pub use viewer::{PageLayout, PageMode, ReadingDirection, ViewerPreferences};

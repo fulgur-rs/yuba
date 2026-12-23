@@ -25,54 +25,76 @@ pub(super) fn clip(page: &mut Page<'_, impl Write>, path: &usvg::Path) {
         },
     );
 }
+// A clipped miter requires an expanded outline instead of a PDF stroke.
+fn stroke_style(s: &usvg::Stroke) -> Option<Stroke> {
+    let join = match s.linejoin() {
+        usvg::LineJoin::Miter => LineJoin::Miter,
+        usvg::LineJoin::Round => LineJoin::Round,
+        usvg::LineJoin::Bevel => LineJoin::Bevel,
+        usvg::LineJoin::MiterClip => return None,
+    };
+    let dash = s.dasharray().unwrap_or_default().to_vec();
+    let period = dash.iter().sum::<f32>() * if dash.len() % 2 == 1 { 2. } else { 1. };
+    Some(Stroke {
+        width: s.width().get(),
+        dash_offset: if period > 0. {
+            s.dashoffset().rem_euclid(period)
+        } else {
+            0.
+        },
+        dash,
+        cap: match s.linecap() {
+            usvg::LineCap::Butt => LineCap::Butt,
+            usvg::LineCap::Square => LineCap::Square,
+            usvg::LineCap::Round => LineCap::Round,
+        },
+        join,
+        miter_limit: s.miterlimit().get(),
+        ..Default::default()
+    })
+}
+
 pub(super) fn draw(
     page: &mut Page<'_, impl Write>,
     path: &usvg::Path,
     patterns: &Patterns,
 ) -> Result<()> {
     let stroke_first = path.paint_order() == PaintOrder::StrokeAndFill;
+    // B/B* can knock out the underlying fill in a transparent stroke.
+    // Use a single path only when neither pass needs alpha compositing.
+    if !stroke_first
+        && let (Some(f), Some(s)) = (path.fill(), path.stroke())
+        && f.opacity().get() == 1.
+        && s.opacity().get() == 1.
+        && let (Paint::Color(fc), Paint::Color(sc)) = (f.paint(), s.paint())
+        && path.data().bounds().to_non_zero_rect().is_some()
+        && let Some(mut style) = stroke_style(s)
+    {
+        style.color = color(*sc);
+        let fill = Fill {
+            color: color(*fc),
+            rule: rule(path),
+        };
+        return paint::fill_and_stroke_path(page.content(), path.data(), fill, &style);
+    }
     for stroke in [stroke_first, !stroke_first] {
         if stroke {
             if let Some(s) = path.stroke().filter(|s| visible(s.paint())) {
-                let join = match s.linejoin() {
-                    usvg::LineJoin::Miter => LineJoin::Miter,
-                    usvg::LineJoin::Round => LineJoin::Round,
-                    usvg::LineJoin::Bevel => LineJoin::Bevel,
-                    usvg::LineJoin::MiterClip => {
-                        let outline = crate::geom::stroke_outline(
-                            path.data(),
-                            &s.to_tiny_skia(),
-                            path.abs_transform(),
-                        )?;
-                        apply(
-                            page,
-                            path,
-                            s.paint(),
-                            s.opacity().get(),
-                            Pass::Outline(&outline),
-                            patterns,
-                        )?;
-                        continue;
-                    }
-                };
-                let dash = s.dasharray().unwrap_or_default().to_vec();
-                let period = dash.iter().sum::<f32>() * if dash.len() % 2 == 1 { 2. } else { 1. };
-                let style = Stroke {
-                    width: s.width().get(),
-                    dash_offset: if period > 0. {
-                        s.dashoffset().rem_euclid(period)
-                    } else {
-                        0.
-                    },
-                    dash,
-                    cap: match s.linecap() {
-                        usvg::LineCap::Butt => LineCap::Butt,
-                        usvg::LineCap::Square => LineCap::Square,
-                        usvg::LineCap::Round => LineCap::Round,
-                    },
-                    join,
-                    miter_limit: s.miterlimit().get(),
-                    ..Default::default()
+                let Some(style) = stroke_style(s) else {
+                    let outline = crate::geom::stroke_outline(
+                        path.data(),
+                        &s.to_tiny_skia(),
+                        path.abs_transform(),
+                    )?;
+                    apply(
+                        page,
+                        path,
+                        s.paint(),
+                        s.opacity().get(),
+                        Pass::Outline(&outline),
+                        patterns,
+                    )?;
+                    continue;
                 };
                 apply(
                     page,

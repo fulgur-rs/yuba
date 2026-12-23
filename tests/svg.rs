@@ -403,3 +403,36 @@ fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Er
         6,
     )
 }
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn solid_paths_combine_only_opaque_fill_first_paints() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="150" height="50">
+        <g fill="lime" stroke="red" stroke-width="10">
+        <path d="M10 10H40V40H10Z" fill-rule="evenodd"/>
+        <path d="M60 10H90V40H60Z" paint-order="stroke fill"/>
+        <path d="M110 10H140V40H110Z" stroke-opacity=".5"/>
+        </g></svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(150., 50.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 150., 50.), &Options::default())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.lines().filter(|s| *s == "B*").count(), 1);
+    assert_eq!(text.lines().filter(|s| *s == "S").count(), 2);
+    common::check_pixels(
+        bytes,
+        150,
+        50,
+        &[
+            (12, 25, [255, 0, 0]),
+            (62, 25, [0, 255, 0]),
+            (112, 25, [128, 127, 0]),
+        ],
+        3,
+    )
+}

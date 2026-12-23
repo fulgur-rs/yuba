@@ -97,6 +97,12 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Current SVG and COLR glyph foreground in this drawing. PDF graphics
+    /// state operators do not save this separate renderer setting.
+    pub fn glyph_foreground(&self) -> [u8; 3] {
+        self.drawing.glyph_foreground
+    }
+
     /// Set the RGB foreground for SVG currentColor and COLR gradient stops.
     /// Defaults to black for each drawing. Solid foreground layers still
     /// inherit the current PDF fill at placement time.

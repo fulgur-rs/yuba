@@ -285,6 +285,15 @@ impl<W: Write> Document<W> {
         }
         Ok(id)
     }
+    /// Number of glyphs in the original face, before subsetting. A handle
+    /// from another document returns `None`. No font data is parsed again.
+    pub fn font_glyph_count(&self, font: FontId) -> Option<u16> {
+        self.fonts
+            .get(font.slot)
+            .filter(|f| f.id == font)
+            .map(|f| f.count)
+    }
+
     pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {
         Some(
             self.fonts
@@ -320,6 +329,11 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<FontId> {
         self.doc
             .register_font_with_palette(data, index, axes, palette)
+    }
+
+    /// See [Document::font_glyph_count].
+    pub fn font_glyph_count(&self, font: FontId) -> Option<u16> {
+        self.doc.font_glyph_count(font)
     }
 
     /// Split large text pages between complete operators without closing

@@ -306,6 +306,11 @@ fn foreign_font_handle_cannot_alias_another_documents_first_font() {
     let local = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     assert_ne!(foreign, local);
     assert!(doc.font_bytes(foreign).is_none());
+    let count = ttf_parser::Face::parse(&bytes, 0)
+        .unwrap()
+        .number_of_glyphs();
+    assert_eq!(doc.font_glyph_count(local), Some(count));
+    assert_eq!(doc.font_glyph_count(foreign), None);
     assert_eq!(local, doc.register_font(bytes.clone(), 0, &[]).unwrap());
     let mut page = doc.start_page(100., 100.).unwrap();
     let glyph = [Glyph {
@@ -314,6 +319,8 @@ fn foreign_font_handle_cannot_alias_another_documents_first_font() {
         y: 50.,
         text: " ",
     }];
+    assert_eq!(page.font_glyph_count(local), Some(count));
+    assert_eq!(page.font_glyph_count(foreign), None);
     assert!(page.draw_glyphs(foreign, 12., &glyph).is_err());
     #[cfg(feature = "text")]
     assert!(page.draw_text(foreign, 12., [0., 0.], "").is_err());
@@ -540,4 +547,18 @@ fn expanded_glyph_stroke_keeps_only_one_text_copy() -> std::io::Result<()> {
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "日");
     Ok(())
+}
+
+#[test]
+fn glyph_foreground_belongs_to_the_current_drawing() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let mut page = doc.start_page(30., 30.).unwrap();
+    assert_eq!(page.glyph_foreground(), [0; 3]);
+    page.set_glyph_foreground([1, 2, 3]);
+    page.begin_group(yuba::PageBox::new(0., 0., 20., 20.))
+        .unwrap();
+    assert_eq!(page.glyph_foreground(), [0; 3]);
+    page.set_glyph_foreground([4, 5, 6]);
+    page.end_group(Default::default()).unwrap();
+    assert_eq!(page.glyph_foreground(), [1, 2, 3]);
 }

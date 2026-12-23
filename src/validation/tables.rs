@@ -3,7 +3,7 @@
 use super::{Diagnostic, Profile};
 use crate::{Role, Tag};
 use pdf_writer::Ref;
-use std::collections::{BTreeMap, BTreeSet, LinkedList};
+use std::collections::{BTreeMap, LinkedList};
 
 enum Event {
     Row(Ref),
@@ -25,8 +25,9 @@ struct Grid {
     width: u64,
     column: u64,
     // Columns are half-open. Only spans covering a future row are stored.
-    intervals: BTreeMap<u64, (u64, Ref)>,
-    expires: BTreeSet<(u64, u64)>,
+    // Merge adjacent intervals for lookup, but expire each cell separately.
+    intervals: BTreeMap<u64, u64>,
+    expires: BTreeMap<(u64, u64), (u64, Ref)>,
     occupied: u64,
     invalid: bool,
 }
@@ -38,13 +39,35 @@ impl Grid {
         {
             errors.width.get_or_insert(id);
         }
-        while let Some(&(last, start)) = self.expires.first() {
+        while let Some((&(last, start), &(end, _))) = self.expires.first_key_value() {
             if last > self.number {
                 break;
             }
             self.expires.pop_first();
-            let (end, _) = self.intervals.remove(&start).unwrap();
+            let (&left, &right) = self.intervals.range(..=start).next_back().unwrap();
+            debug_assert!(right >= end);
+            self.intervals.remove(&left);
+            if left < start {
+                self.intervals.insert(left, start);
+            }
+            if end < right {
+                self.intervals.insert(end, right);
+            }
             self.occupied -= end - start;
+        }
+    }
+
+    fn occupy(&mut self, end: u64, rows: u32, id: Ref) {
+        let last = self.number + u64::from(rows) - 1;
+        self.expires.insert((last, self.column), (end, id));
+        self.occupied += end - self.column;
+        let right = self.intervals.remove(&end).unwrap_or(end);
+        if let Some((_, previous)) = self.intervals.range_mut(..self.column).next_back()
+            && *previous == self.column
+        {
+            *previous = right;
+        } else {
+            self.intervals.insert(self.column, right);
         }
     }
 
@@ -61,21 +84,24 @@ impl Grid {
                 self.width = self.occupied;
             }
             Event::Cell { id, rows, cols } => {
-                while let Some(&(end, _)) = self.intervals.get(&self.column) {
-                    self.column = end;
+                if self.occupied != 0 {
+                    if self.column == 0 {
+                        self.column = self.intervals.get(&0).copied().unwrap_or(0);
+                    } else if let Some((_, &end)) = self.intervals.range(..=self.column).next_back()
+                    {
+                        self.column = self.column.max(end);
+                    }
                 }
                 // Both the number of objects and each positive span fit i32.
                 let end = self.column + u64::from(cols);
-                if self.intervals.range(self.column..end).next().is_some() {
+                // The starting column is free, so a single column always fits.
+                if cols > 1 && self.intervals.range(self.column..end).next().is_some() {
                     errors.overlap.get_or_insert(id);
                     self.invalid = true;
                     return;
                 }
                 if rows > 1 {
-                    self.intervals.insert(self.column, (end, id));
-                    self.expires
-                        .insert((self.number + u64::from(rows) - 1, self.column));
-                    self.occupied += u64::from(cols);
+                    self.occupy(end, rows, id);
                 }
                 self.width += u64::from(cols);
                 self.column = end;
@@ -86,7 +112,7 @@ impl Grid {
     fn finish(mut self, errors: &mut Errors) {
         if !self.invalid {
             self.end_row(errors);
-            if let Some((_, &(_, id))) = self.intervals.first_key_value() {
+            if let Some((_, &(_, id))) = self.expires.first_key_value() {
                 errors.span.get_or_insert(id);
             }
         }
@@ -253,7 +279,8 @@ mod tests {
             tables.close(row);
             assert_eq!(tables.open.len(), 1);
             assert!(tables.open[&table].after.is_empty());
-            assert_eq!(tables.grids[&table].intervals.len(), 2);
+            assert_eq!(tables.grids[&table].intervals.len(), 1);
+            assert_eq!(tables.grids[&table].expires.len(), 2);
             assert_eq!(tables.grids[&table].width, 2 * i32::MAX as u64 + 1);
         }
         tables.close(table);
@@ -282,5 +309,37 @@ mod tests {
         let mut issues = Vec::new();
         tables.report(&mut issues);
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn contiguous_spans_expire_independently() {
+        let mut grid = Grid::default();
+        let mut errors = Errors::default();
+        let mut id = 0;
+        for (cells, expected) in [
+            (&[3, 2, 4, 1][..], 1),
+            (&[1][..], 1),
+            (&[1, 1][..], 2),
+            (&[1, 1, 1][..], 1),
+        ] {
+            id += 1;
+            grid.apply(Event::Row(Ref::new(id)), &mut errors);
+            for &rows in cells {
+                id += 1;
+                grid.apply(
+                    Event::Cell {
+                        id: Ref::new(id),
+                        rows,
+                        cols: 1,
+                    },
+                    &mut errors,
+                );
+            }
+            assert_eq!(grid.intervals.len(), expected);
+        }
+        grid.finish(&mut errors);
+        assert!(errors.overlap.is_none());
+        assert!(errors.span.is_none());
+        assert!(errors.width.is_none());
     }
 }

@@ -19,8 +19,10 @@ fn layers(paint: &[u8], clip: bool) -> Arc<Vec<u8>> {
         colr.extend([1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 12, 1]);
         colr.extend(words(&[0, 0, 600, 1000]));
     }
-    let mut cpal = words(&[0, 1, 2, 2, 0, 16, 0, 1]);
-    cpal.extend([0, 0, 255, 255, 0, 255, 0, 255]);
+    let mut cpal = words(&[0, 2, 2, 4, 0, 16, 0, 2]);
+    cpal.extend([
+        0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255,
+    ]);
     fixture(vec![(b"COLR", colr), (b"CPAL", cpal)])
 }
 
@@ -199,5 +201,154 @@ fn fully_transparent_layer_skips_outline_form() -> Test {
             .count(),
         2
     );
+    Ok(())
+}
+
+fn gradient(format: u8, geometry: [u16; 6], extend: u8) -> Arc<Vec<u8>> {
+    let mut paint = vec![10, 0, 0, 6, 0, 3, format, 0, 0, 16];
+    paint.extend(words(&geometry));
+    paint.push(extend);
+    paint.extend(words(&[2, 0, 0, 0x4000, 0x4000, 1, 0x4000]));
+    layered(&paint)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn linear_projection_uses_third_point() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(gradient(4, [400, 0, 700, 0, 700, 1000], 0), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (60, 50, [235, 0, 113]),
+            (60, 90, [176, 0, 198]),
+            (60, 10, [255, 0, 0]),
+            (80, 10, [255; 3]),
+        ],
+        10,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn radial_reflect_reuses_a_short_color_line() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(gradient(6, [550, 500, 0, 550, 500, 200], 2), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (55, 40, [188, 0, 188]),
+            (55, 20, [188, 0, 188]),
+            (55, 15, [225, 0, 137]),
+        ],
+        12,
+    )
+}
+
+#[test]
+fn expanded_stops_consume_paint_budget() -> Test {
+    let font = gradient(4, [400, 0, 700, 0, 400, 1000], 0);
+    for limit in [6, 7, 128] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_color_glyph_layer_limit(Some(limit));
+        let id = doc.register_font(font.clone(), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        assert_eq!(p.draw_glyphs(id, 100., &[GLYPH]).is_ok(), limit == 128);
+        if limit == 128 {
+            p.finish()?;
+            doc.finish()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn repeated_half_opacity_gradient_follows_translation() -> Test {
+    let mut paint = vec![14, 0, 0, 8, 0, 100, 0, 0, 10, 0, 0, 6, 0, 3, 4, 0, 0, 16];
+    paint.extend(words(&[400, 0, 700, 0, 400, 1000]));
+    paint.push(1);
+    paint.extend(words(&[2, 0x1000, 0, 0x2000, 0x3000, 1, 0x2000]));
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(layered(&paint), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (45, 50, [255; 3]),
+            (55, 50, [184, 127, 245]),
+            (60, 50, [245, 127, 184]),
+            (75, 50, [245, 127, 184]),
+        ],
+        10,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sweep_half_turn_padding_and_reflection() -> Test {
+    for (extend, last) in [(0, [0, 0, 255]), (1, [188, 0, 188]), (2, [188, 0, 188])] {
+        let mut paint = vec![10, 0, 0, 6, 0, 3, 8, 0, 0, 12];
+        paint.extend(words(&[550, 500, 0xc000, 0]));
+        paint.push(extend);
+        paint.extend(words(&[2, 0, 0, 0x4000, 0x4000, 1, 0x4000]));
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(layered(&paint), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[GLYPH])?;
+        p.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            100,
+            100,
+            &[
+                (55, 20, [188, 0, 188]),
+                (55, 80, last),
+                (
+                    65,
+                    60,
+                    match extend {
+                        0 => [0, 0, 255],
+                        1 => [137, 0, 225],
+                        _ => [225, 0, 137],
+                    },
+                ),
+            ],
+            13,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn degenerate_radial_gradient_skips_just_one_layer() -> Test {
+    for geometry in [[550, 500, 300, 550, 500, 300], [550, 500, 0, 850, 500, 0]] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(gradient(6, geometry, 0), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[GLYPH])?;
+        p.finish()?;
+        let output = doc.finish()?;
+        assert_eq!(
+            String::from_utf8_lossy(&output)
+                .matches("/Subtype /Form")
+                .count(),
+            2
+        );
+    }
     Ok(())
 }

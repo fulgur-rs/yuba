@@ -78,6 +78,16 @@ impl<W: Write> Document<W> {
         interval: std::ops::Range<f32>,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
+        self.register_periodic_gradient(shape, interval, stops, false)
+    }
+
+    pub(crate) fn register_periodic_gradient(
+        &mut self,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+        reflect: bool,
+    ) -> Result<GradientId> {
         let start = f64::from(interval.start);
         let period = f64::from(interval.end) - start;
         let span = period.recip() as f32;
@@ -86,9 +96,9 @@ impl<W: Write> Document<W> {
         }
         let periods = spread::Periods {
             shape,
-            start: (-start / period).rem_euclid(1.) as f32,
+            start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
             span,
-            reflect: false,
+            reflect,
         };
         self.register_shading(shape, stops, Some(periods))
     }

@@ -1,5 +1,6 @@
 //! Evaluate paint graphs iteratively. Keep a cursor per layer list, so a
 //! large branch factor cannot multiply the size of the pending stack.
+mod brush;
 use super::*;
 use read_fonts::tables::colr::{ClipBox, Colr, Paint};
 use std::collections::HashSet;
@@ -104,17 +105,10 @@ impl<W: Write> Page<'_, W> {
                     if key >= face.number_of_glyphs() {
                         return Err(invalid("invalid layer glyph"));
                     }
-                    let Paint::Solid(s) = g.paint().map_err(bad)? else {
-                        return Err(invalid("unsupported COLR glyph brush"));
-                    };
-                    left = left
-                        .checked_sub(1)
-                        .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
-                    let c = palette.color(s.palette_index())?;
-                    let alpha = s.alpha().to_f32().clamp(0., 1.);
-                    if alpha == 0. || c.is_some_and(|c| c.alpha() == 0) {
+                    let Some(brush) = brush::resolve(g.paint().map_err(bad)?, &palette, &mut left)?
+                    else {
                         continue;
-                    }
+                    };
                     if let Some(group) = self.layer_outline(id, face, key, outlines)? {
                         if !explicit && !t.is_identity() {
                             extend_bounds(&mut bounds, outlines, t)?;
@@ -122,7 +116,7 @@ impl<W: Write> Page<'_, W> {
                         self.content()
                             .save_state()
                             .transform(crate::paint::matrix(t));
-                        self.paint_layer(&group, c, alpha)?;
+                        brush.draw(self, &group, outlines)?;
                         self.content().restore_state();
                     }
                 }

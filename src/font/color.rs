@@ -48,7 +48,7 @@ impl Glyphs {
 
 impl<W: Write> Document<W> {
     /// Limit the number of layers in a newly painted COLR glyph.
-    /// For version 1 count expanded paint nodes (default 65,536). For v0
+    /// For version 1 count expanded paint nodes and gradient stops (default 65,536). For v0
     /// count layers (default limited only by the font format). None resets both.
     pub fn set_color_glyph_layer_limit(&mut self, limit: Option<usize>) {
         self.color_glyph_layer_limit = limit;

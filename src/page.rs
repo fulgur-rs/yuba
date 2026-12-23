@@ -339,7 +339,8 @@ impl<'a, W: Write> Page<'a, W> {
         self.finish_with(|_| {}).map(|_| ())
     }
     /// Add attributes not already supplied by page settings or the writer.
-    /// The writer owns Parent, Contents and Resources.
+    /// The writer owns Parent, Contents and Resources. For checked PDF/A-2
+    /// and later the writer also sets Group for the page blending space.
     pub fn finish_with(
         self,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
@@ -468,6 +469,9 @@ impl<'a, W: Write> Page<'a, W> {
                 w.page_object(id, |c| {
                     let mut p = c.page(id);
                     p.parent(parent);
+                    if doc.colors.page_blending {
+                        doc.colors.write(p.group().transparency().color_space(), 3);
+                    }
                     marks.write(&mut p);
                     self.drawing.settings.write(&mut p);
                     if let Some(stream) = single {

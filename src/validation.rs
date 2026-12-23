@@ -165,6 +165,10 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         )?;
         if targets.archive.is_some() {
             doc.use_srgb()?;
+            // PDF/A-2 and later need a page blending space when transparent
+            // content is present without a PDF/A output intent. Referenced
+            // forms can be defined after the page has left the writer.
+            doc.colors.page_blending = version != (1, 4);
         }
         doc.view.display_title = targets.ua1;
         Ok(doc)

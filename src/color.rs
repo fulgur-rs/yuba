@@ -36,6 +36,7 @@ pub(crate) struct Profiles {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Defaults {
+    pub page_blending: bool,
     gray: Option<Ref>,
     rgb: Option<Ref>,
     cmyk: Option<Ref>,

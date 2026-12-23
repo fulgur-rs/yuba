@@ -129,6 +129,17 @@ mod external {
             for (i, line) in ["渡り鳥の観察記録", "飛び立つ鶴"].into_iter().enumerate()
             {
                 let mut page = doc.start_page(420., 220.)?;
+                if !matches!(archive, A1a | A1b) {
+                    page.begin_artifact(yuba::ArtifactType::Layout)?;
+                    page.with_transparency(yuba::Transparency::opacity(0.5), |p| {
+                        p.content()
+                            .set_fill_rgb(0., 0., 1.)
+                            .rect(20., 10., 80., 8.)
+                            .fill_nonzero();
+                        Ok(())
+                    })?;
+                    page.end_mark()?;
+                }
                 page.begin_tag(if i == 0 { &link } else { &para })?;
                 page.draw_text(id, 15., [24., 130.], line)?;
                 page.end_mark()?;

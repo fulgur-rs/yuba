@@ -916,7 +916,31 @@ pub struct DeferredAnnotations {
     owner: Arc<()>,
     page: Ref,
     pub(crate) array: Ref,
-    objects: Vec<Ref>,
+    objects: Vec<Option<Ref>>,
+}
+
+/// A logical position in one page's annotation array, independent of the
+/// order in which the annotations are written.
+#[must_use = "unfilled slots are omitted from the finished annotation array"]
+pub struct AnnotationSlot {
+    owner: Arc<()>,
+    array: Ref,
+    index: usize,
+}
+
+impl DeferredAnnotations {
+    /// Leave room for an optional annotation whose target is still unknown.
+    /// No PDF object is allocated. Use [Document::fill_annotation] once the
+    /// target resolves, or leave the slot empty to omit the annotation.
+    pub fn reserve_slot(&mut self) -> AnnotationSlot {
+        let index = self.objects.len();
+        self.objects.push(None);
+        AnnotationSlot {
+            owner: self.owner.clone(),
+            array: self.array,
+            index,
+        }
+    }
 }
 
 impl<W: Write> Document<W> {
@@ -978,16 +1002,42 @@ impl<W: Write> Document<W> {
             return Err(invalid("foreign annotation array"));
         }
         let object = self.emit_annotation(list.page, tag, write)?;
-        list.objects.push(object);
+        list.objects.push(Some(object));
         Ok(object)
     }
-    /// Write the array even if no destinations resolved.
+    /// Emit an annotation at a reserved position. Foreign and already filled
+    /// slots are rejected before calling the writer. See [Self::add_annotation].
+    pub fn fill_annotation(
+        &mut self,
+        list: &mut DeferredAnnotations,
+        slot: &AnnotationSlot,
+        tag: Option<&TagId>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &list.owner)
+            || !Arc::ptr_eq(&self.owner, &slot.owner)
+            || slot.array != list.array
+        {
+            return Err(invalid("foreign annotation slot"));
+        }
+        let entry = &mut list.objects[slot.index];
+        if entry.is_some() {
+            return Err(invalid("annotation slot already filled"));
+        }
+        let object = self.emit_annotation(list.page, tag, write)?;
+        *entry = Some(object);
+        Ok(object)
+    }
+    /// Write the array in reservation order, omitting unfilled slots.
+    /// Call this even if no destinations resolved.
     pub fn finish_annotations(&mut self, list: DeferredAnnotations) -> Result<()> {
         if !Arc::ptr_eq(&self.owner, &list.owner) {
             return Err(invalid("foreign annotation array"));
         }
         self.writer.object(list.array, |c| {
-            c.indirect(list.array).array().items(list.objects);
+            c.indirect(list.array)
+                .array()
+                .items(list.objects.into_iter().flatten());
         })
     }
 }

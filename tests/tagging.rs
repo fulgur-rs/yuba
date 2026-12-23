@@ -845,3 +845,52 @@ fn closed_cells_keep_only_distinct_header_keys_in_the_index() {
     doc.start_page(10., 10.).unwrap().finish().unwrap();
     doc.finish().unwrap();
 }
+
+#[test]
+fn annotation_slots_preserve_reading_order_across_late_bindings() -> std::io::Result<()> {
+    fn list(doc: &mut Document<Vec<u8>>) -> std::io::Result<yuba::DeferredAnnotations> {
+        let mut page = doc.start_page(100., 100.)?;
+        let list = page.defer_annotations()?;
+        page.finish()?;
+        Ok(list)
+    }
+    let mut doc = Document::new(Vec::new())?;
+    let mut first = list(&mut doc)?;
+    let slot = first.reserve_slot();
+    let missing = first.reserve_slot();
+    let draw = |a: &mut pdf_writer::writers::Annotation<'_>| {
+        a.subtype(AnnotationType::Text)
+            .rect(Rect::new(10., 10., 20., 20.));
+    };
+    let early = doc.add_annotation(&mut first, None, draw)?;
+    let mut other = Document::new(Vec::new())?;
+    let mut foreign = list(&mut other)?;
+    let wrong = foreign.reserve_slot();
+    assert!(
+        doc.fill_annotation(&mut first, &wrong, None, |_| panic!())
+            .is_err()
+    );
+    assert!(
+        other
+            .fill_annotation(&mut first, &slot, None, |_| panic!())
+            .is_err()
+    );
+    let mut second = list(&mut doc)?;
+    let wrong = second.reserve_slot();
+    assert!(
+        doc.fill_annotation(&mut first, &wrong, None, |_| panic!())
+            .is_err()
+    );
+    let late = doc.fill_annotation(&mut first, &slot, None, draw)?;
+    assert!(
+        doc.fill_annotation(&mut first, &slot, None, |_| panic!())
+            .is_err()
+    );
+    drop(missing);
+    doc.finish_annotations(first)?;
+    doc.finish_annotations(second)?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains(&format!("[{} 0 R {} 0 R]", late.get(), early.get())));
+    Ok(())
+}

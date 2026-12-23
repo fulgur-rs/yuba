@@ -262,6 +262,8 @@ PDF 1.6 以降では `Tag::table_headers` に `Some(Box::new(TableHeaders { id, 
 
 前方リンクなど、注釈の有無や宛先が後から分かる場合には `let mut links = page.defer_annotations()?;` で注釈配列を予約し、ページを確定します。宛先が判明したら `doc.add_annotation(&mut links, Some(&link_tag), |a| { ... })?` で注釈を書き出し、最後に `doc.finish_annotations(links)?` で配列を確定します。タグを付けない場合は第 2 引数を `None` にします。リンク先が一つも見つからない場合も空の配列を確定してください。
 
+確定済みの外部リンクと未確定の内部リンクが混在する場合は、内部リンクの位置で `let slot = links.reserve_slot();` を呼びます。外部リンクは `add_annotation` ですぐに出力できます。後から `doc.fill_annotation(&mut links, &slot, tag, |a| { ... })?` で内部リンクを出力すると、注釈配列には予約した順に並びます。未解決のまま残した位置は配列から省かれ、未定義の PDF オブジェクトは生じません。
+
 次の例では日本語の段落を 2 ページに分けて出力します。構造ツリーには見出しと段落が入り、ページ番号は除外されます。本文のマーク付けと読み順は呼び出し側が管理します。PDF/UA の適合性検証と適合宣言は行いません。
 
 ```sh

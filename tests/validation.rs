@@ -141,14 +141,14 @@ mod external {
                     10,
                     20,
                     30,
-                    if matches!(archive, A1a | A1b) {
-                        255
-                    } else {
-                        128
-                    },
+                    if matches!(archive, A1a | A1b) { 0 } else { 128 },
+                    10,
+                    20,
+                    30,
+                    255,
                 ];
                 let image = page.register_pixels_with_options(
-                    1,
+                    2,
                     1,
                     yuba::PixelFormat::Rgba,
                     &pixels,
@@ -776,5 +776,85 @@ fn archive_normalizes_image_interpolation_before_deduplication() -> io::Result<(
             assert_eq!(a == b, archive.is_some(), "{format:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn pdfa1_soft_masks_reject_without_false_claims() -> io::Result<()> {
+    use yuba::PixelFormat;
+    for mode in [Mode::Report, Mode::Strict] {
+        let mut out = vec![];
+        let targets = Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        };
+        let mut doc = Document::new_checked(&mut out, targets, Accept(io::sink()))?;
+        for n in [2, 40_000] {
+            let mut pixels = [20, 0].repeat(n as usize);
+            *pixels.last_mut().unwrap() = 128;
+            let image = doc.register_pixels(n, 1, PixelFormat::GrayAlpha, &pixels)?;
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_image(image, yuba::PageBox::new(0., 0., 100., 100.))?;
+            page.finish()?;
+        }
+        let result = doc.finish_checked(&Metadata::default(), mode, |_| {});
+        let errors = match mode {
+            Mode::Report => {
+                let (_, errors) = result?;
+                assert!(out.ends_with(b"%%EOF\n"));
+                errors
+            }
+            Mode::Strict => {
+                let error = result.unwrap_err();
+                assert!(!out.ends_with(b"%%EOF\n"));
+                error
+                    .into_inner()
+                    .unwrap()
+                    .downcast::<Rejected>()
+                    .unwrap()
+                    .0
+            }
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].rule, "yuba.image-soft-mask");
+        assert_eq!(errors[0].profile, Profile::Archive(PdfA::A1b));
+        let pdf = String::from_utf8_lossy(&out);
+        assert!(pdf.contains("/SMask "));
+        assert!(!pdf.contains("pdfaid:part"));
+    }
+    Ok(())
+}
+
+#[test]
+fn archival_stencils_are_reused_and_opaque_images_omit_masks() -> io::Result<()> {
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        },
+        Accept(io::sink()),
+    )?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(30., 10.)?;
+        for (i, alpha) in [0, 255].into_iter().enumerate() {
+            let image = page.register_pixels_with_options(
+                1,
+                1,
+                yuba::PixelFormat::GrayAlpha,
+                &[42, alpha],
+                Default::default(),
+            )?;
+            let x = 10. * i as f32;
+            page.draw_image(image, yuba::PageBox::new(x, 0., x + 10., 10.))?;
+        }
+        page.finish()?;
+    }
+    assert_eq!(doc.stats().images, 2);
+    let (bytes, _) = doc.finish_checked(&Metadata::default(), Mode::Strict, |_| {})?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/ImageMask true").count(), 1);
+    assert_eq!(text.matches("/Mask ").count(), 1);
+    assert!(!text.contains("/SMask "));
     Ok(())
 }

@@ -330,6 +330,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// default XMP text, title display and the first Figure and Formula missing
     /// alternative text or replacement text. The first invalid parent-child
     /// relationship in each of lists, tables and tables of contents is reported.
+    /// PDF/A-1 reports the first image soft mask.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
     /// These checks cover only part of each profile and still require a verifier.
@@ -350,6 +351,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let root = self.catalog;
         let version = self.version();
         let pages = self.pages;
+        let first_soft_mask = self.first_soft_mask;
         let files = self.files.associations();
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
@@ -381,6 +383,18 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
         targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
+        if let (Some(profile @ (PdfA::A1a | PdfA::A1b)), Some(mask)) =
+            (targets.archive, first_soft_mask)
+        {
+            diagnostics.push(Diagnostic {
+                profile: Profile::Archive(profile),
+                rule: "yuba.image-soft-mask".into(),
+                message: format!(
+                    "PDF/A-1 prohibits image soft masks (first mask object {})",
+                    mask.get()
+                ),
+            });
+        }
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;
         } else if mode == Mode::Report {

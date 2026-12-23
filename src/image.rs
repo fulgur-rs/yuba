@@ -46,6 +46,12 @@ enum PlaneData<'a> {
     Samples(&'a mut dyn Read),
 }
 
+#[derive(Clone, Copy)]
+enum Mask {
+    Soft(Ref),
+    Stencil(Ref),
+}
+
 struct ImagePlane {
     width: u32,
     height: u32,
@@ -53,11 +59,86 @@ struct ImagePlane {
 }
 
 impl ImagePlane {
+    fn mask<W: Write>(
+        &self,
+        writer: &mut crate::writer::Writer<W>,
+        data: &[u8],
+        stride: usize,
+        pdfa1: bool,
+    ) -> Result<Option<Mask>> {
+        let alpha = data.chunks_exact(stride).map(|p| p[stride - 1]);
+        let mut remaining = alpha.clone();
+        match remaining.find(|&a| a != 255) {
+            None => return Ok(None),
+            // PDF/A-1 can represent binary coverage exactly with a stencil.
+            // Never quantize partial coverage to obtain a conformance claim.
+            Some(0) if pdfa1 && remaining.all(|a| matches!(a, 0 | 255)) => {
+                return self.stencil(writer, data, stride).map(Some);
+            }
+            _ => {}
+        }
+        let mut samples = Samples(alpha);
+        let gray = Space {
+            channels: 1,
+            profile: None,
+        };
+        let id = if data.len() >= crate::writer::BATCH_BYTES {
+            self.write(writer, gray, None, PlaneData::Samples(&mut samples))?
+        } else {
+            let mut compressed = ZlibEncoder::new(Vec::new(), Compression::fast());
+            std::io::copy(&mut samples, &mut compressed)?;
+            self.write(
+                writer,
+                gray,
+                None,
+                PlaneData::Deflated(&compressed.finish()?),
+            )?
+        };
+        Ok(Some(Mask::Soft(id)))
+    }
+
+    /// Explicit masks have one bit per sample, MSB first, with each row
+    /// padded separately. Zero paints through the stencil.
+    fn stencil<W: Write>(
+        &self,
+        writer: &mut crate::writer::Writer<W>,
+        data: &[u8],
+        stride: usize,
+    ) -> Result<Mask> {
+        let mut packed = Samples(
+            data.chunks_exact(self.width as usize * stride)
+                .flat_map(|row| {
+                    row.chunks(8 * stride).map(|block| {
+                        block
+                            .chunks_exact(stride)
+                            .enumerate()
+                            .fold(0u8, |byte, (i, pixel)| {
+                                byte | (u8::from(pixel[stride - 1] == 0) << (7 - i))
+                            })
+                    })
+                }),
+        );
+        let ascii = writer.ascii;
+        let (id, ()) = writer.stream(
+            |dict| {
+                dict.pair(Name(b"Type"), Name(b"XObject"))
+                    .pair(Name(b"Subtype"), Name(b"Image"))
+                    .pair(Name(b"Width"), self.width as i32)
+                    .pair(Name(b"Height"), self.height as i32)
+                    .pair(Name(b"BitsPerComponent"), 1)
+                    .pair(Name(b"ImageMask"), true);
+                crate::stream_data::filters(dict, ascii, Some(Name(b"FlateDecode")));
+            },
+            |out| crate::stream_data::copy(&mut packed, out, ascii, true),
+        )?;
+        Ok(Mask::Stencil(id))
+    }
+
     fn write<W: Write>(
         &self,
         writer: &mut crate::writer::Writer<W>,
         space: Space,
-        mask: Option<Ref>,
+        mask: Option<Mask>,
         data: PlaneData<'_>,
     ) -> Result<Ref> {
         let ascii = writer.ascii;
@@ -85,8 +166,14 @@ impl ImagePlane {
                 if self.interpolate {
                     image.interpolate(true);
                 }
-                if let Some(mask) = mask {
-                    image.s_mask(mask);
+                match mask {
+                    Some(Mask::Soft(id)) => {
+                        image.s_mask(id);
+                    }
+                    Some(Mask::Stencil(id)) => {
+                        image.stencil_mask(id);
+                    }
+                    None => {}
                 }
             })?;
             return Ok(id);
@@ -106,8 +193,14 @@ impl ImagePlane {
                 if self.interpolate {
                     dict.pair(Name(b"Interpolate"), true);
                 }
-                if let Some(id) = mask {
-                    dict.pair(Name(b"SMask"), id);
+                match mask {
+                    Some(Mask::Soft(id)) => {
+                        dict.pair(Name(b"SMask"), id);
+                    }
+                    Some(Mask::Stencil(id)) => {
+                        dict.pair(Name(b"Mask"), id);
+                    }
+                    None => {}
                 }
                 crate::stream_data::filters(dict, ascii, Some(filter));
                 if let Some(channels) = predictor {
@@ -241,21 +334,16 @@ impl<W: Write> Document<W> {
             height,
             interpolate,
         };
+        let mask = if alpha {
+            let pdfa1 = self.archival && self.version() == (1, 4);
+            plane.mask(&mut self.writer, data, stride, pdfa1)?
+        } else {
+            None
+        };
+        if let Some(Mask::Soft(id)) = mask {
+            self.first_soft_mask.get_or_insert(id);
+        }
         if data.len() >= crate::writer::BATCH_BYTES {
-            let mask = if alpha && data.chunks_exact(stride).any(|p| p[colors] != 255) {
-                let mut samples = Samples(data.chunks_exact(stride).map(|p| p[colors]));
-                Some(plane.write(
-                    &mut self.writer,
-                    Space {
-                        channels: 1,
-                        profile: None,
-                    },
-                    None,
-                    PlaneData::Samples(&mut samples),
-                )?)
-            } else {
-                None
-            };
             let emit = |samples: &mut dyn Read| {
                 plane.write(&mut self.writer, space, mask, PlaneData::Samples(samples))
             };
@@ -274,32 +362,14 @@ impl<W: Write> Document<W> {
         }
         // Separate the planes in fixed blocks, without allocating a second raster.
         let mut pixels = ZlibEncoder::new(Vec::new(), Compression::fast());
-        let mut mask = None;
         if alpha {
             let mut rgb = [0; 4096 * 3];
-            let mut opacity = [0; 4096];
-            let mut gray = ZlibEncoder::new(Vec::new(), Compression::fast());
-            let mut opaque = true;
             for block in data.chunks(4096 * stride) {
                 let n = block.len() / stride;
-                for (i, p) in block.chunks_exact(stride).enumerate() {
-                    rgb[i * colors..(i + 1) * colors].copy_from_slice(&p[..colors]);
-                    opacity[i] = p[colors];
-                    opaque &= p[colors] == 255;
+                for (dst, pixel) in rgb.chunks_exact_mut(colors).zip(block.chunks_exact(stride)) {
+                    dst.copy_from_slice(&pixel[..colors]);
                 }
                 pixels.write_all(&rgb[..n * colors])?;
-                gray.write_all(&opacity[..n])?;
-            }
-            if !opaque {
-                mask = Some(plane.write(
-                    &mut self.writer,
-                    Space {
-                        channels: 1,
-                        profile: None,
-                    },
-                    None,
-                    PlaneData::Deflated(&gray.finish()?),
-                )?);
             }
         } else {
             pixels.write_all(data)?;

@@ -1,3 +1,5 @@
+#[cfg(feature = "verapdf")]
+mod common;
 use std::sync::Arc;
 use yuba::{Document, PageBox, PixelFormat};
 
@@ -303,4 +305,83 @@ fn large_jpeg_keeps_original_bytes_in_both_modes() -> Result<(), Box<dyn std::er
         assert!(!pdf.any_warnings());
     }
     Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF, Poppler and Ghostscript"]
+fn archival_binary_masks_preserve_row_padding_and_polarity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        },
+        verifier,
+    )?;
+    let mut page = doc.start_page(180., 80.)?;
+    page.content()
+        .set_fill_rgb(0., 1., 0.)
+        .rect(0., 0., 180., 80.)
+        .fill_nonzero();
+    for (y, rows, format) in [
+        (40., 2, PixelFormat::Rgba),
+        (0., 4000, PixelFormat::GrayAlpha),
+    ] {
+        let mut pixels = vec![];
+        for row in 0..rows {
+            for x in 0..9 {
+                let a = if (x == 0 || x == 8) == (row < rows / 2) {
+                    255
+                } else {
+                    0
+                };
+                if format == PixelFormat::Rgba {
+                    pixels.extend([255, 0, 0, a]);
+                } else {
+                    pixels.extend([0, a]);
+                }
+            }
+        }
+        let id = page.register_pixels_with_options(9, rows, format, &pixels, Default::default())?;
+        page.draw_image(id, PageBox::new(0., y, 180., y + 40.))?;
+    }
+    page.finish()?;
+    let (bytes, errors) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("Mask"),
+            created: Some("2026-02-01".parse()?),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(errors.is_empty(), "{errors:?}");
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/ImageMask true").count(), 2);
+    assert!(!pdf.contains("/SMask "));
+    let green = [0, 255, 0];
+    let red = [255, 0, 0];
+    common::check_pixels(
+        bytes,
+        180,
+        80,
+        &[
+            (10, 10, red),
+            (90, 10, green),
+            (170, 10, red),
+            (10, 30, green),
+            (90, 30, red),
+            (170, 30, green),
+            (10, 50, [0; 3]),
+            (90, 50, green),
+            (170, 50, [0; 3]),
+            (10, 70, green),
+            (90, 70, [0; 3]),
+        ],
+        3,
+    )
 }

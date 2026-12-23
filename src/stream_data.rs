@@ -9,6 +9,41 @@ use std::{
 pub(crate) struct StreamData<'a>(Cow<'a, [u8]>);
 
 impl<W: Write> Writer<W> {
+    /// Keep small streams in the object batch. For larger payloads, write
+    /// the filters directly to the sink and resolve Length afterwards.
+    pub(crate) fn write_payload(
+        &mut self,
+        id: pdf_writer::Ref,
+        mut bytes: &[u8],
+        compress: bool,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>, bool),
+    ) -> Result<()> {
+        if bytes.len() >= crate::writer::BATCH_BYTES {
+            let ascii = self.ascii && (compress || !bytes.is_ascii());
+            return self.stream_at(
+                id,
+                |d| dict(d, ascii),
+                |out| copy(&mut bytes, out, ascii, compress),
+            );
+        }
+        let compressed;
+        let payload = if compress {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(bytes)?;
+            compressed = z.finish()?;
+            &compressed[..]
+        } else {
+            bytes
+        };
+        let encoded = self.stream_data(payload)?;
+        self.object(id, |chunk| {
+            dict(
+                &mut chunk.stream(id, encoded.bytes()),
+                encoded.ascii_encoded(),
+            );
+        })
+    }
+
     pub(crate) fn stream_data<'a>(&self, bytes: &'a [u8]) -> Result<StreamData<'a>> {
         i32::try_from(bytes.len()).map_err(|_| invalid("stream too long"))?;
         if self.ascii && !bytes.is_ascii() {
@@ -20,7 +55,6 @@ impl<W: Write> Writer<W> {
 }
 
 impl StreamData<'_> {
-    #[cfg(feature = "pdf")]
     pub fn ascii_encoded(&self) -> bool {
         matches!(self.0, Cow::Owned(_))
     }

@@ -167,15 +167,9 @@ impl<W: Write> Document<W> {
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
         let contents = data.form_data(&input.page, source.limits)?;
-        let contents = match contents {
-            std::borrow::Cow::Owned(bytes) => {
-                std::borrow::Cow::Owned(crate::page::encode(bytes, self.compress)?)
-            }
-            borrowed => borrowed,
-        };
-        let encoded = self.writer.stream_data(&contents)?;
         let single = data.single();
-        let ascii = encoded.ascii_encoded();
+        // Only an existing filter chain needs its references collected.
+        let ascii = single.is_some() && self.writer.ascii && !contents.is_ascii();
         let id = match reserved {
             Some(id) => id,
             None => self.reserve()?,
@@ -189,16 +183,27 @@ impl<W: Write> Document<W> {
                 limits: source.limits,
             };
             graph.copy(self, &data, graph::Target::Form { ascii })?;
-            self.object(id, |c| {
-                let mut form = c.form_xobject(id, encoded.bytes());
-                form.bbox(data.crop).matrix(matrix);
-                graph.resources(&mut form, &data);
-                if let Some(s) = single {
-                    graph.filters(&mut form, s, ascii)
-                } else {
-                    encoded.filters(&mut form, compress.then_some(Name(b"FlateDecode")));
-                }
-            })?;
+            self.writer.write_payload(
+                id,
+                &contents,
+                single.is_none() && compress,
+                |form, ascii| {
+                    form.pair(Name(b"Type"), Name(b"XObject"));
+                    form.pair(Name(b"Subtype"), Name(b"Form"));
+                    form.pair(Name(b"BBox"), data.crop);
+                    form.insert(Name(b"Matrix")).array().items(matrix);
+                    graph.resources(form, &data);
+                    if let Some(s) = single {
+                        graph.filters(form, s, ascii)
+                    } else {
+                        crate::stream_data::filters(
+                            form,
+                            ascii,
+                            compress.then_some(Name(b"FlateDecode")),
+                        );
+                    }
+                },
+            )?;
             self.writer.drain()
         })();
         result.inspect_err(|_| self.writer.invalidate())?;

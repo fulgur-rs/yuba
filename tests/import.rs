@@ -999,3 +999,91 @@ fn damaged_ascii_and_run_length_segments_never_become_partial_forms() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn large_imported_resources_and_forms_use_bounded_writes() -> Test {
+    #[derive(Default)]
+    struct Sink(Vec<u8>, usize);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1 = self.1.max(bytes.len());
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut input = source();
+    let pixels = [0, 0, 255].repeat(256 * 256);
+    let comments = b"%\xff\x80\n".repeat(40_000);
+    for stream in input
+        .objects
+        .values_mut()
+        .filter_map(|obj| obj.as_stream_mut().ok())
+    {
+        if stream.dict.has_type(b"XObject") {
+            stream.dict.set("Width", 256);
+            stream.dict.set("Height", 256);
+            stream.set_plain_content(pixels.clone());
+        } else if stream.content.starts_with(b"1 0 0") {
+            stream.set_plain_content([comments.as_slice(), &stream.content].concat());
+        }
+    }
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        for ascii in [false, true] {
+            for compress in [false, true] {
+                let mut doc = if ascii {
+                    Document::new_ascii(Sink::default(), (1, 7))?
+                } else {
+                    Document::new(Sink::default())?
+                };
+                doc.compress_content(compress);
+                let mut src = match file {
+                    #[cfg(feature = "flpdf")]
+                    true => {
+                        let mut buffer = Vec::new();
+                        input.clone().save_to(&mut buffer)?;
+                        doc.open_pdf_source(Cursor::new(buffer), Limits::default())?
+                    }
+                    _ => doc.pdf_source(&input, Limits::default())?,
+                };
+                doc.import_page(&mut src, 0)?;
+                doc.import_page(&mut src, 1)?;
+                doc.append_pdf_page(&mut src, 0)?;
+                let Sink(bytes, largest) = doc.finish()?;
+                assert!(largest <= 65536, "largest write {largest}");
+                assert!(!ascii || bytes.is_ascii());
+                let out = lopdf::Document::load_mem(&bytes)?;
+                let mut counts = [0; 2];
+                for stream in out.objects.values().filter_map(|o| o.as_stream().ok()) {
+                    match stream.dict.get(b"Subtype").and_then(Object::as_name) {
+                        Ok(b"Image") => {
+                            assert_eq!(stream.get_plain_content()?, pixels);
+                            counts[0] += 1;
+                        }
+                        Ok(b"Form") => {
+                            assert!(stream.get_plain_content()?.starts_with(&comments));
+                            counts[1] += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(counts, [1, 2]);
+                let mut strict = flpdf::Pdf::open_with_options(
+                    Cursor::new(bytes),
+                    flpdf::PdfOpenOptions {
+                        repair: false,
+                        ..Default::default()
+                    },
+                )?;
+                strict.get_all_objects()?;
+                assert!(!strict.any_warnings());
+            }
+        }
+    }
+    Ok(())
+}

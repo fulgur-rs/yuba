@@ -290,7 +290,8 @@ fn invalid_periods_do_not_allocate_objects() -> std::io::Result<()> {
         Gradient::Linear([0., 0., 0., 0.]),
         Gradient::Linear([0., 0., f32::from_bits(1), 0.]),
         Gradient::Radial([0., 0., -1., 0., 0., 1.]),
-        Gradient::Radial([0., 0., 1., 1., 0., 1.]),
+        Gradient::Radial([0., 0., 1., 0., 0., 1.]),
+        Gradient::Radial([0., 0., 0., 1., 0., 0.]),
         Gradient::Radial([0., 0., 0., 0., 0., f32::NAN]),
     ] {
         assert!(
@@ -520,4 +521,38 @@ fn tangent_radial_preserves_phase_far_from_the_start_circle()
     let pdf = doc.finish()?;
     assert!(!String::from_utf8_lossy(&pdf).contains("-15625000 add"));
     common::check_pixels(pdf, 128, 80, &[(32, 40, [64; 3]), (96, 40, [191; 3])], 10)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn constant_radius_spread_uses_the_later_intersection() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::GradientSpread::{Reflect, Repeat};
+    let bounds = Rect::from_xywh(0., 0., 180., 80.).unwrap();
+    for (spread, second) in [(Repeat, 64), (Reflect, 191)] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_gradient_with_spread(
+            Gradient::Radial([80., 40., 20., 120., 40., 20.]),
+            &[(0., Color::Gray(0)), (1., Color::Gray(255))],
+            spread,
+            bounds,
+        )?;
+        let mut page = doc.start_page(180., 80.)?;
+        page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+        page.finish()?;
+        // At y=40, t=(x+20-80)/40. Outside the strip there is no circle.
+        common::check_pixels(
+            doc.finish()?,
+            180,
+            80,
+            &[
+                (15, 5, [255; 3]),
+                (30, 40, [second; 3]),
+                (70, 40, [64; 3]),
+                (110, 40, [second; 3]),
+                (170, 40, [191; 3]),
+            ],
+            12,
+        )?;
+    }
+    Ok(())
 }

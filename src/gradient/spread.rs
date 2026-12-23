@@ -19,6 +19,36 @@ pub(super) struct Periods {
     pub tangent: Option<[f32; 6]>,
 }
 
+fn extend_axis(
+    axis: [f32; 4],
+    radius: Option<f32>,
+    corners: impl Iterator<Item = (f64, f64)>,
+) -> Result<(Gradient, f64, f64)> {
+    let [x, y, x1, y1] = axis.map(f64::from);
+    let (dx, dy) = (x1 - x, y1 - y);
+    let length2 = dx * dx + dy * dy;
+    if length2 == 0. || !length2.is_finite() {
+        return Err(invalid("invalid gradient axis"));
+    }
+    // Equal-radius circles intersect within one radius on either
+    // side of the projected point. Both roots must fit so that
+    // the PDF renderer can select the later intersection.
+    let margin = f64::from(radius.unwrap_or_default()) / length2.sqrt();
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for (a, b) in corners {
+        let t = ((a - x) * dx + (b - y) * dy) / length2;
+        lo = lo.min((t - margin).floor());
+        hi = hi.max((t + margin).ceil());
+    }
+    let [a, b, c, d] = [x + lo * dx, y + lo * dy, x + hi * dx, y + hi * dy].map(|v| v as f32);
+    let extended = match radius {
+        Some(r) => Gradient::Radial([a, b, r, c, d, r]),
+        None => Gradient::Linear([a, b, c, d]),
+    };
+    Ok((extended, lo, hi - lo))
+}
+
 impl Periods {
     /// Extend the axis to cover the requested rectangle. Compute the
     /// projection in f64 to avoid overflow when squaring PDF coordinates.
@@ -30,34 +60,16 @@ impl Periods {
         });
         let mut tangent = None;
         let (shape, start, span) = match shape {
-            Gradient::Linear(v) => {
-                let [x, y, x1, y1] = v.map(f64::from);
-                let (dx, dy) = (x1 - x, y1 - y);
-                let length2 = dx * dx + dy * dy;
-                if length2 == 0. || !length2.is_finite() {
-                    return Err(invalid("invalid gradient axis"));
-                }
-                let mut lo = 0.0_f64;
-                let mut hi = 1.0_f64;
-                for (a, b) in corners {
-                    let t = ((a - x) * dx + (b - y) * dy) / length2;
-                    lo = lo.min(t.floor());
-                    hi = hi.max(t.ceil());
-                }
-                (
-                    Gradient::Linear(
-                        [x + lo * dx, y + lo * dy, x + hi * dx, y + hi * dy].map(|v| v as f32),
-                    ),
-                    lo,
-                    hi - lo,
-                )
+            Gradient::Linear(axis) => extend_axis(axis, None, corners)?,
+            Gradient::Radial([x, y, r, x1, y1, end]) if end == r => {
+                extend_axis([x, y, x1, y1], Some(r), corners)?
             }
             Gradient::Radial(v) => {
                 let [x, y, r, x1, y1, r1] = v.map(f64::from);
                 let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
                 let growth = (dr - dx.hypot(dy)).abs();
                 if r < 0. || dr <= 0. || !growth.is_finite() {
-                    return Err(invalid("repeated radii must increase"));
+                    return Err(invalid("invalid or decreasing repeated radii"));
                 }
                 // At the apex the extrapolated circle has radius zero.
                 // By the reverse triangle inequality, every point on the

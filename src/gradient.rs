@@ -49,7 +49,7 @@ impl<W: Write> Document<W> {
     }
 
     /// Register an axial or radial shading covering `bounds` in gradient space.
-    /// Repeating radial gradients require increasing radii. The distance
+    /// Repeating radial gradients require nondecreasing radii. The distance
     /// between centers may equal the radius change (internal tangency).
     /// Repetition outside the requested bounds is unspecified.
     pub fn register_gradient_with_spread(

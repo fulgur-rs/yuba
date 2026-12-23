@@ -75,8 +75,28 @@ impl GlyphStroke<'_> {
     }
 }
 
-enum RunMode<'a> {
-    Stroke(&'a crate::paint::Stroke, bool),
+/// PDF writing mode for positioned outline glyphs. Positions are always
+/// absolute outline origins, independent of the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WritingMode {
+    /// Horizontal text, including text rotated by a placement transform.
+    #[default]
+    Horizontal,
+    /// Upright vertical text. Bitmap-only Type 3 fonts retain their own encoding.
+    Vertical,
+}
+
+/// Paint for selectable, positioned text. Bitmap-only fonts require [Self::Fill].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum GlyphPaint<'a> {
+    /// Use the current nonstroking color.
+    #[default]
+    Fill,
+    /// Stroke the outline with the supplied style.
+    Stroke(&'a crate::paint::Stroke),
+    /// Fill with the current nonstroking color, then stroke.
+    FillStroke(&'a crate::paint::Stroke),
+    /// Supply selectable text without painting the glyphs.
     Invisible,
 }
 
@@ -671,8 +691,8 @@ impl<W: Write> Page<'_, W> {
             size,
             glyphs.into_iter().map(|g| (None, g)),
             None,
-            None,
-            false,
+            GlyphPaint::Fill,
+            WritingMode::Horizontal,
         )
     }
 
@@ -694,8 +714,8 @@ impl<W: Write> Page<'_, W> {
             size,
             glyphs.into_iter().map(|g| (None, g)),
             Some(actual_text),
-            None,
-            false,
+            GlyphPaint::Fill,
+            WritingMode::Horizontal,
         )
     }
 
@@ -713,14 +733,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
     ) -> Result<()> {
-        self.draw_run(
-            id,
-            size,
-            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
-            None,
-            None,
-            false,
-        )
+        self.draw_clustered_glyphs_with(id, size, glyphs, WritingMode::Horizontal, GlyphPaint::Fill)
     }
 
     /// Draw upright vertical clusters with the same absolute outline origins
@@ -731,14 +744,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
     ) -> Result<()> {
-        self.draw_run(
-            id,
-            size,
-            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
-            None,
-            None,
-            true,
-        )
+        self.draw_clustered_glyphs_with(id, size, glyphs, WritingMode::Vertical, GlyphPaint::Fill)
     }
 
     /// Stroke selectable glyphs, optionally filling them first with the
@@ -753,14 +759,16 @@ impl<W: Write> Page<'_, W> {
         stroke: &crate::paint::Stroke,
         fill: bool,
     ) -> Result<()> {
-        stroke.validate()?;
-        self.draw_run(
+        self.draw_clustered_glyphs_with(
             id,
             size,
-            glyphs.into_iter().map(|(k, g)| (Some(k), g)),
-            None,
-            Some(RunMode::Stroke(stroke, fill)),
-            false,
+            glyphs,
+            WritingMode::Horizontal,
+            if fill {
+                GlyphPaint::FillStroke(stroke)
+            } else {
+                GlyphPaint::Stroke(stroke)
+            },
         )
     }
 
@@ -772,13 +780,37 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
     ) -> Result<()> {
+        self.draw_clustered_glyphs_with(
+            id,
+            size,
+            glyphs,
+            WritingMode::Horizontal,
+            GlyphPaint::Invisible,
+        )
+    }
+
+    /// Draw clusters with independent writing and paint modes. Cluster keys
+    /// follow [Self::draw_clustered_glyphs]. Vertical and horizontal runs share
+    /// the embedded subset and Unicode map. Stroke and spacing changes are
+    /// scoped to the run. Color glyphs retain their artwork in stroke modes.
+    pub fn draw_clustered_glyphs_with<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = (usize, Glyph<'t>)>,
+        writing: WritingMode,
+        paint: GlyphPaint<'_>,
+    ) -> Result<()> {
+        if let GlyphPaint::Stroke(style) | GlyphPaint::FillStroke(style) = paint {
+            style.validate()?;
+        }
         self.draw_run(
             id,
             size,
             glyphs.into_iter().map(|(k, g)| (Some(k), g)),
             None,
-            Some(RunMode::Invisible),
-            false,
+            paint,
+            writing,
         )
     }
 
@@ -788,8 +820,8 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl Iterator<Item = (Option<usize>, Glyph<'t>)>,
         actual_text: Option<&str>,
-        mode: Option<RunMode<'_>>,
-        vertical: bool,
+        mode: GlyphPaint<'_>,
+        writing: WritingMode,
     ) -> Result<()> {
         let mut glyphs = glyphs.peekable();
         let font = self
@@ -808,11 +840,12 @@ impl<W: Write> Page<'_, W> {
         let source = self.doc.source;
         let checked = self.doc.archival || self.doc.ua_checks.is_some();
         let bitmap = font.bitmap_only();
-        let layered = !bitmap && font.color.is_some() && !matches!(mode, Some(RunMode::Invisible));
-        if bitmap && mode.is_some() {
+        let layered = !bitmap && font.color.is_some() && !matches!(mode, GlyphPaint::Invisible);
+        let special_paint = !matches!(mode, GlyphPaint::Fill);
+        if bitmap && special_paint {
             return Err(invalid("bitmap fonts require filled text"));
         }
-        let vertical = vertical && !bitmap;
+        let vertical = writing == WritingMode::Vertical && !bitmap;
         if vertical && !(2. * size).is_finite() {
             return Err(invalid("vertical spacing overflow"));
         }
@@ -850,10 +883,10 @@ impl<W: Write> Page<'_, W> {
                 .peek()
                 .is_some_and(|(_, next)| start.y != next.y && Column::aligned(start.x, next.x)))
         .then(Column::default);
-        let scoped = vertical || mode.is_some() || layered || column.is_some();
+        let scoped = vertical || special_paint || layered || column.is_some();
         if scoped {
             self.drawing.content.save_state();
-            if let Some(RunMode::Stroke(style, _)) = mode {
+            if let GlyphPaint::Stroke(style) | GlyphPaint::FillStroke(style) = mode {
                 style.apply(&mut self.drawing.content);
             }
         }
@@ -876,14 +909,14 @@ impl<W: Write> Page<'_, W> {
         let mut active_bank = None;
         use pdf_writer::types::TextRenderingMode;
         let text_mode = match mode {
-            None => TextRenderingMode::Fill,
-            Some(RunMode::Invisible) => TextRenderingMode::Invisible,
-            Some(RunMode::Stroke(_, true)) => TextRenderingMode::FillStroke,
-            Some(RunMode::Stroke(_, false)) => TextRenderingMode::Stroke,
+            GlyphPaint::Fill => TextRenderingMode::Fill,
+            GlyphPaint::Invisible => TextRenderingMode::Invisible,
+            GlyphPaint::FillStroke(_) => TextRenderingMode::FillStroke,
+            GlyphPaint::Stroke(_) => TextRenderingMode::Stroke,
         };
         // Tr must follow BT. Layered runs start their first text object
         // lazily, and the mode persists across subsequent BT/ET pairs.
-        let mut set_mode = mode.is_some();
+        let mut set_mode = special_paint;
         if in_text && set_mode {
             self.drawing.content.set_text_rendering_mode(text_mode);
             set_mode = false;

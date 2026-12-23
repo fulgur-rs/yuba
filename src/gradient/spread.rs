@@ -16,6 +16,7 @@ pub(super) struct Periods {
     pub start: f32,
     pub span: f32,
     pub reflect: bool,
+    pub tangent: Option<[f32; 6]>,
 }
 
 impl Periods {
@@ -27,7 +28,8 @@ impl Periods {
                 .into_iter()
                 .map(move |y| (f64::from(x), f64::from(y)))
         });
-        let (shape, lo, hi) = match shape {
+        let mut tangent = None;
+        let (shape, start, span) = match shape {
             Gradient::Linear(v) => {
                 let [x, y, x1, y1] = v.map(f64::from);
                 let (dx, dy) = (x1 - x, y1 - y);
@@ -47,17 +49,15 @@ impl Periods {
                         [x + lo * dx, y + lo * dy, x + hi * dx, y + hi * dy].map(|v| v as f32),
                     ),
                     lo,
-                    hi,
+                    hi - lo,
                 )
             }
             Gradient::Radial(v) => {
                 let [x, y, r, x1, y1, r1] = v.map(f64::from);
                 let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
                 let growth = (dr - dx.hypot(dy)).abs();
-                if r < 0. || dr <= 0. || growth <= 0. || !growth.is_finite() {
-                    return Err(invalid(
-                        "repeated radii must increase and the circles cannot be internally tangent",
-                    ));
+                if r < 0. || dr <= 0. || !growth.is_finite() {
+                    return Err(invalid("repeated radii must increase"));
                 }
                 // At the apex the extrapolated circle has radius zero.
                 // By the reverse triangle inequality, every point on the
@@ -65,21 +65,45 @@ impl Periods {
                 // This also bounds both intersections for an exterior focus.
                 let lo = -r / dr;
                 let (a, b) = (x + lo * dx, y + lo * dy);
-                let hi = corners
-                    .map(|(u, v)| (lo + (u - a).hypot(v - b) / growth).ceil())
-                    .fold(1.0, f64::max);
-                (
-                    Gradient::Radial(
-                        [a, b, 0., x + hi * dx, y + hi * dy, r + hi * dr].map(|v| v as f32),
-                    ),
-                    lo,
-                    hi,
-                )
+                if growth == 0. {
+                    // No finite end circle can cover a rectangle touching the
+                    // tangent. Map a unit half-square onto the visible half-plane,
+                    // with its x axis pointing along the line of centers.
+                    let extent = corners
+                        .map(|(u, v)| (u - a).hypot(v - b))
+                        .fold(0., f64::max);
+                    let span = extent / dr;
+                    let (u, v) = (dx * span, dy * span);
+                    let matrix = [u, v, -v, u, a, b].map(|n| n as f32);
+                    if !matrix.iter().all(|n| n.is_finite()) || matrix[..2] == [0., 0.] {
+                        return Err(invalid("invalid tangent gradient transform"));
+                    }
+                    tangent = Some(matrix);
+                    // Reduce the phase before converting it to a PDF real.
+                    // A large number of whole periods would erase the fraction.
+                    let period = if spread == GradientSpread::Reflect {
+                        2.
+                    } else {
+                        1.
+                    };
+                    (shape, lo.rem_euclid(period), span)
+                } else {
+                    let hi = corners
+                        .map(|(u, v)| (lo + (u - a).hypot(v - b) / growth).ceil())
+                        .fold(1.0, f64::max);
+                    (
+                        Gradient::Radial(
+                            [a, b, 0., x + hi * dx, y + hi * dy, r + hi * dr].map(|v| v as f32),
+                        ),
+                        lo,
+                        hi - lo,
+                    )
+                }
             }
             Gradient::Sweep(_) => return Err(invalid("a sweep already covers a full turn")),
         };
-        let start = lo as f32;
-        let span = (hi - lo) as f32;
+        let start = start as f32;
+        let span = span as f32;
         if !start.is_finite() || !span.is_finite() || span <= 0. {
             return Err(invalid("gradient extent overflow"));
         }
@@ -88,13 +112,18 @@ impl Periods {
             start,
             span,
             reflect: spread == GradientSpread::Reflect,
+            tangent,
         })
     }
 
     pub fn function(&self, stops: &[(f32, Color)]) -> Result<Vec<u8>> {
         let mut code = Vec::new();
         code.extend_from_slice(b"{ ");
-        if let Gradient::Sweep([_, _, angle]) = self.shape {
+        if self.tangent.is_some() {
+            // (x-t)^2 + y^2 = t^2. At the boundary choose the apex
+            // instead of dividing by zero. Inputs stay within [-1,1].
+            code.extend_from_slice(b"exch dup 0 le { pop pop 0 } { dup 3 1 roll dup mul exch dup mul add exch 2 mul div } ifelse ");
+        } else if let Gradient::Sweep([_, _, angle]) = self.shape {
             // Convert (x, y) to turns. atan consumes y before x and is
             // undefined at the origin, where we choose the starting ray.
             let angle = angle.rem_euclid(360.);

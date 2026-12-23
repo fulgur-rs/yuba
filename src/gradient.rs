@@ -50,7 +50,7 @@ impl<W: Write> Document<W> {
 
     /// Register an axial or radial shading covering `bounds` in gradient space.
     /// Repeating radial gradients require increasing radii. The distance
-    /// between centers must differ from the difference of radii.
+    /// between centers may equal the radius change (internal tangency).
     /// Repetition outside the requested bounds is unspecified.
     pub fn register_gradient_with_spread(
         &mut self,
@@ -99,6 +99,7 @@ impl<W: Write> Document<W> {
             start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
             span,
             reflect,
+            tangent: None,
         };
         self.register_shading(shape, stops, Some(periods))
     }
@@ -114,7 +115,9 @@ impl<W: Write> Document<W> {
             return Ok(key);
         }
         let colors = self.colors;
+        let tangent = periods.as_ref().and_then(|p| p.tangent);
         let kind = match shape {
+            Gradient::Radial(_) if tangent.is_some() => FunctionShadingType::Function,
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
@@ -151,14 +154,18 @@ impl<W: Write> Document<W> {
             Gradient::Sweep([x, y, _]) => Some([x, y]),
             _ => None,
         };
-        const SQUARE: [f32; 4] = [-1., 1., -1., 1.];
+        let domain = if tangent.is_some() {
+            Some([0., 1., -1., 1.])
+        } else {
+            center.map(|_| [-1., 1., -1., 1.])
+        };
         let function = if let Some(p) = periods {
             let code = p.function(stops)?;
             let id = self.reserve()?;
             self.object(id, |chunk| {
                 let mut f = chunk.post_script_function(id, &code);
-                if center.is_some() {
-                    f.domain(SQUARE);
+                if let Some(domain) = domain {
+                    f.domain(domain);
                 } else {
                     f.domain([0., 1.]);
                 }
@@ -199,8 +206,11 @@ impl<W: Write> Document<W> {
         self.object(id, |chunk| {
             let mut shading = chunk.function_shading(id);
             shading.shading_type(kind).function(function);
-            if center.is_some() {
-                shading.domain(SQUARE);
+            if let Some(domain) = domain {
+                shading.domain(domain);
+                if let Some(matrix) = tangent {
+                    shading.matrix(matrix);
+                }
             } else {
                 shading.coords(coords.iter().copied()).extend([true, true]);
             }
@@ -335,6 +345,12 @@ fn shading_key<'a>(
         hash.update(&[1, u8::from(p.reflect)])
             .update(&p.start.to_le_bytes())
             .update(&p.span.to_le_bytes());
+        hash.update(&[u8::from(p.tangent.is_some())]);
+        if let Some(matrix) = p.tangent {
+            for n in matrix {
+                hash.update(&n.to_le_bytes());
+            }
+        }
     } else {
         hash.update(&[0]);
     }

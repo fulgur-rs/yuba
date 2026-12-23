@@ -290,7 +290,7 @@ fn invalid_periods_do_not_allocate_objects() -> std::io::Result<()> {
         Gradient::Linear([0., 0., 0., 0.]),
         Gradient::Linear([0., 0., f32::from_bits(1), 0.]),
         Gradient::Radial([0., 0., -1., 0., 0., 1.]),
-        Gradient::Radial([0., 0., 1., 1., 0., 2.]),
+        Gradient::Radial([0., 0., 1., 1., 0., 1.]),
         Gradient::Radial([0., 0., 0., 0., 0., f32::NAN]),
     ] {
         assert!(
@@ -438,4 +438,86 @@ fn exterior_focus_repeats_along_the_later_intersection() -> Result<(), Box<dyn s
         ],
         10,
     )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn tangent_radial_repeats_in_the_half_plane() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let bounds = Rect::from_xywh(0., 0., 200., 100.).unwrap();
+    let id = doc.register_gradient_with_spread(
+        Gradient::Radial([20., 50., 0., 60., 50., 40.]),
+        &stops,
+        yuba::GradientSpread::Repeat,
+        bounds,
+    )?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        100,
+        &[
+            (10, 50, [255; 3]),
+            (40, 50, [64; 3]),
+            (80, 50, [191; 3]),
+            (120, 50, [64; 3]),
+            (60, 30, [159; 3]),
+        ],
+        10,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn tangent_radial_reflects_from_nonzero_radius() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let bounds = Rect::from_xywh(0., 0., 100., 200.).unwrap();
+    let id = doc.register_gradient_with_spread(
+        Gradient::Radial([50., 170., 10., 50., 130., 50.]),
+        &stops,
+        yuba::GradientSpread::Reflect,
+        bounds,
+    )?;
+    let mut page = doc.start_page(100., 200.)?;
+    page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+    page.finish()?;
+    // The apex is (50,180). The initial radius shifts the phase by -1/4.
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        200,
+        &[
+            (50, 10, [255; 3]),
+            (50, 30, [32; 3]),
+            (50, 60, [64; 3]),
+            (50, 140, [191; 3]),
+        ],
+        10,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn tangent_radial_preserves_phase_far_from_the_start_circle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let bounds = Rect::from_xywh(0., 0., 128., 80.).unwrap();
+    let r = 1_000_000_000.;
+    let id = doc.register_gradient_with_spread(
+        Gradient::Radial([r, 40., r, r + 64., 40., r + 64.]),
+        &stops,
+        yuba::GradientSpread::Repeat,
+        bounds,
+    )?;
+    let mut page = doc.start_page(128., 80.)?;
+    page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(!String::from_utf8_lossy(&pdf).contains("-15625000 add"));
+    common::check_pixels(pdf, 128, 80, &[(32, 40, [64; 3]), (96, 40, [191; 3])], 10)
 }

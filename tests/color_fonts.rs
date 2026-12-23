@@ -808,3 +808,43 @@ fn foreground_pattern_stays_in_page_coordinates() -> Test {
         5,
     )
 }
+
+#[test]
+fn register_faces_mid_page_and_reuse_after_flush() -> Test {
+    let data = font(u16::MAX);
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(300., 100.)?;
+    let a = page.register_font(data.clone(), 0, &[])?;
+    page.draw_glyphs(a, 100., &[GLYPH])?;
+    page.flush_content()?;
+    assert!(
+        page.register_font_with_palette(data.clone(), 0, &[], 99)
+            .is_err()
+    );
+    assert!(page.register_font(Arc::new(vec![0u8; 12]), 0, &[]).is_err());
+    let b = page.register_font_with_palette(data.clone(), 0, &[], 1)?;
+    assert_ne!(a, b);
+    page.draw_glyphs(b, 100., &[Glyph { x: 100., ..GLYPH }])?;
+    page.finish()?;
+    assert_eq!(doc.stats().fonts, 2);
+    assert_eq!(doc.register_font(data.clone(), 0, &[])?, a);
+    assert!(std::ptr::eq(
+        doc.font_bytes(a).unwrap(),
+        doc.font_bytes(b).unwrap()
+    ));
+    let mut next = doc.start_page(300., 100.)?;
+    assert_eq!(next.register_font_with_palette(data, 0, &[], 1)?, b);
+    next.draw_glyphs(a, 100., &[GLYPH])?;
+    next.finish()?;
+    let bytes = doc.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}

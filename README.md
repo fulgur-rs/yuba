@@ -30,9 +30,9 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 ## 文字を描く
 
-`Document::register_font` に OpenType 原本の `Arc`、フェイス番号、可変軸を渡します。同じフォントを複数ページで共有でき、文書の最終化時に使用した字形をサブセット化します。
+`Document::register_font` に OpenType 原本の `Arc`、フェイス番号、可変軸を渡します。描画中に初めて必要になった書体は、本文の一部を出力した後でも `page.register_font(data, index, axes)?` で登録できます。文書とページの登録先は共通です。同じフォントを複数ページで共有でき、文書の最終化時に使用した字形をサブセット化します。
 
-COLR の塗りでは CPAL の先頭パレットを使います。別のパレットは `doc.register_font_with_palette(data, index, axes, palette)?` の最後の引数で 0 から指定します。単色の前景レイヤーは現在の塗り色を引き継ぎます。グラデーションに使う前景色は `page.set_glyph_foreground([r, g, b])` で指定します。既定は黒です。同じ字形とパレットの組み合わせは初出時にフォームとして出力し、以後は参照を使います。前景色を含むグラデーションは前景色ごとにフォームを共有します。複数のレイヤーに共通する輪郭も共有します。1 字形のレイヤー数は `doc.set_color_glyph_layer_limit(Some(n))` で制限できます。文字抽出用に元の字形を不可視テキストで記録します。フォーム前後のテキスト区切りを改行とみなす抽出器があります。`draw_glyph_outlines` は字形の図形だけを描き、`stroke_glyph_outlines` は元の輪郭を縁取ります。
+COLR の塗りでは CPAL の先頭パレットを使います。別のパレットは `doc.register_font_with_palette(data, index, axes, palette)?` または `page.register_font_with_palette(data, index, axes, palette)?` の最後の引数で 0 から指定します。単色の前景レイヤーは現在の塗り色を引き継ぎます。グラデーションに使う前景色は `page.set_glyph_foreground([r, g, b])` で指定します。既定は黒です。同じ字形とパレットの組み合わせは初出時にフォームとして出力し、以後は参照を使います。前景色を含むグラデーションは前景色ごとにフォームを共有します。複数のレイヤーに共通する輪郭も共有します。1 字形のレイヤー数は `doc.set_color_glyph_layer_limit(Some(n))` で制限できます。文字抽出用に元の字形を不可視テキストで記録します。フォーム前後のテキスト区切りを改行とみなす抽出器があります。`draw_glyph_outlines` は字形の図形だけを描き、`stroke_glyph_outlines` は元の輪郭を縁取ります。
 
 通常の字形とカラー字形が混在するフォントで `stroke_clustered_glyphs` を使うと、通常の字形に線を引き、カラー字形は本来の色で描きます。線と塗りを別々に描く場合、`stroke_mixed_glyph_outlines` の末尾に `false` を渡すとカラー字形を塗りの段階だけで描けます。線だけのときは `true` でカラー字形も描けます。この輪郭描画には文字抽出用のテキストは含まれません。
 

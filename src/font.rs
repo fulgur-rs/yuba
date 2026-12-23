@@ -297,6 +297,31 @@ impl<W: Write> Document<W> {
     }
 }
 impl<W: Write> Page<'_, W> {
+    /// Register a face when a run first needs it, even after earlier page
+    /// content has been flushed. Shares the document's font registry and
+    /// subsets with [Document::register_font] and all subsequent pages.
+    pub fn register_font(
+        &mut self,
+        data: FontData,
+        index: u32,
+        axes: &[([u8; 4], f32)],
+    ) -> Result<FontId> {
+        self.doc.register_font(data, index, axes)
+    }
+
+    /// Register a face with a zero-based CPAL palette during page drawing.
+    /// See [Document::register_font_with_palette].
+    pub fn register_font_with_palette(
+        &mut self,
+        data: FontData,
+        index: u32,
+        axes: &[([u8; 4], f32)],
+        palette: u16,
+    ) -> Result<FontId> {
+        self.doc
+            .register_font_with_palette(data, index, axes, palette)
+    }
+
     /// Split large text pages between complete operators without closing
     /// the current text object. Do not enable for single-stream forms.
     pub fn stream_text(&mut self) {

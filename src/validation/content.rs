@@ -247,9 +247,10 @@ fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
         }
         b'<' if bytes.get(1) == Some(&b'<') => n = 2,
         b'<' => {
-            while n < bytes.len() && bytes[n] != b'>' {
-                n += 1;
-            }
+            // Long runs of glyph IDs are often one hex string. Search the
+            // slice in bulk and consume the delimiter in the same token.
+            n += std::io::BufRead::skip_until(&mut &bytes[1..], b'>')
+                .expect("reading from a byte slice cannot fail");
         }
         b'>' | b'[' | b']' | b')' => {}
         b if b.is_ascii_whitespace() || b == 0 => {}
@@ -297,6 +298,15 @@ mod tests {
             |_| None,
         );
         assert_eq!(checks.unmarked, Some(1));
+    }
+
+    #[test]
+    fn hex_strings_consume_the_delimiter_but_not_the_adjacent_operator() {
+        let mut input = b"<454D43>Tj<>TJ<ABC".as_slice();
+        for token in [b"<454D43>".as_slice(), b"Tj", b"<>", b"TJ", b"<ABC"] {
+            assert_eq!(super::next(&mut input), token);
+        }
+        assert!(input.is_empty());
     }
 
     #[test]

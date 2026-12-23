@@ -49,8 +49,8 @@ impl<W: Write> Document<W> {
     }
 
     /// Register an axial or radial shading covering `bounds` in gradient space.
-    /// Repeating radial gradients require nondecreasing radii. The distance
-    /// between centers may equal the radius change (internal tangency).
+    /// Repeating radial gradients allow increasing, equal or decreasing radii.
+    /// The circles can also be internally tangent.
     /// Repetition outside the requested bounds is unspecified.
     pub fn register_gradient_with_spread(
         &mut self,
@@ -99,7 +99,7 @@ impl<W: Write> Document<W> {
             start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
             span,
             reflect,
-            tangent: None,
+            local: None,
         };
         self.register_shading(shape, stops, Some(periods))
     }
@@ -115,9 +115,9 @@ impl<W: Write> Document<W> {
             return Ok(key);
         }
         let colors = self.colors;
-        let tangent = periods.as_ref().and_then(|p| p.tangent);
+        let local = periods.as_ref().and_then(|p| p.local);
         let kind = match shape {
-            Gradient::Radial(_) if tangent.is_some() => FunctionShadingType::Function,
+            Gradient::Radial(_) if local.is_some() => FunctionShadingType::Function,
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
@@ -154,8 +154,8 @@ impl<W: Write> Document<W> {
             Gradient::Sweep([x, y, _]) => Some([x, y]),
             _ => None,
         };
-        let domain = if tangent.is_some() {
-            Some([0., 1., -1., 1.])
+        let domain = if let Some((_, k)) = local {
+            Some([if k > 0. { -1. } else { 0. }, 1., -1., 1.])
         } else {
             center.map(|_| [-1., 1., -1., 1.])
         };
@@ -208,7 +208,7 @@ impl<W: Write> Document<W> {
             shading.shading_type(kind).function(function);
             if let Some(domain) = domain {
                 shading.domain(domain);
-                if let Some(matrix) = tangent {
+                if let Some((matrix, _)) = local {
                     shading.matrix(matrix);
                 }
             } else {
@@ -345,8 +345,9 @@ fn shading_key<'a>(
         hash.update(&[1, u8::from(p.reflect)])
             .update(&p.start.to_le_bytes())
             .update(&p.span.to_le_bytes());
-        hash.update(&[u8::from(p.tangent.is_some())]);
-        if let Some(matrix) = p.tangent {
+        hash.update(&[u8::from(p.local.is_some())]);
+        if let Some((matrix, k)) = p.local {
+            hash.update(&k.to_le_bytes());
             for n in matrix {
                 hash.update(&n.to_le_bytes());
             }

@@ -548,11 +548,66 @@ fn constant_radius_spread_uses_the_later_intersection() -> Result<(), Box<dyn st
                 (15, 5, [255; 3]),
                 (30, 40, [second; 3]),
                 (70, 40, [64; 3]),
+                // At y=52 the later root uses +16, the earlier one -16.
+                (70, 52, [38; 3]),
                 (110, 40, [second; 3]),
                 (170, 40, [191; 3]),
             ],
             12,
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn decreasing_radius_keeps_parameter_direction_and_root_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::GradientSpread::{Reflect, Repeat};
+    let bounds = Rect::from_xywh(0., 0., 180., 80.).unwrap();
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    for (spread, reversed) in [(Repeat, 191), (Reflect, 64)] {
+        for (shape, probes) in [
+            // At y=40, t=2-|x-90|/20.
+            (
+                [90., 40., 40., 90., 40., 20.],
+                [(95, reversed), (115, 191), (135, reversed)],
+            ),
+            // Nearly equal radii must not extend the circles to a remote apex.
+            (
+                [80., 40., 20.000002, 120., 40., 20.],
+                [(30, 255 - reversed), (70, 64), (110, 255 - reversed)],
+            ),
+            // Near internal tangency with a nonzero quadratic term.
+            (
+                [60., 40., 40., 40., 40., 19.999998],
+                [(50, 255 - reversed), (70, 191), (90, 64)],
+            ),
+            // Internal tangency at (20,40). The left half is unpainted.
+            (
+                [60., 40., 40., 40., 40., 20.],
+                [(10, 255), (30, reversed), (70, 191)],
+            ),
+            // Outside focus. The later intersection is t=(x-20)/80.
+            (
+                [60., 40., 40., 120., 40., 20.],
+                [(40, 64), (80, 191), (120, 255 - reversed)],
+            ),
+        ] {
+            let mut doc = Document::new(Vec::new())?;
+            let id =
+                doc.register_gradient_with_spread(Gradient::Radial(shape), &stops, spread, bounds)?;
+            let mut page = doc.start_page(180., 80.)?;
+            page.fill_gradient(id, &PathBuilder::from_rect(bounds), FillRule::NonZero)?;
+            page.finish()?;
+            common::check_pixels(
+                doc.finish()?,
+                180,
+                80,
+                &probes.map(|(x, c)| (x, 40, [c; 3])),
+                14,
+            )?;
+        }
     }
     Ok(())
 }

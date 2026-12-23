@@ -16,7 +16,7 @@ pub(super) struct Periods {
     pub start: f32,
     pub span: f32,
     pub reflect: bool,
-    pub tangent: Option<[f32; 6]>,
+    pub local: Option<([f32; 6], f32)>,
 }
 
 fn extend_axis(
@@ -58,7 +58,7 @@ impl Periods {
                 .into_iter()
                 .map(move |y| (f64::from(x), f64::from(y)))
         });
-        let mut tangent = None;
+        let mut local = None;
         let (shape, start, span) = match shape {
             Gradient::Linear(axis) => extend_axis(axis, None, corners)?,
             Gradient::Radial([x, y, r, x1, y1, end]) if end == r => {
@@ -67,30 +67,37 @@ impl Periods {
             Gradient::Radial(v) => {
                 let [x, y, r, x1, y1, r1] = v.map(f64::from);
                 let (dx, dy, dr) = (x1 - x, y1 - y, r1 - r);
-                let growth = (dr - dx.hypot(dy)).abs();
-                if r < 0. || dr <= 0. || !growth.is_finite() {
-                    return Err(invalid("invalid or decreasing repeated radii"));
+                let speed = dx.hypot(dy);
+                let growth = (dr.abs() - speed).abs();
+                if r < 0. || r1 < 0. || !growth.is_finite() {
+                    return Err(invalid("invalid repeated radii"));
                 }
                 // At the apex the extrapolated circle has radius zero.
                 // By the reverse triangle inequality, every point on the
-                // circle is at least (t - lo) * growth from the apex.
+                // circle is at least |t - apex| * growth from the apex.
                 // This also bounds both intersections for an exterior focus.
-                let lo = -r / dr;
-                let (a, b) = (x + lo * dx, y + lo * dy);
-                if growth == 0. {
+                let apex = -r / dr;
+                let (a, b) = (x + apex * dx, y + apex * dy);
+                let distance = corners
+                    .clone()
+                    .map(|(u, v)| (u - a).hypot(v - b))
+                    .fold(0., f64::max);
+                if speed <= dr.abs() && growth <= dr.abs() / 256. {
                     // No finite end circle can cover a rectangle touching the
                     // tangent. Map a unit half-square onto the visible half-plane,
                     // with its x axis pointing along the line of centers.
-                    let extent = corners
-                        .map(|(u, v)| (u - a).hypot(v - b))
-                        .fold(0., f64::max);
-                    let span = extent / dr;
+                    // A shrinking family occupies the opposite half-plane,
+                    // and its parameter decreases with distance from the apex.
+                    // Near tangency the distant end loses phase precision.
+                    // Use the same local frame but retain the quadratic term.
+                    let span = distance / speed.copysign(dr);
                     let (u, v) = (dx * span, dy * span);
                     let matrix = [u, v, -v, u, a, b].map(|n| n as f32);
                     if !matrix.iter().all(|n| n.is_finite()) || matrix[..2] == [0., 0.] {
                         return Err(invalid("invalid tangent gradient transform"));
                     }
-                    tangent = Some(matrix);
+                    let k = (dr.abs() - speed) * (dr.abs() + speed) / (speed * speed);
+                    local = Some((matrix, k as f32));
                     // Reduce the phase before converting it to a PDF real.
                     // A large number of whole periods would erase the fraction.
                     let period = if spread == GradientSpread::Reflect {
@@ -98,15 +105,41 @@ impl Periods {
                     } else {
                         1.
                     };
-                    (shape, lo.rem_euclid(period), span)
+                    (shape, apex.rem_euclid(period), span)
                 } else {
-                    let hi = corners
-                        .map(|(u, v)| (lo + (u - a).hypot(v - b) / growth).ceil())
-                        .fold(1.0, f64::max);
+                    let extent = distance / growth;
+                    // Keep the original direction. Reversing the circles
+                    // would change which root wins at an exterior focus.
+                    let (lo, hi) = if speed > dr.abs() {
+                        // For an exterior focus, |t| * speed <= |P-C| + r + |t| * |dr|.
+                        // Intersect with this bound to avoid a distant apex
+                        // when the radii are nearly equal.
+                        let limit = corners
+                            .map(|(u, v)| (u - x).hypot(v - y) + r)
+                            .fold(0., f64::max)
+                            / growth;
+                        let limit = limit.ceil().max(1.);
+                        if dr > 0. {
+                            (apex.max(-limit), (apex + extent).ceil().clamp(1., limit))
+                        } else {
+                            ((apex - extent).floor().clamp(-limit, 0.), apex.min(limit))
+                        }
+                    } else if dr > 0. {
+                        (apex, (apex + extent).ceil().max(1.))
+                    } else {
+                        ((apex - extent).floor().min(0.), apex)
+                    };
+                    let circle = |t| {
+                        if t == apex {
+                            [a, b, 0.]
+                        } else {
+                            [x + t * dx, y + t * dy, r + t * dr]
+                        }
+                    };
+                    let [x0, y0, r0] = circle(lo);
+                    let [x1, y1, r1] = circle(hi);
                     (
-                        Gradient::Radial(
-                            [a, b, 0., x + hi * dx, y + hi * dy, r + hi * dr].map(|v| v as f32),
-                        ),
+                        Gradient::Radial([x0, y0, r0, x1, y1, r1].map(|v| v as f32)),
                         lo,
                         hi - lo,
                     )
@@ -116,7 +149,7 @@ impl Periods {
         };
         let start = start as f32;
         let span = span as f32;
-        if !start.is_finite() || !span.is_finite() || span <= 0. {
+        if !start.is_finite() || !span.is_finite() || span == 0. || (span < 0. && local.is_none()) {
             return Err(invalid("gradient extent overflow"));
         }
         Ok(Self {
@@ -124,14 +157,24 @@ impl Periods {
             start,
             span,
             reflect: spread == GradientSpread::Reflect,
-            tangent,
+            local,
         })
     }
 
     pub fn function(&self, stops: &[(f32, Color)]) -> Result<Vec<u8>> {
         let mut code = Vec::new();
         code.extend_from_slice(b"{ ");
-        if self.tangent.is_some() {
+        if let Some((_, k)) = self.local
+            && k > 0.
+        {
+            // k*t² + 2*x*t = x²+y². Rationalize the positive-x
+            // branch to avoid subtraction of nearly identical values.
+            // Stack before the sign test: x, squared distance, radical.
+            write!(
+                code,
+                "dup mul exch dup dup mul 3 -1 roll add 2 copy {k} mul exch dup mul add sqrt 2 index 0 gt {{ 3 -1 roll add div }} {{ exch pop exch sub {k} div }} ifelse "
+            )?;
+        } else if self.local.is_some() {
             // (x-t)^2 + y^2 = t^2. At the boundary choose the apex
             // instead of dividing by zero. Inputs stay within [-1,1].
             code.extend_from_slice(b"exch dup 0 le { pop pop 0 } { dup 3 1 roll dup mul exch dup mul add exch 2 mul div } ifelse ");

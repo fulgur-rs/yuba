@@ -237,22 +237,25 @@ fn linear_projection_uses_third_point() -> Test {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn radial_reflect_reuses_a_short_color_line() -> Test {
-    let mut doc = Document::new(Vec::new())?;
-    let id = doc.register_font(gradient(6, [550, 500, 0, 550, 500, 200], 2), 0, &[])?;
-    let mut p = doc.start_page(100., 100.)?;
-    p.draw_glyphs(id, 100., &[GLYPH])?;
-    p.finish()?;
-    common::check_pixels(
-        doc.finish()?,
-        100,
-        100,
-        &[
-            (55, 40, [188, 0, 188]),
-            (55, 20, [188, 0, 188]),
-            (55, 15, [225, 0, 137]),
-        ],
-        12,
-    )
+    for (start, end, outer) in [(0, 200, [225, 0, 137]), (200, 0, [137, 0, 225])] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(gradient(6, [550, 500, start, 550, 500, end], 2), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[GLYPH])?;
+        p.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            100,
+            100,
+            &[
+                (55, 40, [188, 0, 188]),
+                (55, 20, [188, 0, 188]),
+                (55, 15, outer),
+            ],
+            12,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -363,12 +366,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
     use std::io::ErrorKind::{InvalidData, Unsupported};
     assert_eq!(inspect(&bad, vec![1]).unwrap_err().kind(), InvalidData);
     assert!(inspect(&good, vec![9]).is_err());
-    assert_eq!(
-        inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])
-            .unwrap_err()
-            .kind(),
-        Unsupported
-    );
+    inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])?;
     assert_eq!(
         inspect(&nested(2, 2), vec![1]).unwrap_err().kind(),
         Unsupported

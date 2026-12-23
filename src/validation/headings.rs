@@ -1,5 +1,5 @@
 //! PDF/UA-1 heading checks in logical tree order, independent of page order.
-use super::{Diagnostic, Profile};
+use super::{Diagnostic, Profile, Site};
 use crate::Role;
 use pdf_writer::Ref;
 use std::collections::BTreeMap;
@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 // can participate in new transitions when an adjacent sequence is appended.
 #[derive(Default)]
 struct Sequence {
-    first: Option<(Ref, u8)>,
+    first: Option<(Site, u8)>,
     last: u8,
-    skipped: Option<Ref>,
+    skipped: Option<Site>,
 }
 
 impl Sequence {
-    fn push(&mut self, id: Ref, level: u8) {
+    fn push(&mut self, id: Site, level: u8) {
         if self.first.is_some() && level > self.last + 1 {
             self.skipped.get_or_insert(id);
         }
@@ -45,9 +45,9 @@ struct Cursor {
 pub(crate) struct Headings {
     open: BTreeMap<Ref, Cursor>,
     end: Cursor,
-    structured: Option<Ref>,
-    numbered: Option<Ref>,
-    duplicate: Option<Ref>,
+    structured: Option<Site>,
+    numbered: Option<Site>,
+    duplicate: Option<Site>,
 }
 
 impl Headings {
@@ -58,7 +58,9 @@ impl Headings {
         }
     }
 
-    pub(crate) fn insert(&mut self, id: Ref, parent: Option<Ref>, role: Role) {
+    pub(crate) fn insert(&mut self, site: impl Into<Site>, parent: Option<Ref>, role: Role) {
+        let site = site.into();
+        let id = site.id;
         let target = self.cursor(parent);
         let mut before = std::mem::take(&mut target.before);
         let previous = target.previous.replace(id);
@@ -72,16 +74,16 @@ impl Headings {
             Role::H6 => 6,
             Role::StructuredHeading => {
                 if std::mem::replace(&mut self.cursor(parent).has_heading, true) {
-                    self.duplicate.get_or_insert(id);
+                    self.duplicate.get_or_insert(site);
                 }
-                self.structured.get_or_insert(id);
+                self.structured.get_or_insert(site);
                 0
             }
             _ => 0,
         };
         if level != 0 {
-            self.numbered.get_or_insert(id);
-            before.push(id, level);
+            self.numbered.get_or_insert(site);
+            before.push(site, level);
         }
         self.open.insert(
             id,
@@ -108,7 +110,7 @@ impl Headings {
         following.before = before;
     }
 
-    pub(crate) fn report(mut self, diagnostics: &mut Vec<Diagnostic>) {
+    pub(super) fn report(mut self, emit: &mut super::Emit<'_>) {
         while let Some(first) = self.end.next {
             self.close(first);
         }
@@ -135,11 +137,14 @@ impl Headings {
             ),
         ] {
             if let Some(id) = id {
-                diagnostics.push(Diagnostic {
-                    profile: Profile::Ua1,
-                    rule: rule.into(),
-                    message: format!("{message} (object {})", id.get()),
-                });
+                emit(
+                    Diagnostic {
+                        profile: Profile::Ua1,
+                        rule: rule.into(),
+                        message: format!("{message} (object {})", id.number()),
+                    },
+                    id.into(),
+                );
             }
         }
     }
@@ -167,7 +172,7 @@ mod tests {
         headings.insert(Ref::new(10_003), Some(early), Role::H1);
         headings.close(early);
         let mut diagnostics = vec![];
-        headings.report(&mut diagnostics);
+        headings.report(&mut |d, _| diagnostics.push(d));
         assert!(diagnostics.is_empty());
     }
 
@@ -184,7 +189,7 @@ mod tests {
             headings.close(last);
             headings.insert(Ref::new(4), Some(section), insert);
             let mut diagnostics = vec![];
-            headings.report(&mut diagnostics);
+            headings.report(&mut |d, _| diagnostics.push(d));
             assert_eq!(diagnostics.is_empty(), valid);
         }
     }

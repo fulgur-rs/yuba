@@ -25,6 +25,10 @@ struct Entry {
 
 const CAPACITY: usize = 255;
 
+pub(super) fn bank_ref(banks: &[Bank], cid: u16) -> Option<Ref> {
+    banks.get(usize::from(cid) / CAPACITY).map(|bank| bank.root)
+}
+
 impl<W: Write> Document<W> {
     /// Configure decoder limits for subsequent bitmap glyphs (CBDT and sbix).
     /// Cached glyphs are not decoded again. Image dimensions are strict,

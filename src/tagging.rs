@@ -2,6 +2,7 @@
 use crate::{
     Document, Page,
     number_tree::NumberTree,
+    validation::{Site, SourceId},
     writer::{Writer, invalid},
 };
 pub use pdf_writer::types::{
@@ -35,7 +36,7 @@ pub struct AnnotationTag {
     // Most links have just one annotation. Keep it inline until the tag opens.
     first: Option<(Ref, Ref)>,
     more: Vec<(Ref, Ref)>,
-    visible_link: Option<Ref>,
+    visible_link: Option<Site>,
 }
 
 /// Structural owner of an immediate annotation. Pass `None` or `Some(&tag)`
@@ -343,6 +344,7 @@ enum Child {
     },
 }
 struct Element {
+    source: Option<SourceId>,
     parent: Ref,
     // Nearest non-grouping role, available even after its tag has been closed.
     logical_role: Role,
@@ -451,15 +453,15 @@ impl Element {
 // has released the element. Custom roles use their mapped standard role.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TagChecks {
-    pub(crate) figure: Option<Ref>,
-    pub(crate) formula: Option<Ref>,
-    pub(crate) list: Option<Ref>,
-    pub(crate) table: Option<Ref>,
-    pub(crate) toc: Option<Ref>,
+    pub(crate) figure: Option<Site>,
+    pub(crate) formula: Option<Site>,
+    pub(crate) list: Option<Site>,
+    pub(crate) table: Option<Site>,
+    pub(crate) toc: Option<Site>,
 }
 
 impl TagChecks {
-    fn child(&mut self, parent: Role, id: Ref, child: Role) -> Role {
+    fn child(&mut self, parent: Role, id: Site, child: Role) -> Role {
         use Role::*;
         if matches!(child, Div | Part | NonStruct) {
             return parent;
@@ -487,7 +489,7 @@ impl TagChecks {
         child
     }
 
-    fn observe(&mut self, id: Ref, tag: &Tag) {
+    fn observe(&mut self, id: Site, tag: &Tag) {
         let first = match tag.role {
             Role::Figure => &mut self.figure,
             Role::Formula => &mut self.formula,
@@ -528,10 +530,13 @@ pub(crate) struct Structure {
     next: i32,
 }
 impl Structure {
-    pub(crate) fn invalid_open_form(&self) -> Option<Ref> {
-        self.open
-            .iter()
-            .find_map(|(&id, node)| node.invalid_form().then_some(id))
+    pub(crate) fn invalid_open_form(&self) -> Option<Site> {
+        self.open.iter().find_map(|(&id, node)| {
+            node.invalid_form().then_some(Site {
+                id,
+                source: node.source,
+            })
+        })
     }
 
     pub(crate) fn header_stats(&self) -> (usize, usize, usize) {
@@ -697,7 +702,14 @@ impl<W: Write> Document<W> {
             } else {
                 element.table
             };
-            let logical_role = tree.checks.child(element.logical_role, id, tag.role);
+            let logical_role = tree.checks.child(
+                element.logical_role,
+                Site {
+                    id,
+                    source: self.source,
+                },
+                tag.role,
+            );
             element.children.push(Child::Element(id));
             (id, parent.id, logical_role, table)
         } else {
@@ -730,22 +742,26 @@ impl<W: Write> Document<W> {
         if let Some(name) = &tag.custom {
             tree.roles.insert(name.clone(), tag.role);
         }
-        tree.checks.observe(id, &tag);
+        let site = Site {
+            id,
+            source: self.source,
+        };
+        tree.checks.observe(site, &tag);
         if let Some(checks) = &mut self.ua_checks {
             checks.has_forms |= tag.role == Role::Form;
             if let Some(value) = &tag.language {
-                checks.tag_language(id, value);
+                checks.tag_language(site, value);
             }
             if tag.role != Role::Link
                 && let Some(link) = reserved.as_ref().and_then(|slot| slot.visible_link)
             {
                 checks.link_owner.get_or_insert(link);
             }
-            checks.siblings.insert(id, parent, tag.role);
-            checks.tables.insert(id, parent, &tag);
+            checks.siblings.insert(site, parent, tag.role);
+            checks.tables.insert(site, parent, &tag);
             checks
                 .headings
-                .insert(id, (id != tree.document).then_some(parent), tag.role);
+                .insert(site, (id != tree.document).then_some(parent), tag.role);
         }
         let mut children = Vec::new();
         if let Some(slot) = reserved {
@@ -756,6 +772,7 @@ impl<W: Write> Document<W> {
         tree.open.insert(
             id,
             Element {
+                source: self.source,
                 parent,
                 logical_role,
                 table,
@@ -828,7 +845,10 @@ impl<W: Write> Document<W> {
             checks.siblings.close(tag.id);
             checks.tables.close(tag.id);
             if element.invalid_form() {
-                checks.form_child.get_or_insert(tag.id);
+                checks.form_child.get_or_insert(Site {
+                    id: tag.id,
+                    source: element.source,
+                });
             }
         }
         element.write(&mut self.writer, tag.id)
@@ -1195,7 +1215,10 @@ impl<W: Write> Document<W> {
             return;
         }
         if tag.is_none_or(|t| self.tags.as_ref().unwrap().open[&t.id].tag.role != Role::Form) {
-            checks.widget_owner.get_or_insert(object);
+            checks.widget_owner.get_or_insert(Site {
+                id: object,
+                source: self.source,
+            });
         }
     }
 
@@ -1214,16 +1237,25 @@ impl<W: Write> Document<W> {
             return;
         }
         if description.is_none_or(str::is_empty) {
-            checks.link_contents.get_or_insert(object);
+            checks.link_contents.get_or_insert(Site {
+                id: object,
+                source: self.source,
+            });
         }
         match parent {
             AnnotationParent::Reserved(slot) => {
-                slot.visible_link.get_or_insert(object);
+                slot.visible_link.get_or_insert(Site {
+                    id: object,
+                    source: self.source,
+                });
             }
             AnnotationParent::Open(tag)
                 if self.tags.as_ref().unwrap().open[&tag.id].tag.role == Role::Link => {}
             _ => {
-                checks.link_owner.get_or_insert(object);
+                checks.link_owner.get_or_insert(Site {
+                    id: object,
+                    source: self.source,
+                });
             }
         }
     }

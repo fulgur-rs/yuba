@@ -349,7 +349,7 @@ pub(crate) struct Font {
     encoding: Encoding,
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
-    pub(crate) used_notdef: bool,
+    pub(crate) notdef: Option<crate::validation::Site>,
     pub(crate) text: BTreeMap<u16, Mapping>,
 }
 // The font arena owns the buffers and coordinates. Index only slots so
@@ -465,7 +465,7 @@ impl<W: Write> Document<W> {
             count,
             key: format!("F{slot}"),
             reference: None,
-            used_notdef: false,
+            notdef: None,
             text: BTreeMap::new(),
         });
         // Avoid allocating a table for the common small set of faces.
@@ -683,6 +683,7 @@ impl<W: Write> Page<'_, W> {
         let Some((_, start)) = first else {
             return Ok(());
         };
+        let source = self.doc.source;
         let checked = self.doc.archival || self.doc.ua_checks.is_some();
         let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, Some(RunMode::Invisible));
@@ -775,20 +776,29 @@ impl<W: Write> Page<'_, W> {
             let font = &mut self.doc.fonts[id.slot];
             let content = &mut self.drawing.content;
             // Type 3 assigns a regular named code even to source ID zero.
-            if g.id == 0 && !bitmap {
-                font.used_notdef = true;
+            if checked && g.id == 0 && !bitmap {
+                font.notdef.get_or_insert_with(|| crate::validation::Site {
+                    id: font.reference.expect("registered outline font"),
+                    source,
+                });
             }
             let alternate = if in_cluster || continues {
                 if !in_cluster {
                     cluster.start(g.text);
                 }
-                cluster.record(font, cid, g.id);
+                cluster.record(font, cid, g.id, source);
                 false
             } else if !g.text.is_empty() {
-                font.text.entry(cid).or_default().set_explicit(g.text) && actual_text.is_none()
+                font.text
+                    .entry(cid)
+                    .or_default()
+                    .set_explicit(g.text, source)
+                    && actual_text.is_none()
             } else {
                 if checked {
-                    font.text.entry(cid).or_default();
+                    font.text
+                        .entry(cid)
+                        .or_insert_with(|| Mapping::empty(source));
                 }
                 false
             };
@@ -869,6 +879,13 @@ impl Font {
             Encoding::Bitmap { codes, .. } => codes.len() as u64,
         }
     }
+    pub(crate) fn object_for_code(&self, code: u16) -> Option<Ref> {
+        match &self.encoding {
+            Encoding::Outline(_) => self.reference,
+            Encoding::Bitmap { banks, .. } => bitmap::bank_ref(banks, code),
+        }
+    }
+
     pub(crate) fn resource(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
         if let Some(id) = self.reference {
             return Ok(id);

@@ -1,6 +1,6 @@
 //! PDF/UA-1 sibling constraints for lists, tables and tables of contents.
 //! Keep one summary per open insertion point, even if the parent closes first.
-use super::{Diagnostic, Profile};
+use super::{Diagnostic, Profile, Site};
 use crate::Role;
 use pdf_writer::Ref;
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ impl Sequence {
 // Transparent wrappers split the sequence immediately before their parent's
 // insertion point. Closing a point joins its two adjacent runs in tree order.
 struct Cursor {
-    container: Ref,
+    container: Site,
     role: Role,
     previous: Option<Ref>,
     next: Option<Ref>,
@@ -57,7 +57,7 @@ struct Cursor {
 #[derive(Default)]
 pub(crate) struct Siblings {
     open: BTreeMap<Ref, Cursor>,
-    first: [Option<Ref>; 8],
+    first: [Option<Site>; 8],
 }
 
 const RULES: [(&str, &str); 8] = [
@@ -78,7 +78,9 @@ const RULES: [(&str, &str); 8] = [
 ];
 
 impl Siblings {
-    pub(crate) fn insert(&mut self, id: Ref, parent: Ref, role: Role) {
+    pub(crate) fn insert(&mut self, site: impl Into<Site>, parent: Ref, role: Role) {
+        let site = site.into();
+        let id = site.id;
         if let Some(target) = self.open.get_mut(&parent) {
             if matches!(role, Role::Div | Role::Part | Role::NonStruct) {
                 let cursor = Cursor {
@@ -101,7 +103,7 @@ impl Siblings {
             self.open.insert(
                 id,
                 Cursor {
-                    container: id,
+                    container: site,
                     role,
                     previous: None,
                     next: None,
@@ -150,17 +152,20 @@ impl Siblings {
         }
     }
 
-    pub(super) fn report(mut self, diagnostics: &mut Vec<Diagnostic>) {
+    pub(super) fn report(mut self, emit: &mut super::Emit<'_>) {
         while let Some(&id) = self.open.keys().next() {
             self.close(id);
         }
         for (id, (rule, message)) in self.first.into_iter().zip(RULES) {
             if let Some(id) = id {
-                diagnostics.push(Diagnostic {
-                    profile: Profile::Ua1,
-                    rule: rule.into(),
-                    message: format!("{message} (object {})", id.get()),
-                });
+                emit(
+                    Diagnostic {
+                        profile: Profile::Ua1,
+                        rule: rule.into(),
+                        message: format!("{message} (object {})", id.number()),
+                    },
+                    id.into(),
+                );
             }
         }
     }
@@ -199,7 +204,7 @@ mod tests {
                 }
                 assert!(checks.open.is_empty());
                 let mut issues = Vec::new();
-                checks.report(&mut issues);
+                checks.report(&mut |d, _| issues.push(d));
                 let has = |rule| issues.iter().any(|d| d.rule == rule);
                 assert_eq!(has("yuba.table-caption-order"), mask & 2 != 0);
                 assert_eq!(

@@ -17,15 +17,15 @@ mod tables;
 #[derive(Default)]
 pub(crate) struct UaChecks {
     pub content: content::ContentChecks,
-    invalid_language: Option<Ref>,
+    invalid_language: Option<Site>,
     pub headings: headings::Headings,
     pub siblings: siblings::Siblings,
     pub tables: tables::Tables,
-    pub link_owner: Option<Ref>,
-    pub link_contents: Option<Ref>,
-    pub widget_owner: Option<Ref>,
+    pub link_owner: Option<Site>,
+    pub link_contents: Option<Site>,
+    pub widget_owner: Option<Site>,
     pub has_forms: bool,
-    pub form_child: Option<Ref>,
+    pub form_child: Option<Site>,
 }
 
 // PDF/UA-1 §7.2, RFC 3066 §2.1. Check syntax only, not the registry.
@@ -39,24 +39,27 @@ fn language_syntax(value: &str) -> bool {
 }
 
 impl UaChecks {
-    pub(crate) fn tag_language(&mut self, id: Ref, value: &str) {
+    pub(crate) fn tag_language(&mut self, id: Site, value: &str) {
         if self.invalid_language.is_none() && !language_syntax(value) {
             self.invalid_language = Some(id);
         }
     }
 
-    fn report(self, diagnostics: &mut Vec<Diagnostic>) {
+    fn report(self, emit: &mut Emit<'_>) {
         if let Some(id) = self.invalid_language {
-            diagnostics.push(Diagnostic {
-                profile: Profile::Ua1,
-                rule: "yuba.tag-language".into(),
-                message: format!("invalid language tag on structure element {}", id.get()),
-            });
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.tag-language".into(),
+                    message: format!("invalid language tag on structure element {}", id.number()),
+                },
+                id.into(),
+            );
         }
-        self.content.report(diagnostics);
-        self.headings.report(diagnostics);
-        self.siblings.report(diagnostics);
-        self.tables.report(diagnostics);
+        self.content.report(emit);
+        self.headings.report(emit);
+        self.siblings.report(emit);
+        self.tables.report(emit);
         for (object, rule, kind, message) in [
             (
                 self.link_owner,
@@ -84,11 +87,14 @@ impl UaChecks {
             ),
         ] {
             if let Some(id) = object {
-                diagnostics.push(Diagnostic {
-                    profile: Profile::Ua1,
-                    rule: rule.into(),
-                    message: format!("{kind} {} {message}", id.get()),
-                });
+                emit(
+                    Diagnostic {
+                        profile: Profile::Ua1,
+                        rule: rule.into(),
+                        message: format!("{kind} {} {message}", id.number()),
+                    },
+                    id.into(),
+                );
             }
         }
     }
@@ -243,54 +249,66 @@ impl Targets {
         display_title: bool,
         files: crate::attachment::Associations,
         metadata: &Metadata<'_>,
-        diagnostics: &mut Vec<Diagnostic>,
+        emit: &mut Emit<'_>,
     ) {
         for profile in self.profiles() {
-            let mut report = |rule: &str, message: &str| {
-                diagnostics.push(Diagnostic {
-                    profile,
-                    rule: rule.into(),
-                    message: message.into(),
-                })
+            let mut report = |rule: &str, message: &str, site: Option<Site>| {
+                emit(
+                    Diagnostic {
+                        profile,
+                        rule: rule.into(),
+                        message: message.into(),
+                    },
+                    site.map(Location::from).unwrap_or_default(),
+                )
             };
             if tags.is_none() && profile.requires_tagging() {
-                report("yuba.structure", "missing document structure tree");
+                report("yuba.structure", "missing document structure tree", None);
             }
             use crate::attachment::Associations;
             use PdfA::*;
-            match profile {
-                Profile::Archive(A1a | A1b) if files != Associations::Empty => {
-                    report("yuba.no-attachments", "PDF/A-1 prohibits embedded files");
+            match (profile, files) {
+                // PDF 1.4 rejects relationships at attachment creation.
+                (Profile::Archive(A1a | A1b), Associations::Missing(site)) => {
+                    report(
+                        "yuba.no-attachments",
+                        "PDF/A-1 prohibits embedded files",
+                        Some(site),
+                    );
                 }
-                Profile::Archive(A4f) if files == Associations::Empty => {
+                (Profile::Archive(A4f), Associations::Empty) => {
                     report(
                         "yuba.embedded-files",
                         "PDF/A-4f requires an EmbeddedFiles name tree",
+                        None,
                     );
                 }
-                Profile::Archive(A3a | A3b | A3u | A4 | A4e | A4f)
-                    if files == Associations::Missing =>
-                {
+                (
+                    Profile::Archive(A3a | A3b | A3u | A4 | A4e | A4f),
+                    Associations::Missing(site),
+                ) => {
                     report(
                         "yuba.relationship",
                         "missing AFRelationship on an embedded file",
+                        Some(site),
                     );
                 }
                 _ => {}
             }
             if profile == Profile::Ua1 {
                 if metadata.title.is_none_or(|title| title.trim().is_empty()) {
-                    report("yuba.title", "missing document title in XMP");
+                    report("yuba.title", "missing document title in XMP", None);
                 }
                 // Yuba emits the XMP title and description with xml:lang=x-default.
                 if let Some(value) = metadata.language {
                     if !language_syntax(value) {
-                        report("yuba.language", "invalid document language tag");
+                        report("yuba.language", "invalid document language tag", None);
                     }
                 } else if metadata.title.is_some() || metadata.description.is_some() {
                     report(
                         "yuba.language",
                         "default XMP text requires a document language",
+                        None,
                     );
                 }
                 if let Some(tags) = tags {
@@ -302,7 +320,8 @@ impl Targets {
                         if let Some(id) = first {
                             report(
                                 rule,
-                                &format!("invalid {kind} hierarchy at object {}", id.get()),
+                                &format!("invalid {kind} hierarchy at object {}", id.number()),
+                                Some(id),
                             );
                         }
                     }
@@ -313,13 +332,14 @@ impl Targets {
                         if let Some(id) = first {
                             report(
                                 rule,
-                                &format!("{role} object {} needs Alt or ActualText", id.get()),
+                                &format!("{role} object {} needs Alt or ActualText", id.number()),
+                                Some(id),
                             );
                         }
                     }
                 }
                 if !display_title {
-                    report("yuba.display-title", "DisplayDocTitle must be true");
+                    report("yuba.display-title", "DisplayDocTitle must be true", None);
                 }
             }
         }
@@ -355,6 +375,65 @@ impl Targets {
         }
     }
 }
+/// Opaque index into the application's source map. The document never
+/// copies source paths, markup or source text into its diagnostics.
+pub type SourceId = std::num::NonZeroU32;
+
+/// Origin of a validation finding. Fields are independent. A document-wide
+/// check or an external verifier may supply no location at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Location {
+    /// The source selected while creating the offending item.
+    pub source: Option<SourceId>,
+    /// The relevant PDF object, when known.
+    pub object: Option<Ref>,
+    /// One-based output page for page content checks.
+    pub page: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Site {
+    pub id: Ref,
+    pub source: Option<SourceId>,
+}
+impl Site {
+    fn number(self) -> i32 {
+        self.id.get()
+    }
+}
+#[cfg(test)]
+impl From<Ref> for Site {
+    fn from(id: Ref) -> Self {
+        Self { id, source: None }
+    }
+}
+impl From<Site> for Location {
+    fn from(site: Site) -> Self {
+        Self {
+            source: site.source,
+            object: Some(site.id),
+            page: None,
+        }
+    }
+}
+
+impl<W: Write> Document<W> {
+    /// Associate subsequent operations with an application-defined source
+    /// index for [Self::finish_checked_with_locations]. Pass None to clear it.
+    /// The selection persists across pages and groups. It is never serialized.
+    pub fn set_source(&mut self, source: Option<SourceId>) {
+        self.source = source;
+    }
+}
+impl<W: Write> crate::Page<'_, W> {
+    /// Change the document's current [source index](Document::set_source).
+    pub fn set_source(&mut self, source: Option<SourceId>) {
+        self.doc.set_source(source);
+    }
+}
+
+type Emit<'a> = dyn FnMut(Diagnostic, Location) + 'a;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub profile: Profile,
@@ -406,15 +485,15 @@ impl<W: Write, V: Verifier> Write for CheckedWriter<W, V> {
 /// First emitted object for each transparency restriction, independent of page count.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct TransparencyChecks {
-    pub image_mask: Option<Ref>,
-    pub group: Option<Ref>,
-    pub fill: Option<Ref>,
-    pub stroke: Option<Ref>,
-    pub blend: Option<Ref>,
-    pub graphics_mask: Option<Ref>,
+    pub image_mask: Option<Site>,
+    pub group: Option<Site>,
+    pub fill: Option<Site>,
+    pub stroke: Option<Site>,
+    pub blend: Option<Site>,
+    pub graphics_mask: Option<Site>,
 }
 impl TransparencyChecks {
-    fn report(self, profile: PdfA, diagnostics: &mut Vec<Diagnostic>) {
+    fn report(self, profile: PdfA, emit: &mut Emit<'_>) {
         for (object, rule, feature) in [
             (self.image_mask, "yuba.image-soft-mask", "image soft masks"),
             (self.group, "yuba.transparency-group", "transparency groups"),
@@ -428,11 +507,17 @@ impl TransparencyChecks {
             ),
         ] {
             if let Some(id) = object {
-                diagnostics.push(Diagnostic {
-                    profile: Profile::Archive(profile),
-                    rule: rule.into(),
-                    message: format!("PDF/A-1 prohibits {feature} (first object {})", id.get()),
-                });
+                emit(
+                    Diagnostic {
+                        profile: Profile::Archive(profile),
+                        rule: rule.into(),
+                        message: format!(
+                            "PDF/A-1 prohibits {feature} (first object {})",
+                            id.number()
+                        ),
+                    },
+                    id.into(),
+                );
             }
         }
     }
@@ -494,10 +579,24 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// The verifier handles imported forms, inline images and raw streams.
     /// These checks cover only part of each profile and still require a verifier.
     pub fn finish_checked(
+        self,
+        metadata: &Metadata<'_>,
+        mode: Mode,
+        extra: impl FnOnce(&mut Catalog<'_>),
+    ) -> io::Result<(W, Vec<Diagnostic>)> {
+        self.finish_checked_with_locations(metadata, mode, extra, |_, _| {})
+    }
+
+    /// Finish as in [Self::finish_checked], notifying the caller of each
+    /// diagnostic in order, including on strict rejection. Notifications run
+    /// after verification and before writing the final metadata and index.
+    /// External verifier diagnostics carry an empty [Location].
+    pub fn finish_checked_with_locations(
         mut self,
         metadata: &Metadata<'_>,
         mode: Mode,
         extra: impl FnOnce(&mut Catalog<'_>),
+        mut observe: impl FnMut(&Diagnostic, Location),
     ) -> io::Result<(W, Vec<Diagnostic>)> {
         metadata.validate_schemas(self.custom_xmp_limit)?;
         // PDF/A-4 keeps dates in XMP and omits Info without PieceInfo.
@@ -551,13 +650,20 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
-        fonts.report(targets, &mut diagnostics);
-        targets.check_document(tags, display_title, files, metadata, &mut diagnostics);
+        for issue in &diagnostics {
+            observe(issue, Location::default());
+        }
+        let mut emit = |issue: Diagnostic, location| {
+            observe(&issue, location);
+            diagnostics.push(issue);
+        };
+        fonts.report(targets, &mut emit);
+        targets.check_document(tags, display_title, files, metadata, &mut emit);
         if let Some(checks) = ua_checks {
-            checks.report(&mut diagnostics);
+            checks.report(&mut emit);
         }
         if let Some(profile @ (PdfA::A1a | PdfA::A1b)) = targets.archive {
-            transparency.report(profile, &mut diagnostics);
+            transparency.report(profile, &mut emit);
         }
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;

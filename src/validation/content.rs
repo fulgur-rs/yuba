@@ -203,20 +203,32 @@ impl ContentChecks {
         self.pending.clear();
     }
 
-    pub(super) fn report(self, diagnostics: &mut Vec<Diagnostic>) {
+    pub(super) fn report(self, emit: &mut super::Emit<'_>) {
         if let Some(page) = self.unmarked {
-            diagnostics.push(Diagnostic {
-                profile: Profile::Ua1,
-                rule: "yuba.unmarked-content".into(),
-                message: format!("page {page} paints content outside an MCID or artifact"),
-            });
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.unmarked-content".into(),
+                    message: format!("page {page} paints content outside an MCID or artifact"),
+                },
+                super::Location {
+                    page: Some(page),
+                    ..Default::default()
+                },
+            );
         }
         if let Some(page) = self.mixed {
-            diagnostics.push(Diagnostic {
-                profile: Profile::Ua1,
-                rule: "yuba.nested-artifact".into(),
-                message: format!("page {page} nests tagged content and an artifact"),
-            });
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.nested-artifact".into(),
+                    message: format!("page {page} nests tagged content and an artifact"),
+                },
+                super::Location {
+                    page: Some(page),
+                    ..Default::default()
+                },
+            );
         }
     }
 }

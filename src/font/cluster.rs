@@ -1,19 +1,29 @@
 //! Recover individual ToUnicode entries under a shared ActualText span.
 use super::{BTreeMap, Face, Font, FontData, GlyphId};
+use crate::validation::SourceId;
 
 #[derive(Default)]
 pub(crate) struct Mapping {
     pub value: Box<str>,
+    pub source: Option<SourceId>,
     inferred: bool,
 }
 
 impl Mapping {
+    pub fn empty(source: Option<SourceId>) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
+
     // Inferred values are only used under ActualText, so replacing them
     // cannot change the logical text of pages already emitted. Keep the
     // first explicit mapping stable and mark later alternatives instead.
-    pub fn set_explicit(&mut self, text: &str) -> bool {
+    pub fn set_explicit(&mut self, text: &str, source: Option<SourceId>) -> bool {
         if self.value.is_empty() || self.inferred {
             self.value = text.into();
+            self.source = source;
             self.inferred = false;
             false
         } else {
@@ -36,13 +46,17 @@ impl<'a> Cluster<'a> {
         self.source = Some(source);
     }
 
-    pub fn record(&mut self, font: &mut Font, cid: u16, gid: u16) {
-        let mapping = font.text.entry(cid).or_default();
+    pub fn record(&mut self, font: &mut Font, cid: u16, gid: u16, source: Option<SourceId>) {
+        let mapping = font
+            .text
+            .entry(cid)
+            .or_insert_with(|| Mapping::empty(source));
         if mapping.value.is_empty()
             && let Some(value) = self.lookup(&font.data, font.index, gid)
         {
             mapping.value = value.into();
             mapping.inferred = true;
+            mapping.source = source;
         }
     }
 

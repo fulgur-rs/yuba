@@ -1,26 +1,36 @@
-use super::{Diagnostic, PdfA::*, Profile, Targets};
+use super::{Diagnostic, Location, PdfA::*, Profile, Targets};
 use crate::font::Font;
 
 #[derive(Default)]
 pub(super) struct Issues {
-    notdef: Option<String>,
-    missing: Option<String>,
-    invalid: Option<String>,
+    notdef: Option<(String, Location)>,
+    missing: Option<(String, Location)>,
+    invalid: Option<(String, Location)>,
 }
 
 pub(super) fn inspect(fonts: &[Font]) -> Issues {
     let mut issues = Issues::default();
     for font in fonts {
-        if font.used_notdef && issues.notdef.is_none() {
-            issues.notdef = Some(format!("{} shows .notdef", font.key));
+        if let Some(site) = font.notdef
+            && issues.notdef.is_none()
+        {
+            issues.notdef = Some((format!("{} shows .notdef", font.key), site.into()));
         }
         // Empty entries track text operators without a mapping. Never emit
         // them as empty destination strings in a ToUnicode CMap.
         for (code, mapping) in &font.text {
+            let location = || Location {
+                source: mapping.source,
+                object: font.object_for_code(*code),
+                page: None,
+            };
             let text = &mapping.value;
             if text.is_empty() {
                 issues.missing.get_or_insert_with(|| {
-                    format!("{} subset index {code} has no Unicode mapping", font.key)
+                    (
+                        format!("{} subset index {code} has no Unicode mapping", font.key),
+                        location(),
+                    )
                 });
                 continue;
             }
@@ -29,9 +39,12 @@ pub(super) fn inspect(fonts: &[Font]) -> Issues {
                     .chars()
                     .find(|ch| matches!(ch, '\0' | '\u{feff}' | '\u{fffe}'))
             {
-                issues.invalid = Some(format!(
-                    "{} subset index {code} maps to forbidden U+{:04X}",
-                    font.key, ch as u32
+                issues.invalid = Some((
+                    format!(
+                        "{} subset index {code} maps to forbidden U+{:04X}",
+                        font.key, ch as u32
+                    ),
+                    location(),
                 ));
             }
         }
@@ -40,16 +53,19 @@ pub(super) fn inspect(fonts: &[Font]) -> Issues {
 }
 
 impl Issues {
-    pub(super) fn report(self, targets: Targets, out: &mut Vec<Diagnostic>) {
+    pub(super) fn report(self, targets: Targets, emit: &mut super::Emit<'_>) {
         use Profile::{Archive, Ua1};
         for profile in targets.profiles() {
-            let mut report = |rule: &str, issue: &Option<String>| {
-                if let Some(message) = issue {
-                    out.push(Diagnostic {
-                        profile,
-                        rule: rule.into(),
-                        message: message.clone(),
-                    });
+            let mut report = |rule: &str, issue: &Option<(String, Location)>| {
+                if let Some((message, location)) = issue {
+                    emit(
+                        Diagnostic {
+                            profile,
+                            rule: rule.into(),
+                            message: message.clone(),
+                        },
+                        *location,
+                    );
                 }
             };
             if !matches!(profile, Archive(A1a | A1b)) {

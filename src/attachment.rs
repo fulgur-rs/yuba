@@ -74,6 +74,7 @@ impl<'a> Attachment<'a> {
 pub(crate) struct Files {
     entries: BTreeMap<Vec<u8>, Ref>,
     associated: Vec<Ref>,
+    first_unassociated: Option<crate::validation::Site>,
 }
 impl<W: Write> Document<W> {
     /// Embed the bytes now and return the file specification. The catalog
@@ -181,6 +182,13 @@ impl<W: Write> Document<W> {
         self.files.entries.insert(key, id);
         if file.relationship.is_some() {
             self.files.associated.push(id);
+        } else {
+            self.files
+                .first_unassociated
+                .get_or_insert(crate::validation::Site {
+                    id,
+                    source: self.source,
+                });
         }
         Ok(id)
     }
@@ -217,21 +225,21 @@ impl Index {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Associations {
     Empty,
     Complete,
-    Missing,
+    Missing(crate::validation::Site),
 }
 
 impl Files {
     pub(crate) fn associations(&self) -> Associations {
         if self.entries.is_empty() {
             Associations::Empty
-        } else if self.entries.len() == self.associated.len() {
-            Associations::Complete
+        } else if let Some(site) = self.first_unassociated {
+            Associations::Missing(site)
         } else {
-            Associations::Missing
+            Associations::Complete
         }
     }
 

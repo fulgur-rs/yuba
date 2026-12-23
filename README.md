@@ -479,7 +479,13 @@ cargo run --release --example attach -- --compress < input.bin > report.pdf
 
 ## PDF/A and PDF/UA validation
 
+Ordinary generation with `Document::new` runs no conformance verifier and makes no PDF/A or PDF/UA claim.
+
 Call `Document::new_checked` with `validation::Targets` and a trusted `Verifier`, then complete the document with `finish_checked`. Supported targets include PDF/A-1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e and 4f, plus PDF/UA-1. Combine PDF/A-2 or PDF/A-3 with PDF/UA-1 if needed. Content streams incrementally. The final XMP includes a conformance declaration only if every profile passes.
+
+To locate problems in the input, keep a source map in your application. Call `doc.set_source(validation::SourceId::new(42))` or `page.set_source(...)` before creating an element, mapping a glyph or emitting a resource. The selection persists across pages and groups until you change it or call `set_source(None)`. Source IDs never appear in the PDF.
+
+Use `finish_checked_with_locations(&metadata, mode, |_| {}, |issue, location| { ... })` to observe diagnostics in order, including on strict rejection. Object diagnostics can identify the PDF object and its source ID. Page content checks identify the one-based page. Document-wide and external verifier diagnostics carry an empty location.
 
 Yuba's diagnostics follow the verifier's diagnostics.
 

@@ -535,7 +535,12 @@ impl<'a, W: Write> Page<'a, W> {
                     w.set_form_coverage(id, bits);
                 }
                 if group.is_some() {
-                    doc.transparency_checks.group.get_or_insert(id);
+                    doc.transparency_checks
+                        .group
+                        .get_or_insert(crate::validation::Site {
+                            id,
+                            source: doc.source,
+                        });
                 }
                 id
             }

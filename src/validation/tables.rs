@@ -1,6 +1,6 @@
 //! Check PDF/UA table geometry in structure order. A large span occupies one
 //! interval, never an allocation proportional to its declared dimensions.
-use super::{Diagnostic, Profile};
+use super::{Diagnostic, Profile, Site};
 use crate::{Role, Tag};
 use pdf_writer::Ref;
 use std::collections::{BTreeMap, LinkedList};
@@ -14,9 +14,9 @@ enum Association {
 }
 
 enum Event {
-    Row(Ref),
+    Row(Site),
     Cell {
-        id: Ref,
+        id: Site,
         rows: u32,
         cols: u32,
         association: Association,
@@ -25,15 +25,15 @@ enum Event {
 
 #[derive(Default)]
 struct Errors {
-    overlap: Option<Ref>,
-    width: Option<Ref>,
-    span: Option<Ref>,
-    headers: Option<Ref>,
+    overlap: Option<Site>,
+    width: Option<Site>,
+    span: Option<Site>,
+    headers: Option<Site>,
 }
 
 #[derive(Default)]
 struct Grid {
-    row: Option<Ref>,
+    row: Option<Site>,
     number: u64,
     first_width: Option<u64>,
     width: u64,
@@ -41,11 +41,11 @@ struct Grid {
     // Columns are half-open. Only spans covering a future row are stored.
     // Merge adjacent intervals for lookup, but expire each cell separately.
     intervals: BTreeMap<u64, u64>,
-    expires: BTreeMap<(u64, u64), (u64, Ref)>,
+    expires: BTreeMap<(u64, u64), (u64, Site)>,
     occupied: u64,
     invalid: bool,
     unscoped: bool,
-    unlinked: Option<Ref>,
+    unlinked: Option<Site>,
 }
 
 impl Grid {
@@ -73,7 +73,7 @@ impl Grid {
         }
     }
 
-    fn occupy(&mut self, end: u64, rows: u32, id: Ref) {
+    fn occupy(&mut self, end: u64, rows: u32, id: Site) {
         let last = self.number + u64::from(rows) - 1;
         self.expires.insert((last, self.column), (end, id));
         self.occupied += end - self.column;
@@ -173,7 +173,9 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
-    pub(crate) fn insert(&mut self, id: Ref, parent: Ref, tag: &Tag) {
+    pub(crate) fn insert(&mut self, site: impl Into<Site>, parent: Ref, tag: &Tag) {
+        let site = site.into();
+        let id = site.id;
         use Role::*;
         if tag.role == Table {
             self.grids.insert(id, Grid::default());
@@ -194,9 +196,9 @@ impl Tables {
         let table = target.table;
         let previous = target.previous;
         let event = match tag.role {
-            TR => Some(Event::Row(id)),
+            TR => Some(Event::Row(site)),
             TD | TH => Some(Event::Cell {
-                id,
+                id: site,
                 rows: tag.row_span as u32,
                 cols: tag.col_span as u32,
                 association: match tag.role {
@@ -270,7 +272,7 @@ impl Tables {
         }
     }
 
-    pub(super) fn report(mut self, diagnostics: &mut Vec<Diagnostic>) {
+    pub(super) fn report(mut self, emit: &mut super::Emit<'_>) {
         while let Some(&id) = self.open.keys().next() {
             self.close(id);
         }
@@ -297,11 +299,14 @@ impl Tables {
             ),
         ] {
             if let Some(id) = id {
-                diagnostics.push(Diagnostic {
-                    profile: Profile::Ua1,
-                    rule: rule.into(),
-                    message: format!("{message} (object {})", id.get()),
-                });
+                emit(
+                    Diagnostic {
+                        profile: Profile::Ua1,
+                        rule: rule.into(),
+                        message: format!("{message} (object {})", id.number()),
+                    },
+                    id.into(),
+                );
             }
         }
     }
@@ -339,7 +344,7 @@ mod tests {
         tables.close(table);
         assert!(tables.grids.is_empty());
         let mut issues = Vec::new();
-        tables.report(&mut issues);
+        tables.report(&mut |d, _| issues.push(d));
         assert!(issues.is_empty(), "{issues:?}");
     }
 
@@ -360,7 +365,7 @@ mod tests {
             tables.insert(Ref::new(id), Ref::new(parent), &Tag::new(role));
         }
         let mut issues = Vec::new();
-        tables.report(&mut issues);
+        tables.report(&mut |d, _| issues.push(d));
         assert!(issues.is_empty(), "{issues:?}");
     }
 
@@ -376,12 +381,12 @@ mod tests {
             (&[1, 1, 1][..], 1),
         ] {
             id += 1;
-            grid.apply(Event::Row(Ref::new(id)), &mut errors);
+            grid.apply(Event::Row(Ref::new(id).into()), &mut errors);
             for &rows in cells {
                 id += 1;
                 grid.apply(
                     Event::Cell {
-                        id: Ref::new(id),
+                        id: Ref::new(id).into(),
                         rows,
                         cols: 1,
                         association: Association::Specified,

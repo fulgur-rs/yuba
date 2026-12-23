@@ -2341,3 +2341,156 @@ fn strict_ua_rejects_reused_forms_without_publishing_the_tail() -> io::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn diagnostic_locations_follow_closed_tags_and_final_font_mappings() {
+    use yuba::{Glyph, Role, Tag};
+    for mode in [Mode::Report, Mode::Strict] {
+        let mut candidate = Vec::new();
+        let mut doc =
+            Document::new_checked(Vec::new(), Targets::UA1, Probe(&mut candidate, false)).unwrap();
+        let font = doc
+            .register_font(test_font::fixture(vec![]), 0, &[])
+            .unwrap();
+        let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+        doc.set_source(SourceId::new(11));
+        let figure = doc.tag(Some(&root), Tag::new(Role::Figure)).unwrap();
+        doc.set_source(SourceId::new(12));
+        doc.close_tag(&figure).unwrap();
+        let mut page = doc.start_page(100., 100.).unwrap();
+        for (source, gid, text) in [
+            (20, 0, "?"),
+            (21, 1, ""),
+            (22, 2, ""),
+            (23, 2, "\u{feff}"),
+            (24, 2, "later"),
+        ] {
+            page.set_source(SourceId::new(source));
+            page.draw_glyphs(
+                font,
+                10.,
+                &[Glyph {
+                    id: gid,
+                    x: 10.,
+                    y: 10.,
+                    text,
+                }],
+            )
+            .unwrap();
+        }
+        page.finish().unwrap();
+        doc.set_source(None);
+        let mut seen = Vec::new();
+        let result = doc.finish_checked_with_locations(
+            &Metadata::default(),
+            mode,
+            |_| {},
+            |issue, location| seen.push((issue.clone(), location)),
+        );
+        let issues = match mode {
+            Mode::Report => result.unwrap().1,
+            Mode::Strict => result
+                .unwrap_err()
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<Rejected>()
+                .unwrap()
+                .0
+                .clone(),
+        };
+        assert_eq!(
+            issues,
+            seen.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>()
+        );
+        let find = |rule: &str| seen.iter().find(|(d, _)| d.rule == rule).unwrap().1;
+        assert_eq!(find("5"), Location::default());
+        assert_eq!(find("yuba.title"), Location::default());
+        assert_eq!(find("yuba.figure-alt").source, SourceId::new(11));
+        assert!(find("yuba.figure-alt").object.is_some());
+        assert_eq!(find("yuba.unmarked-content").page, Some(1));
+        for (rule, source) in [
+            ("yuba.notdef", 20),
+            ("yuba.missing-unicode", 21),
+            ("yuba.invalid-unicode", 23),
+        ] {
+            assert_eq!(find(rule).source, SourceId::new(source), "{rule}");
+            assert!(find(rule).object.is_some());
+        }
+    }
+}
+
+#[test]
+fn diagnostic_locations_track_first_resource_and_do_not_change_output() -> io::Result<()> {
+    fn render(track: bool) -> io::Result<Vec<u8>> {
+        let source = |n| SourceId::new(if track { n } else { 0 });
+        let mut doc = Document::new_checked(
+            Vec::new(),
+            Targets {
+                archive: Some(PdfA::A1b),
+                ua1: false,
+            },
+            Accept(io::sink()),
+        )?;
+        for (n, name) in [(1, "z.txt"), (2, "a.txt")] {
+            doc.set_source(source(n));
+            doc.attach(yuba::Attachment::new(name), b"test")?;
+            let mut page = doc.start_page(10., 10.)?;
+            page.set_source(source(10 + n));
+            page.with_transparency(
+                yuba::Transparency {
+                    fill: Some(0.25 * n as f32),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )?;
+            page.finish()?;
+        }
+        let mut count = 0;
+        let (bytes, _) = doc.finish_checked_with_locations(
+            &Metadata::default(),
+            Mode::Report,
+            |_| {},
+            |issue, location| {
+                let n = match issue.rule.as_str() {
+                    "yuba.no-attachments" => 1,
+                    "yuba.fill-opacity" => 11,
+                    rule => panic!("{rule}"),
+                };
+                assert!(location.object.is_some());
+                assert_eq!(location.source, source(n));
+                count += 1;
+            },
+        )?;
+        assert_eq!(count, 2);
+        Ok(bytes)
+    }
+    assert_eq!(render(true)?, render(false)?);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_locations_follow_logical_heading_order() -> io::Result<()> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, Accept(io::sink()))?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let before = doc.tag(Some(&root), Tag::new(Role::Sect))?;
+    doc.set_source(SourceId::new(7));
+    let h3 = doc.tag(Some(&root), Tag::new(Role::H3))?;
+    doc.set_source(None);
+    doc.close_tag(&h3)?;
+    doc.tag(Some(&before), Tag::new(Role::H1))?;
+    doc.start_page(20., 20.)?.finish()?;
+    let mut seen = None;
+    doc.finish_checked_with_locations(
+        &Metadata::default(),
+        Mode::Report,
+        |_| {},
+        |issue, location| {
+            if issue.rule == "yuba.heading-level" {
+                seen = Some(location);
+            }
+        },
+    )?;
+    assert_eq!(seen.unwrap().source, SourceId::new(7));
+    Ok(())
+}

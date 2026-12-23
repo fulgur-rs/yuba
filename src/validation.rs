@@ -20,6 +20,9 @@ pub(crate) struct UaChecks {
     pub tables: tables::Tables,
     pub link_owner: Option<Ref>,
     pub link_contents: Option<Ref>,
+    pub widget_owner: Option<Ref>,
+    pub has_forms: bool,
+    pub form_child: Option<Ref>,
 }
 
 // PDF/UA-1 §7.2, RFC 3066 §2.1. Check syntax only, not the registry.
@@ -50,23 +53,37 @@ impl UaChecks {
         self.headings.report(diagnostics);
         self.siblings.report(diagnostics);
         self.tables.report(diagnostics);
-        for (object, rule, message) in [
+        for (object, rule, kind, message) in [
             (
                 self.link_owner,
                 "yuba.link-owner",
+                "link annotation",
                 "requires a Link structure parent",
             ),
             (
                 self.link_contents,
                 "yuba.link-contents",
+                "link annotation",
                 "requires nonempty Contents",
+            ),
+            (
+                self.widget_owner,
+                "yuba.widget-owner",
+                "widget annotation",
+                "requires a Form structure parent",
+            ),
+            (
+                self.form_child,
+                "yuba.form-child",
+                "Form element",
+                "requires exactly one widget reference",
             ),
         ] {
             if let Some(id) = object {
                 diagnostics.push(Diagnostic {
                     profile: Profile::Ua1,
                     rule: rule.into(),
-                    message: format!("link annotation {} {message}", id.get()),
+                    message: format!("{kind} {} {message}", id.get()),
                 });
             }
         }
@@ -455,7 +472,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// UA-1 checks heading levels in structure order, mixed H and H1–H6
     /// styles and multiple H headings under the same parent.
     /// Visible links created by the link APIs on managed pages require
-    /// a Link parent and nonempty Contents. Raw annotation callbacks and
+    /// a Link parent and nonempty Contents. Visible field widgets require
+    /// a Form parent, and a Form must contain exactly one object reference.
+    /// Annotation subtypes in raw callbacks and
     /// external page dictionaries still require independent verification.
     /// For positioned text, report the first .notdef use, missing Unicode
     /// mapping and forbidden ToUnicode value as applicable to each profile.
@@ -483,7 +502,12 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let pages = self.pages;
         let transparency = self.transparency_checks;
         let files = self.files.associations();
-        let ua_checks = self.ua_checks.take();
+        let mut ua_checks = self.ua_checks.take();
+        if let (Some(checks), Some(tree)) = (&mut ua_checks, &self.tags)
+            && checks.has_forms
+        {
+            checks.form_child = checks.form_child.or_else(|| tree.invalid_open_form());
+        }
         let fonts = fonts::inspect(&self.fonts);
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;

@@ -206,8 +206,13 @@ impl<W: Write> Page<'_, W> {
                 .pair(Name(b"Off"), off)
                 .pair(name, on);
         })?;
-        self.doc.fields.as_mut().unwrap().add_widget(index, id);
+        self.record_widget(index, id, tag, area);
         Ok(id)
+    }
+
+    fn record_widget(&mut self, index: usize, id: Ref, tag: Option<&TagId>, area: Rect) {
+        self.doc.check_widget(id, tag, area, self.drawing.crop());
+        self.doc.fields.as_mut().unwrap().add_widget(index, id);
     }
 }
 

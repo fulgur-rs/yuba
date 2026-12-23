@@ -278,6 +278,10 @@ impl Tag {
     }
 }
 
+fn outside_crop(area: pdf_writer::Rect, crop: pdf_writer::Rect) -> bool {
+    area.x2 <= crop.x1 || area.x1 >= crop.x2 || area.y2 <= crop.y1 || area.y1 >= crop.y2
+}
+
 enum Child {
     Element(Ref),
     Content {
@@ -300,6 +304,11 @@ struct Element {
     trailing_annotations: usize,
 }
 impl Element {
+    // Yuba does not emit a PrintField Role attribute for noninteractive forms.
+    fn invalid_form(&self) -> bool {
+        self.tag.role == Role::Form && !matches!(self.children.as_slice(), [Child::Object { .. }])
+    }
+
     fn write(mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
         // Annotations emitted before tag creation follow the logical children.
         if self.trailing_annotations != 0 {
@@ -458,6 +467,12 @@ pub(crate) struct Structure {
     next: i32,
 }
 impl Structure {
+    pub(crate) fn invalid_open_form(&self) -> Option<Ref> {
+        self.open
+            .iter()
+            .find_map(|(&id, node)| node.invalid_form().then_some(id))
+    }
+
     pub(crate) fn header_stats(&self) -> (usize, usize, usize) {
         (
             self.headers.entries.len(),
@@ -656,6 +671,7 @@ impl<W: Write> Document<W> {
         }
         tree.checks.observe(id, &tag);
         if let Some(checks) = &mut self.ua_checks {
+            checks.has_forms |= tag.role == Role::Form;
             if let Some(value) = &tag.language {
                 checks.tag_language(id, value);
             }
@@ -745,18 +761,16 @@ impl<W: Write> Document<W> {
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
         self.check_tag(tag)?;
+        let element = self.tags.as_mut().unwrap().open.remove(&tag.id).unwrap();
         if let Some(checks) = &mut self.ua_checks {
             checks.headings.close(tag.id);
             checks.siblings.close(tag.id);
             checks.tables.close(tag.id);
+            if element.invalid_form() {
+                checks.form_child.get_or_insert(tag.id);
+            }
         }
-        self.tags
-            .as_mut()
-            .unwrap()
-            .open
-            .remove(&tag.id)
-            .unwrap()
-            .write(&mut self.writer, tag.id)
+        element.write(&mut self.writer, tag.id)
     }
 }
 
@@ -1106,6 +1120,24 @@ impl<W: Write> Document<W> {
             objects: Vec::new(),
         })
     }
+    pub(crate) fn check_widget(
+        &mut self,
+        object: Ref,
+        tag: Option<&TagId>,
+        area: pdf_writer::Rect,
+        crop: pdf_writer::Rect,
+    ) {
+        let Some(checks) = &mut self.ua_checks else {
+            return;
+        };
+        if outside_crop(area, crop) {
+            return;
+        }
+        if tag.is_none_or(|t| self.tags.as_ref().unwrap().open[&t.id].tag.role != Role::Form) {
+            checks.widget_owner.get_or_insert(object);
+        }
+    }
+
     pub(crate) fn check_link(
         &mut self,
         object: Ref,
@@ -1117,7 +1149,7 @@ impl<W: Write> Document<W> {
         let Some(checks) = &mut self.ua_checks else {
             return;
         };
-        if area.x2 <= crop.x1 || area.x1 >= crop.x2 || area.y2 <= crop.y1 || area.y1 >= crop.y2 {
+        if outside_crop(area, crop) {
             return;
         }
         if description.is_none_or(str::is_empty) {

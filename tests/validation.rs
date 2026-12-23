@@ -1865,3 +1865,130 @@ fn external_ua_language_syntax() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum WidgetCase {
+    Valid,
+    WrongParent,
+    MissingParent,
+    EmptyForm,
+    SharedForm,
+    ExtraContent,
+    OutsideCrop,
+}
+
+fn widget_candidate(verifier: impl Verifier, case: WidgetCase, close: bool) -> Vec<Diagnostic> {
+    use WidgetCase::*;
+    use yuba::{PageBox, PageSettings, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let field = doc.checkbox(None, "check", "Accept", false).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let mut tag = Tag::new(if matches!(case, WrongParent) {
+        Role::P
+    } else {
+        Role::Form
+    });
+    tag.custom = Some("Control".into());
+    let parent = doc.tag(Some(&root), tag).unwrap();
+    for i in 0..2 {
+        let mut page = doc
+            .start_page_with(
+                PageSettings::from_wh(100., 100.)
+                    .unwrap()
+                    .with_crop_box(Some(PageBox::new(0., 0., 70., 70.))),
+            )
+            .unwrap();
+        let area = PageBox::new(10., 10., 30., 30.);
+        if matches!(case, MissingParent | OutsideCrop) {
+            let rect = if matches!(case, OutsideCrop) {
+                PageBox::new(75., 75., 90., 90.)
+            } else {
+                PageBox::new(60., 60., 80., 80.)
+            };
+            page.checkbox(&field, rect, None).unwrap();
+        }
+        let owner = if matches!(case, EmptyForm) || (i == 1 && !matches!(case, SharedForm)) {
+            page.tag(&root, Tag::new(Role::Form)).unwrap()
+        } else {
+            parent.clone()
+        };
+        page.checkbox(&field, area, Some(&owner)).unwrap();
+        if matches!(case, ExtraContent) {
+            page.begin_tag(&owner).unwrap();
+            page.content().rect(40., 10., 10., 10.).fill_nonzero();
+            page.end_mark().unwrap();
+        }
+        page.finish().unwrap();
+    }
+    if close {
+        doc.close_tag(&parent).unwrap();
+    }
+    let meta = Metadata {
+        title: Some("Review"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (pdf, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&pdf).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    issues
+}
+
+#[test]
+fn ua_widget_ownership_survives_tag_close() {
+    use WidgetCase::*;
+    for close in [true, false] {
+        for case in [Valid, OutsideCrop] {
+            assert!(widget_candidate(Accept(io::sink()), case, close).is_empty());
+        }
+        for case in [
+            WrongParent,
+            MissingParent,
+            EmptyForm,
+            SharedForm,
+            ExtraContent,
+        ] {
+            let issues = widget_candidate(Accept(io::sink()), case, close);
+            assert_eq!(issues.len(), 1, "{case:?} {issues:?}");
+            assert_eq!(
+                issues[0].rule,
+                if matches!(case, WrongParent | MissingParent) {
+                    "yuba.widget-owner"
+                } else {
+                    "yuba.form-child"
+                }
+            );
+        }
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_widgets() {
+    use WidgetCase::*;
+    for case in [
+        Valid,
+        OutsideCrop,
+        WrongParent,
+        MissingParent,
+        EmptyForm,
+        SharedForm,
+        ExtraContent,
+    ] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = widget_candidate(verifier, case, true);
+        let rule = match case {
+            Valid | OutsideCrop => {
+                assert!(issues.is_empty(), "{case:?}: {issues:?}");
+                continue;
+            }
+            WrongParent | MissingParent => "7.18.4-1",
+            _ => "7.18.4-2",
+        };
+        assert!(issues.iter().any(|d| d.rule == rule), "{case:?} {issues:?}");
+    }
+}

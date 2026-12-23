@@ -197,7 +197,7 @@ impl<W: Write> Page<'_, W> {
                 .flags(AnnotationFlags::PRINT);
             a.appearance().normal().stream(appearance);
         })?;
-        self.doc.fields.as_mut().unwrap().add_widget(index, id);
+        self.record_widget(index, id, tag, area);
         Ok(id)
     }
 

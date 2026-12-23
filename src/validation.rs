@@ -19,6 +19,7 @@ mod tables;
 pub(crate) struct UaChecks {
     pub content: content::ContentChecks,
     invalid_language: Option<Site>,
+    invalid_span_language: Option<Location>,
     pub headings: headings::Headings,
     pub siblings: siblings::Siblings,
     pub tables: tables::Tables,
@@ -46,6 +47,12 @@ impl UaChecks {
         }
     }
 
+    pub(crate) fn span_language(&mut self, location: Location, value: &str) {
+        if self.invalid_span_language.is_none() && !language_syntax(value) {
+            self.invalid_span_language = Some(location);
+        }
+    }
+
     fn report(self, emit: &mut Emit<'_>) {
         if let Some(id) = self.invalid_language {
             emit(
@@ -55,6 +62,16 @@ impl UaChecks {
                     message: format!("invalid language tag on structure element {}", id.number()),
                 },
                 id.into(),
+            );
+        }
+        if let Some(location) = self.invalid_span_language {
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.span-language".into(),
+                    message: "invalid language tag on marked content".into(),
+                },
+                location,
             );
         }
         self.content.report(emit);

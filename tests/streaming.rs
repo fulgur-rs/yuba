@@ -306,7 +306,15 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
     let mut marks = Vec::new();
     for line in ["日の出", "鶴の群れ"] {
         let mut page = doc.start_page(200., 100.).unwrap();
-        marks.push(page.begin_deferred_tag().unwrap());
+        let mark = if marks.is_empty() {
+            page.begin_deferred_span(yuba::Span {
+                language: Some("ja"),
+                ..Default::default()
+            })
+        } else {
+            page.begin_deferred_tag()
+        };
+        marks.push(mark.unwrap());
         page.draw_text(font, 15., [20., 60.], line).unwrap();
         page.end_mark().unwrap();
         page.begin_artifact(ArtifactType::Pagination).unwrap();
@@ -315,6 +323,7 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
         page.finish().unwrap();
         let bytes = data.borrow();
         let prefix = String::from_utf8_lossy(&bytes);
+        assert_eq!(prefix.matches("/Lang (ja)").count(), 1);
         assert!(prefix.contains("/MCID 0") && prefix.contains(" Tj"));
         assert!(!prefix.contains("/StructTreeRoot") && !prefix.contains("%%EOF"));
     }

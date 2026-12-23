@@ -1,0 +1,350 @@
+//! Read only the requested page and fetch indirect drawing resources as the
+//! copier visits them. The shared importer uses lopdf values, not its parser.
+use super::*;
+use flpdf::{ObjectHandle as Handle, ObjectRef, Pdf, PdfOpenOptions};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    io::{Read, Seek, SeekFrom},
+    rc::Rc,
+};
+
+pub(super) trait ReadSource {
+    fn page(&mut self, id: ObjectId, form: bool) -> Result<lopdf::Document>;
+    fn resource(&mut self, id: ObjectId) -> Result<Object>;
+}
+
+// Some flpdf stream operations turn I/O failures into generic PDF errors.
+// Preserve the first underlying failure across that boundary.
+type Failure = Rc<Cell<Option<io::Error>>>;
+
+struct Tracked<R>(R, Failure);
+
+fn track<T>(failure: &Failure, result: Result<T>) -> Result<T> {
+    result.map_err(|err| {
+        if err.kind() == io::ErrorKind::Interrupted {
+            return err;
+        }
+        let proxy = io::Error::new(err.kind(), err.to_string());
+        failure.set(failure.take().or(Some(err)));
+        proxy
+    })
+}
+
+impl<R: Read> Read for Tracked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        track(&self.1, self.0.read(buf))
+    }
+}
+
+impl<R: Seek> Seek for Tracked<R> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        track(&self.1, self.0.seek(pos))
+    }
+}
+
+struct Checked<R: Read + Seek + 'static>(Pdf<Tracked<R>>, Failure);
+
+fn checked<T>(failure: &Failure, result: Result<T>) -> Result<T> {
+    failure.take().map_or(result, Err)
+}
+
+impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
+    fn page(&mut self, id: ObjectId, form: bool) -> Result<lopdf::Document> {
+        checked(&self.1, self.0.page(id, form))
+    }
+
+    fn resource(&mut self, id: ObjectId) -> Result<Object> {
+        checked(&self.1, self.0.resource(id))
+    }
+}
+
+impl<W: Write> Document<W> {
+    /// Open a trusted seekable input with flpdf, without cross-reference repair.
+    /// This takes ownership of the reader. Output still requires only [Write].
+    /// The parser keeps its index and object cache until the source is dropped.
+    /// [Limits] apply to copying, not parsing. Encrypted inputs are rejected.
+    pub fn open_pdf_source<R: Read + Seek + 'static>(
+        &self,
+        reader: R,
+        limits: Limits,
+    ) -> Result<Source<'static>> {
+        let failure = Failure::default();
+        let result = (|| {
+            let mut pdf = Pdf::open_with_options(
+                Tracked(reader, failure.clone()),
+                PdfOpenOptions {
+                    repair: false,
+                    suppress_warnings: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(malformed)?;
+            if pdf.is_encrypted() {
+                return Err(invalid("encrypted PDF input"));
+            }
+            let root = pdf
+                .root_handle()
+                .map_err(malformed)?
+                .try_get_key(b"/Pages")
+                .map_err(malformed)?;
+            let pages = index(root)?;
+            check(&pdf)?;
+            Ok((pdf, pages))
+        })();
+        let (pdf, pages) = checked(&failure, result)?;
+        Ok(Source {
+            input: Input::File(Box::new(Checked(pdf, failure))),
+            pages,
+            owner: self.owner.clone(),
+            limits,
+            ids: HashMap::new(),
+            forms: HashMap::new(),
+        })
+    }
+}
+
+fn check<R: Read + Seek>(pdf: &Pdf<R>) -> Result<()> {
+    if pdf.any_warnings() {
+        return Err(invalid("PDF reader reported a warning"));
+    }
+    Ok(())
+}
+
+fn id(handle: &Handle) -> Result<ObjectId> {
+    let r = handle
+        .object_ref()
+        .ok_or_else(|| invalid("expected an indirect PDF object"))?;
+    Ok((r.number, r.generation))
+}
+
+// Avoid page iterators that repair invalid trees or change page numbering.
+fn index(root: Handle) -> Result<Vec<ObjectId>> {
+    let mut stack = vec![(root, None)];
+    let mut seen = HashSet::new();
+    let mut pages = Vec::new();
+    while let Some((node, parent)) = stack.pop() {
+        let key = id(&node)?;
+        if !seen.insert(key) {
+            return Err(invalid("repeated or cyclic PDF page node"));
+        }
+        if !node.try_is_dictionary().map_err(malformed)? {
+            return Err(invalid("invalid page tree node"));
+        }
+        let actual = node.try_get_key(b"/Parent").map_err(malformed)?;
+        if let Some(expected) = parent {
+            if id(&actual)? != expected {
+                return Err(invalid("incorrect page parent"));
+            }
+        } else if actual.is_indirect() || !actual.try_is_null().map_err(malformed)? {
+            return Err(invalid("root Pages node has a parent"));
+        }
+        let kind = node
+            .try_get_key(b"/Type")
+            .map_err(malformed)?
+            .try_get_name()
+            .map_err(malformed)?;
+        match kind.as_slice() {
+            b"/Page" if parent.is_some() => pages.push(key),
+            b"/Pages" => {
+                let kids = node.try_get_key(b"/Kids").map_err(malformed)?;
+                if !kids.try_is_array().map_err(malformed)? {
+                    return Err(invalid("invalid PDF page children"));
+                }
+                stack.extend(
+                    kids.try_get_array_as_vector()
+                        .map_err(malformed)?
+                        .into_iter()
+                        .rev()
+                        .map(|h| (h, Some(key))),
+                );
+            }
+            _ => return Err(invalid("invalid page tree node")),
+        }
+    }
+    if pages.is_empty() {
+        return Err(invalid("missing PDF pages"));
+    }
+    Ok(pages)
+}
+
+fn name(bytes: &[u8]) -> Result<&[u8]> {
+    bytes
+        .strip_prefix(b"/")
+        .ok_or_else(|| invalid("invalid PDF name"))
+}
+
+// Resolve only the outer object. Preserve indirect children for the iterative
+// graph copier, including backreferences. Filter arrays need direct names.
+fn value(h: &Handle, depth: usize, resolve: bool) -> Result<Object> {
+    if depth > 100 {
+        return Err(invalid("direct PDF nesting exceeds parser depth"));
+    }
+    if !resolve && h.is_indirect() {
+        return Ok(Object::Reference(id(h)?));
+    }
+    Ok(match h.type_name().map_err(malformed)? {
+        "null" if !h.is_indirect() => Object::Null,
+        "boolean" => Object::Boolean(h.try_get_bool_value().map_err(malformed)?),
+        "integer" => Object::Integer(h.try_get_int_value().map_err(malformed)?),
+        "real" => Object::Real(h.try_get_numeric_value().map_err(malformed)? as f32),
+        "name" => Object::Name(name(&h.try_get_name().map_err(malformed)?)?.to_vec()),
+        "string" => Object::string_literal(h.try_get_string_value().map_err(malformed)?),
+        "array" => Object::Array(
+            h.try_get_array_as_vector()
+                .map_err(malformed)?
+                .iter()
+                .map(|v| value(v, depth + 1, false))
+                .collect::<Result<_>>()?,
+        ),
+        "dictionary" => Object::Dictionary(dict(h, depth, false)?),
+        _ => return Err(invalid("invalid PDF resource or dangling reference")),
+    })
+}
+
+fn array(h: &Handle) -> Result<Object> {
+    if !h.try_is_array().map_err(malformed)? {
+        return value(h, 0, true);
+    }
+    Ok(Object::Array(
+        h.try_get_array_as_vector()
+            .map_err(malformed)?
+            .iter()
+            .map(|v| value(v, 1, true))
+            .collect::<Result<_>>()?,
+    ))
+}
+
+fn dict(h: &Handle, depth: usize, stream: bool) -> Result<Dictionary> {
+    let mut out = Dictionary::new();
+    for (k, v) in h.try_get_dict_as_map().map_err(malformed)? {
+        let key = name(&k)?;
+        let obj = match key {
+            b"Length" if stream => continue,
+            b"Filter" | b"DecodeParms" if stream => array(&v)?,
+            b"Type" if v.type_name().map_err(malformed)? == "name" => value(&v, depth + 1, true)?,
+            _ => value(&v, depth + 1, false)?,
+        };
+        out.set(key, obj);
+    }
+    Ok(out)
+}
+
+fn stream(h: &Handle, read: bool) -> Result<Stream> {
+    if h.type_name().map_err(malformed)? != "stream" {
+        return Err(invalid("expected PDF stream"));
+    }
+    // Appending queues the stream by reference. Its dictionary and bytes
+    // are checked together when the graph copier reaches that reference.
+    if !read {
+        return Ok(Stream::new(Dictionary::new(), Vec::new()));
+    }
+    let dict = dict(&h.try_get_stream_dict().map_err(malformed)?, 0, true)?;
+    if dict.has(b"F") {
+        return Err(invalid("external PDF stream"));
+    }
+    let bytes = Rc::unwrap_or_clone(h.get_raw_stream_data().map_err(malformed)?);
+    Ok(Stream::new(dict, bytes))
+}
+
+impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
+    fn resource(&mut self, key: ObjectId) -> Result<Object> {
+        let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
+        let obj = if h.type_name().map_err(malformed)? == "stream" {
+            Object::Stream(stream(&h, true)?)
+        } else {
+            value(&h, 0, true)?
+        };
+        check(self)?;
+        Ok(obj)
+    }
+
+    fn page(&mut self, key: ObjectId, form: bool) -> Result<lopdf::Document> {
+        // Keep just the page attributes used by the shared importer. Never
+        // follow annotations, other pages, or document-level actions.
+        let mut input = lopdf::Document::new();
+        let mut page = Dictionary::new();
+        let mut node = self.get_object_handle(ObjectRef::new(key.0, key.1));
+        let mut leaf = true;
+        loop {
+            let attrs = node.try_get_dict_as_map().map_err(malformed)?;
+            for k in [
+                b"/MediaBox".as_slice(),
+                b"/CropBox",
+                b"/Rotate",
+                b"/Resources",
+                b"/ArtBox",
+                b"/BleedBox",
+                b"/TrimBox",
+                b"/UserUnit",
+                b"/Group",
+                b"/Contents",
+            ] {
+                let attr = name(k)?;
+                if page.has(attr)
+                    || (!leaf
+                        && !matches!(attr, b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources"))
+                {
+                    continue;
+                }
+                let Some(v) = attrs.get(k).cloned() else {
+                    continue;
+                };
+                if v.try_is_null().map_err(malformed)? {
+                    if v.is_indirect() {
+                        return Err(invalid("dangling PDF page attribute"));
+                    }
+                    continue;
+                }
+                let obj = match attr {
+                    b"Contents" => {
+                        let items = if v.try_is_array().map_err(malformed)? {
+                            v.try_get_array_as_vector().map_err(malformed)?
+                        } else {
+                            vec![v]
+                        };
+                        let mut refs = Vec::new();
+                        for item in items {
+                            let r = id(&item)?;
+                            if let std::collections::btree_map::Entry::Vacant(entry) =
+                                input.objects.entry(r)
+                            {
+                                entry.insert(Object::Stream(stream(&item, form)?));
+                            }
+                            refs.push(Object::Reference(r));
+                        }
+                        Object::Array(refs)
+                    }
+                    b"Resources" | b"Group" => {
+                        if !v.try_is_dictionary().map_err(malformed)? {
+                            return Err(invalid("invalid PDF resource dictionary"));
+                        }
+                        if attr == b"Resources" {
+                            let x = v.try_get_key(b"/XObject").map_err(malformed)?;
+                            if x.is_indirect() {
+                                input.objects.insert(id(&x)?, value(&x, 0, true)?);
+                            }
+                        }
+                        if v.is_indirect() {
+                            input.objects.insert(id(&v)?, value(&v, 0, true)?);
+                        }
+                        value(&v, 0, false)?
+                    }
+                    _ => array(&v)?,
+                };
+                page.set(attr, obj);
+            }
+            let Some(parent) = attrs.get(b"/Parent".as_slice()) else {
+                break;
+            };
+            if !parent.is_indirect() {
+                break;
+            }
+            node = parent.clone();
+            leaf = false;
+        }
+        check(self)?;
+        input.objects.insert(key, Object::Dictionary(page));
+        Ok(input)
+    }
+}

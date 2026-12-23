@@ -68,7 +68,7 @@ impl<'a> Layer<'a> {
         })
     }
 
-    fn write(self, source: &Source<'_>, p: &mut pdf_writer::writers::Page<'_>) {
+    fn write(self, source: &graph::Graph<'_>, p: &mut pdf_writer::writers::Page<'_>) {
         let mut streams = p.insert(Name(b"Contents")).array();
         streams.item(self.stream);
         for item in self.contents {
@@ -101,7 +101,8 @@ impl<W: Write> Document<W> {
         options: AppendOptions<'_>,
     ) -> Result<(Ref, Option<DeferredAnnotations>)> {
         let old = source.page_id(self, index)?;
-        let mut data = Data::get(source.input, old)?;
+        let input = source.input.load(old, false)?;
+        let mut data = Data::get(&input.page, old)?;
         if self.open {
             return Err(invalid("unfinished page"));
         }
@@ -114,9 +115,16 @@ impl<W: Write> Document<W> {
         }
         let layer = options
             .underlay
-            .map(|(name, form)| Layer::new(self, source.input, &data, name, form))
+            .map(|(name, form)| Layer::new(self, &input.page, &data, name, form))
             .transpose()?;
-        source
+        let mut graph = graph::Graph {
+            input: &input.page,
+            #[cfg(feature = "flpdf")]
+            reader: input.reader,
+            ids: &mut source.ids,
+            limits: source.limits,
+        };
+        graph
             .copy(self, &data, graph::Target::Page(layer.as_ref()))
             .inspect_err(|_| self.writer.invalidate())?;
         self.write_page_inner(options.defer_annotations, |p| {
@@ -125,14 +133,14 @@ impl<W: Write> Document<W> {
                 p.user_unit(data.unit);
             }
             if let Some(layer) = layer {
-                layer.write(source, p);
+                layer.write(&graph, p);
                 if let Some(group) = data.group {
-                    source.value(p.insert(Name(b"Group")), group);
+                    graph.value(p.insert(Name(b"Group")), group);
                 }
             } else {
-                source.resources(p, &data);
+                graph.resources(p, &data);
                 if let Some(o) = data.contents {
-                    source.value(p.insert(Name(b"Contents")), o);
+                    graph.value(p.insert(Name(b"Contents")), o);
                 }
             }
         })

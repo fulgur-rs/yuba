@@ -1,4 +1,7 @@
 //! Place a preview of the first page before the original page artwork.
+//!
+//! For on-demand input, run
+//! `cargo run --release --features flpdf --example import -- input.pdf --flpdf > output.pdf`.
 use std::io;
 use yuba::{
     Document, PageBox,
@@ -6,12 +9,22 @@ use yuba::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("expected a trusted PDF path")?;
-    let input = lopdf::Document::load(path)?;
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().ok_or("expected a trusted PDF path")?;
     let mut doc = Document::new(io::stdout().lock())?;
-    let mut source = doc.pdf_source(&input, Limits::default())?;
+    let input;
+    let mut source = match args.next().as_deref() {
+        None => {
+            input = lopdf::Document::load(path)?;
+            doc.pdf_source(&input, Limits::default())?
+        }
+        #[cfg(feature = "flpdf")]
+        Some(arg) if arg == "--flpdf" => doc.open_pdf_source(
+            std::io::BufReader::new(std::fs::File::open(path)?),
+            Limits::default(),
+        )?,
+        Some(_) => return Err("use --flpdf with the flpdf feature to read on demand".into()),
+    };
     let preview = doc.import_page(&mut source, 0)?;
     let [w, h] = preview.size();
     let scale = (480. / w).min(680. / h);

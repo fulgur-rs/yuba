@@ -10,7 +10,15 @@ pub(super) enum Target<'a> {
     Form { ascii: bool },
 }
 
-impl Source<'_> {
+pub(super) struct Graph<'a> {
+    pub input: &'a lopdf::Document,
+    pub ids: &'a mut HashMap<ObjectId, Ref>,
+    pub limits: Limits,
+    #[cfg(feature = "flpdf")]
+    pub reader: Option<&'a mut dyn reader::ReadSource>,
+}
+
+impl Graph<'_> {
     pub(super) fn copy(
         &mut self,
         doc: &mut Document<impl Write>,
@@ -52,11 +60,17 @@ impl Source<'_> {
         }
         while let Some(old) = queue.pop() {
             let id = self.ids[&old];
-            let obj = self
-                .input
-                .objects
-                .get(&old)
-                .ok_or_else(|| invalid("dangling PDF resource"))?;
+            let obj = self.input.objects.get(&old);
+            #[cfg(feature = "flpdf")]
+            let loaded;
+            #[cfg(feature = "flpdf")]
+            let obj = if let Some(reader) = &mut self.reader {
+                loaded = reader.resource(old)?;
+                Some(&loaded)
+            } else {
+                obj
+            };
+            let obj = obj.ok_or_else(|| invalid("dangling PDF resource"))?;
             match obj {
                 Object::Stream(stream) => {
                     if stream.dict.has(b"F") {

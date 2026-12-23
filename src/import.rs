@@ -1,9 +1,12 @@
-//! Import page artwork from an already parsed, trusted PDF.
+//! Import page artwork from a trusted PDF.
 //!
 //! Keep a single [Source] for all pages from the same input to share indirect
 //! resources. Only drawing resources are followed. Annotations, interactive
 //! elements and document structure are not imported. This is not a sanitizer.
-//! Input parsing and its memory budget are the caller's responsibility.
+//! Use [Document::pdf_source] for a parsed lopdf document. With the optional
+//! `flpdf` feature, `Document::open_pdf_source` accepts a seekable reader and
+//! loads stream data on demand. The parser's memory use is outside [Limits].
+//! With that feature enabled, [Source] is single-threaded for both input types.
 use crate::{Document, Page, PageBox, PageSettings, writer::invalid};
 pub use lopdf;
 use lopdf::{Dictionary, Object, ObjectId, Stream};
@@ -16,6 +19,38 @@ use std::{
 mod append;
 pub use append::AppendOptions;
 mod graph;
+#[cfg(feature = "flpdf")]
+mod reader;
+
+enum Input<'a> {
+    Parsed(&'a lopdf::Document),
+    #[cfg(feature = "flpdf")]
+    File(Box<dyn reader::ReadSource>),
+}
+
+struct Loaded<'a> {
+    page: std::borrow::Cow<'a, lopdf::Document>,
+    #[cfg(feature = "flpdf")]
+    reader: Option<&'a mut dyn reader::ReadSource>,
+}
+
+impl Input<'_> {
+    fn load(&mut self, _id: ObjectId, _form: bool) -> Result<Loaded<'_>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Parsed(doc) => Ok(Loaded {
+                page: Cow::Borrowed(doc),
+                #[cfg(feature = "flpdf")]
+                reader: None,
+            }),
+            #[cfg(feature = "flpdf")]
+            Self::File(pdf) => Ok(Loaded {
+                page: Cow::Owned(pdf.page(_id, _form)?),
+                reader: Some(pdf.as_mut()),
+            }),
+        }
+    }
+}
 mod page;
 use page::Data;
 
@@ -33,9 +68,9 @@ pub struct Limits {
     pub max_objects: Option<usize>,
 }
 
-/// Borrowed input plus a per-destination object map. Drop after the final import.
+/// Input plus a per-destination object map. Drop after the final import.
 pub struct Source<'a> {
-    input: &'a lopdf::Document,
+    input: Input<'a>,
     pages: Vec<ObjectId>,
     owner: Arc<()>,
     limits: Limits,
@@ -82,7 +117,7 @@ impl<W: Write> Document<W> {
             return Err(invalid("missing PDF pages"));
         }
         Ok(Source {
-            input,
+            input: Input::Parsed(input),
             pages,
             owner: self.owner.clone(),
             limits,
@@ -126,7 +161,8 @@ impl<W: Write> Document<W> {
         old: ObjectId,
         reserved: Option<Ref>,
     ) -> Result<ImportedPage> {
-        let data = Data::get(source.input, old)?;
+        let input = source.input.load(old, true)?;
+        let data = Data::get(&input.page, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
         let contents = data.form_data(source.limits)?;
@@ -144,13 +180,20 @@ impl<W: Write> Document<W> {
             None => self.reserve()?,
         };
         let result = (|| {
-            source.copy(self, &data, graph::Target::Form { ascii })?;
+            let mut graph = graph::Graph {
+                input: &input.page,
+                #[cfg(feature = "flpdf")]
+                reader: input.reader,
+                ids: &mut source.ids,
+                limits: source.limits,
+            };
+            graph.copy(self, &data, graph::Target::Form { ascii })?;
             self.object(id, |c| {
                 let mut form = c.form_xobject(id, encoded.bytes());
                 form.bbox(data.crop).matrix(matrix);
-                source.resources(&mut form, &data);
+                graph.resources(&mut form, &data);
                 if let Some(s) = single {
-                    source.filters(&mut form, s, ascii)
+                    graph.filters(&mut form, s, ascii)
                 } else {
                     encoded.filters(&mut form, compress.then_some(Name(b"FlateDecode")));
                 }

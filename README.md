@@ -231,7 +231,10 @@ cargo run --features pdf --example import -- input.pdf > output.pdf
 `Page::draw_pdf_page` は指定した矩形に合わせて縦横を独立に拡縮します。
 取り込み後は元の PDF を解放してもフォームを描画できます。
 
-出力は逐次処理しますが、呼び出し側は取り込み中、解析済みの入力をメモリに保持します。
+出力は逐次処理します。`pdf_source` では取り込み中、解析済みの入力を保持します。
+`flpdf` feature を有効にすると、`Document::open_pdf_source(reader, limits)` でシーク可能な入力から必要なストリームを読み出せます。
+ページツリーを先に検査し、索引とオブジェクトキャッシュを保持します。自動修復は無効で、暗号化された入力は拒否します。
+この feature を有効にすると、どちらの経路でも `Source` はスレッド間で移動できません。
 フォーム化で複数の本文ストリームを結合する場合は、そのページの展開用メモリも必要です。
 `import::Limits` で結合時の展開バイト数と取り込む間接参照の依存先数を制限できます。
 入力の解析はこの制限の対象外です。直接ネストした配列や辞書は深さ 100 まで扱います。
@@ -492,4 +495,4 @@ cargo run --example shapes > target/shapes.pdf
 qpdf --check target/shapes.pdf
 ```
 
-日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。CMYK の検証には Ghostscript の `default_cmyk.icc` を使います。別のプロファイルは `YUBA_TEST_CMYK` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。特色版の濃度検証には Ghostscript の tiffsep と ImageMagick を使います。flpdf は検証時の開発依存です。[測定条件と結果](docs/performance.md) を参照してください。
+日本語の外部検証には NotoSansCJK-Regular.ttc、pdftotext、pdfinfo、qpdf が必要です。フォントの場所は `YUBA_TEST_FONT` で指定できます。CMYK の検証には Ghostscript の `default_cmyk.icc` を使います。別のプロファイルは `YUBA_TEST_CMYK` で指定できます。多言語テストは `YUBA_NOTO_DIR`（既定は `/usr/share/fonts/noto`）にある Noto Sans、Noto Sans Devanagari、Noto Naskh Arabic の Regular TTF を使います。透過、グラデーション、タイルの画素比較には pdftoppm と Ghostscript が必要です。特色版の濃度検証には Ghostscript の tiffsep と ImageMagick を使います。検証にも flpdf を使います。[測定条件と結果](docs/performance.md) を参照してください。

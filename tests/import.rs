@@ -217,6 +217,18 @@ fn invalid_root_and_object_budget() -> Test {
 #[test]
 #[ignore = "requires Japanese font, Poppler and qpdf"]
 fn japanese_roundtrip() -> Test {
+    check_japanese(false)
+}
+
+#[cfg(all(feature = "text", feature = "flpdf"))]
+#[test]
+#[ignore = "requires Japanese font, Poppler and qpdf"]
+fn japanese_roundtrip_flpdf() -> Test {
+    check_japanese(true)
+}
+
+#[cfg(feature = "text")]
+fn check_japanese(file: bool) -> Test {
     use std::{fs, process::Command, sync::Arc};
     let path = std::env::var_os("YUBA_TEST_FONT")
         .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into());
@@ -231,14 +243,21 @@ fn japanese_roundtrip() -> Test {
     let mut page = doc.start_page(300., 100.)?;
     page.draw_text(font, 16., [10., 70.], "翌朝")?;
     page.finish()?;
-    let input = lopdf::Document::load_mem(&doc.finish()?)?;
+    let bytes = doc.finish()?;
     let mut doc = Document::new_ascii(Vec::new(), (1, 7))?;
     doc.compress_content(true);
-    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let input;
+    let mut src = match file {
+        #[cfg(feature = "flpdf")]
+        true => doc.open_pdf_source(Cursor::new(bytes), Limits::default())?,
+        _ => {
+            input = lopdf::Document::load_mem(&bytes)?;
+            doc.pdf_source(&input, Limits::default())?
+        }
+    };
     doc.append_pdf_page(&mut src, 1)?;
     let form = doc.import_page(&mut src, 0)?;
     drop(src);
-    drop(input);
     let mut page = doc.start_page(300., 100.)?;
     page.draw_pdf_page(&form, PageBox::new(0., 0., 300., 100.))?;
     page.finish()?;
@@ -254,9 +273,12 @@ fn japanese_roundtrip() -> Test {
     assert_eq!(flpdf::pages::page_refs(&mut strict)?.len(), 2);
     assert!(!strict.any_warnings());
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("roundtrip-{}.pdf", std::process::id()));
+        .join(format!("roundtrip-{file}-{}.pdf", std::process::id()));
     fs::write(&file, &bytes)?;
-    let check = Command::new("qpdf").arg("--check").arg(&file).output();
+    let check = Command::new("qpdf")
+        .args(["--suppress-recovery", "--check"])
+        .arg(&file)
+        .output();
     let text = Command::new("pdftotext").arg(&file).arg("-").output();
     fs::remove_file(file)?;
     let check = check?;
@@ -438,6 +460,13 @@ fn append_rejects_collisions_and_bad_references_before_copying() -> Test {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn underlay_copies_only_live_resources_and_paints_behind_streams() -> Test {
+    check_underlay(false)?;
+    #[cfg(feature = "flpdf")]
+    check_underlay(true)?;
+    Ok(())
+}
+
+fn check_underlay(file: bool) -> Test {
     use yuba::import::AppendOptions;
     let mut input = source();
     let page = input.get_pages()[&1];
@@ -445,14 +474,30 @@ fn underlay_copies_only_live_resources_and_paints_behind_streams() -> Test {
     input.get_dictionary_mut(parent)?.remove(b"CropBox");
     let mut doc = Document::new(Vec::new())?;
     let id = doc.reserve_form()?;
-    let mut src = doc.pdf_source(
-        &input,
-        Limits {
-            // One image and two streams. The resource dictionary is rewritten inline.
-            max_objects: Some(3),
-            max_decoded_bytes: Some(0),
-        },
-    )?;
+    let limits = Limits {
+        // One image and two streams. The resource dictionary is rewritten inline.
+        max_objects: Some(3),
+        max_decoded_bytes: Some(0),
+    };
+    let mut src = match file {
+        #[cfg(feature = "flpdf")]
+        true => {
+            let resources = input
+                .get_dictionary(parent)?
+                .get(b"Resources")?
+                .as_reference()?;
+            let objects = input
+                .get_dictionary_mut(resources)?
+                .remove(b"XObject")
+                .unwrap();
+            let objects = input.add_object(objects);
+            input.get_dictionary_mut(resources)?.set("XObject", objects);
+            let mut bytes = Vec::new();
+            input.save_to(&mut bytes)?;
+            doc.open_pdf_source(Cursor::new(bytes), limits)?
+        }
+        _ => doc.pdf_source(&input, limits)?,
+    };
     doc.append_pdf_page_with(
         &mut src,
         0,
@@ -543,4 +588,159 @@ fn reserved_form_reuses_a_rotated_import() -> Test {
         ],
         1,
     )
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn flpdf_file_source_preserves_artwork_and_reuses_resources() -> Test {
+    let mut input = Vec::new();
+    source().save_to(&mut input)?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(Cursor::new(input), Limits::default())?;
+    assert_eq!(src.page_count(), 2);
+    let preview = doc.import_page(&mut src, 0)?;
+    assert_eq!(preview.size(), [40., 80.]);
+    let mut page = doc.start_page(40., 80.)?;
+    page.draw_pdf_page(&preview, PageBox::new(0., 0., 40., 80.))?;
+    page.finish()?;
+    doc.append_pdf_page(&mut src, 1)?;
+    doc.append_pdf_page(&mut src, 0)?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/Subtype /Image").count(), 1);
+    assert!(!text.contains("NOTCOPIED") && !text.contains("/Annots"));
+    let mut pdf = flpdf::Pdf::open_with_options(
+        Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 3);
+    pdf.get_all_objects()?;
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn flpdf_skips_unselected_page_payload_and_rejects_repair() -> Test {
+    use std::io::{self, Read, Seek, SeekFrom};
+    struct Guarded(Cursor<Vec<u8>>, std::ops::Range<u64>);
+    impl Read for Guarded {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.0.position();
+            if pos < self.1.end && pos + buf.len() as u64 > self.1.start {
+                return Err(io::Error::other("read inside the second page stream"));
+            }
+            self.0.read(buf)
+        }
+    }
+    impl Seek for Guarded {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    let mut input = Document::new(Vec::new())?;
+    input.compress_content(false);
+    for width in [10., 20.] {
+        let mut page = input.start_page(width, 20.)?;
+        page.content().rect(0., 0., width, 10.).fill_nonzero();
+        if width == 20. {
+            page.content().op(&format!("%{}", "x".repeat(1 << 20)));
+        }
+        page.finish()?;
+    }
+    let mut bytes = input.finish()?;
+    let start = bytes.windows(16).position(|w| w == [b'x'; 16]).unwrap() as u64;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(
+        Guarded(Cursor::new(bytes.clone()), start + 65536..start + 900000),
+        Limits::default(),
+    )?;
+    doc.append_pdf_page(&mut src, 0)?;
+    assert!(doc.finish()?.len() < 65536);
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(
+        Guarded(Cursor::new(bytes.clone()), start + 65536..start + 900000),
+        Limits::default(),
+    )?;
+    let err = doc.append_pdf_page(&mut src, 1).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("read inside the second page stream"),
+        "{err}"
+    );
+    assert!(doc.finish().is_err());
+    let index = bytes
+        .windows(10)
+        .rposition(|v| v == b"startxref\n")
+        .unwrap()
+        + 10;
+    bytes.truncate(index);
+    bytes.extend_from_slice(b"1\n%%EOF\n");
+    assert!(
+        Document::new(Vec::new())?
+            .open_pdf_source(Cursor::new(bytes), Limits::default())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn flpdf_respects_copy_limits_and_rejects_broken_page_trees() -> Test {
+    let mut bytes = Vec::new();
+    let mut input = source();
+    input.save_to(&mut bytes)?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(
+        Cursor::new(bytes.clone()),
+        Limits {
+            max_decoded_bytes: Some(1),
+            ..Default::default()
+        },
+    )?;
+    assert!(doc.import_page(&mut src, 0).is_err());
+    doc.append_pdf_page(&mut src, 0)?;
+    doc.finish()?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(
+        Cursor::new(bytes),
+        Limits {
+            max_objects: Some(1),
+            ..Default::default()
+        },
+    )?;
+    assert!(doc.append_pdf_page(&mut src, 1).is_err());
+    assert!(doc.finish().is_err());
+    let root = input.catalog()?.get(b"Pages")?.as_reference()?;
+    input
+        .get_object_mut(root)?
+        .as_dict_mut()?
+        .set("Kids", vec![Object::Reference(root)]);
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    assert!(
+        Document::new(Vec::new())?
+            .open_pdf_source(Cursor::new(bytes), Limits::default())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn flpdf_dangling_contents_cannot_become_a_blank_page() -> Test {
+    let mut input = source();
+    let page = input.get_pages()[&1];
+    input
+        .get_dictionary_mut(page)?
+        .set("Contents", Object::Reference((9999, 0)));
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(Cursor::new(bytes), Limits::default())?;
+    assert!(doc.append_pdf_page(&mut src, 0).is_err());
+    Ok(())
 }

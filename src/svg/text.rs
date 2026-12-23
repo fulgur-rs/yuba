@@ -113,6 +113,41 @@ impl Fonts {
         Ok(slot.insert(font))
     }
 
+    // The filter preflight already charged these nodes. Walk just the
+    // source children in order, excluding masks, patterns and filter inputs.
+    pub(super) fn filtered(
+        &mut self,
+        page: &mut Page<'_, impl Write>,
+        db: &Database,
+        group: &usvg::Group,
+    ) -> Result<()> {
+        if group.opacity().get() == 0. {
+            return Ok(());
+        }
+        let mut stack = vec![(group.children().iter(), group.transform())];
+        while let Some((children, parent)) = stack.last_mut() {
+            match children.next() {
+                None => {
+                    stack.pop();
+                }
+                Some(usvg::Node::Group(child)) if child.opacity().get() > 0. => {
+                    let transform = parent.pre_concat(child.transform());
+                    stack.push((child.children().iter(), transform));
+                }
+                Some(usvg::Node::Text(t)) => {
+                    if !parent.is_finite() {
+                        return Err(invalid("invalid SVG filter text transform"));
+                    }
+                    page.content().save_state().transform(matrix(*parent));
+                    self.draw(page, db, t, true)?;
+                    page.content().restore_state();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Painted spans can use native PDF text directly. When a node needs
     /// complex paint, preserve SVG paint order with the flattened artwork and
     /// emit the matching invisible text once for selection.
@@ -121,23 +156,24 @@ impl Fonts {
         page: &mut Page<'_, impl Write>,
         db: &Database,
         node: &usvg::Text,
+        selection_only: bool,
     ) -> Result<bool> {
         // Decorations inherit their paint separately. Even a span with
         // no visible glyph paint can contribute a flattened underline.
-        let mut direct = node
-            .layouted()
-            .iter()
-            .filter(|s| s.visible)
-            .all(|s| s.underline.is_none() && s.overline.is_none() && s.line_through.is_none());
+        let mut direct =
+            !selection_only
+                && node.layouted().iter().filter(|s| s.visible).all(|s| {
+                    s.underline.is_none() && s.overline.is_none() && s.line_through.is_none()
+                });
         let visible = node.layouted().iter().filter(|s| {
             s.visible
                 && (s
                     .fill
                     .as_ref()
-                    .is_some_and(|f| super::path::visible(f.paint()))
+                    .is_some_and(|f| f.opacity().get() > 0. && super::path::visible(f.paint()))
                     || s.stroke
                         .as_ref()
-                        .is_some_and(|s| super::path::visible(s.paint())))
+                        .is_some_and(|s| s.opacity().get() > 0. && super::path::visible(s.paint())))
         });
         for span in visible.clone() {
             direct &= span.stroke.is_none()

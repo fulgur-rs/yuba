@@ -487,3 +487,80 @@ fn registered_svg_scales_and_clips_each_placement() -> Result<(), Box<dyn std::e
         }
     })
 }
+
+#[test]
+#[ignore = "requires Noto CJK, Poppler and Ghostscript"]
+fn filtered_text_is_selectable_once() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{cell::RefCell, collections::HashMap, process::Command};
+    let mut parser = usvg::Options::default();
+    parser.fontdb_mut().load_font_data(std::fs::read(
+        std::env::var_os("YUBA_TEST_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+    <filter id="blur"><feGaussianBlur stdDeviation="1"/></filter>
+    <g font-family="Noto Sans CJK JP" font-size="20" transform="translate(10 5)">
+      <g filter="url(#blur)" transform="translate(30 10)">
+        <g transform="scale(1.5)"><text x="10" y="22">日本</text></g>
+        <text x="15" y="68" fill-opacity="0" stroke="navy" filter="url(#blur)">東京</text>
+        <text visibility="hidden" x="80" y="68">秘密</text>
+        <text fill-opacity="0" x="85" y="50">非表示</text>
+      </g>
+    </g></svg>"##,
+        &parser,
+    )?;
+    let render = |outline_text| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(200., 100.)?;
+        page.draw_svg(
+            &tree,
+            PageBox::new(0., 0., 200., 100.),
+            &Options {
+                filter_scale: Some(2.),
+                outline_text,
+                ..Default::default()
+            },
+        )?;
+        page.finish()?;
+        doc.finish()
+    };
+    let bytes = render(false)?;
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new("pdftotext")
+        .args(["-bbox", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&bytes)?;
+    let extract = child.wait_with_output()?;
+    assert!(extract.status.success());
+    let bbox = String::from_utf8(extract.stdout)?;
+    let words: Vec<_> = bbox.lines().filter(|l| l.contains("<word ")).collect();
+    assert_eq!(words.len(), 2, "{bbox}");
+    for (word, label) in words.iter().zip(["日本", "東京"]) {
+        assert!(word.contains(label), "{word}");
+        let x: f32 = word
+            .split("xMin=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()?;
+        assert!((x - 55.).abs() < 0.1, "{word}");
+    }
+    let raster = RefCell::new(HashMap::new());
+    let outlined = render(true)?;
+    assert!(!String::from_utf8_lossy(&outlined).contains("/FontFile"));
+    common::check_first_page(outlined, 200, 100, 1, |cmd, data| {
+        assert!(data.iter().filter(|&&c| c < 160).count() > 200);
+        raster.borrow_mut().insert(cmd.to_string(), data.to_vec());
+    })?;
+    common::check_first_page(bytes, 200, 100, 1, |cmd, data| {
+        assert!(
+            raster.borrow()[cmd] == data,
+            "{cmd} changed the filtered image"
+        );
+    })
+}

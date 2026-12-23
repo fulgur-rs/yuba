@@ -18,6 +18,9 @@ pub struct Options {
     pub max_nodes: Option<usize>,
     /// Opt in to resvg for filtered subtrees of trusted documents.
     /// Pixels per SVG unit. The output pixmap respects image_limits.
+    /// Unless `outline_text` is set, filtered text remains selectable at its
+    /// source position. Effects can move or obscure the painted glyphs.
+    /// Do not use SVG filters to redact source text.
     /// Temporary filter buffers and resvg's own recursion are not bounded
     /// by this setting. None rejects filters before rasterization.
     pub filter_scale: Option<f32>,
@@ -150,11 +153,14 @@ impl<W: Write> Page<'_, W> {
                     tasks.push(Task::Children(children, clip));
                     match node {
                         usvg::Node::Group(g) if !g.filters().is_empty() && !clip => {
-                            filter::draw(self, node, g, options, &mut left)?;
+                            let has_text = filter::draw(self, node, g, options, &mut left)?;
+                            if has_text && !options.outline_text {
+                                fonts.filtered(self, db, g)?;
+                            }
                         }
                         usvg::Node::Group(g) => tasks.push(Task::Enter(g, clip)),
                         usvg::Node::Text(t) => {
-                            if clip || options.outline_text || !fonts.draw(self, db, t)? {
+                            if clip || options.outline_text || !fonts.draw(self, db, t, false)? {
                                 tasks.push(Task::Enter(t.flattened(), clip));
                             }
                         }

@@ -10,7 +10,7 @@ pub(super) fn draw(
     group: &usvg::Group,
     options: &Options,
     left: &mut Option<usize>,
-) -> Result<()> {
+) -> Result<bool> {
     let scale = options
         .filter_scale
         .filter(|s| s.is_finite() && *s > 0.)
@@ -29,7 +29,7 @@ pub(super) fn draw(
     limits
         .reserve_buffer(width, height, image::ColorType::Rgba8)
         .map_err(io::Error::other)?;
-    check(group, options, left)?;
+    let has_text = check(group, options, left)?;
     let mut pixels =
         Pixmap::new(width, height).ok_or_else(|| invalid("invalid SVG filter buffer"))?;
     // render_node subtracts the absolute origin but renders in parent space.
@@ -71,11 +71,12 @@ pub(super) fn draw(
         )?;
     }
     page.content().restore_state();
-    Ok(())
+    Ok(has_text)
 }
 // Inspect the resolved subtrees before handing the node to the filter engine.
 // Count every visit, including repeated pattern and filter-image references.
-fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Result<()> {
+fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Result<bool> {
+    let mut has_text = false;
     let mut pending = vec![group];
     while let Some(g) = pending.pop() {
         let mut clip = g.clip_path();
@@ -103,7 +104,10 @@ fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Re
             }
             match node {
                 usvg::Node::Group(child) => pending.push(child),
-                usvg::Node::Text(t) => pending.push(t.flattened()),
+                usvg::Node::Text(t) => {
+                    has_text = true;
+                    pending.push(t.flattened());
+                }
                 usvg::Node::Path(p) => {
                     for paint in p
                         .fill()
@@ -131,5 +135,5 @@ fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Re
             }
         }
     }
-    Ok(())
+    Ok(has_text)
 }

@@ -184,7 +184,7 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 圧縮画像の寸法を使って配置する場合は、`let (id, width, height) = page.register_sized_image(data, limits, options)?;` で登録と同時にピクセル単位の幅と高さを取得できます。ページを開始する前は `doc.register_sized_image` を使えます。
 
-画像の色とアルファは 4,096 画素ずつ分離します。圧縮結果と出力用オブジェクトのバッファは一時的にメモリ上に置きます。`register_pixels_with_interpolation` は拡大時の補間指定を画像本体と透過マスクの両方に適用します。画像の寸法・形式・画素値・補間指定が同じなら再登録時に同じ参照を返します。`doc.stats().images` は補助マスクを除く登録画像数です。
+画像の色とアルファは 4,096 画素ずつ分離します。圧縮結果と出力用オブジェクトのバッファは一時的にメモリ上に置きます。`register_pixels_with_interpolation` は拡大時の補間指定を画像本体と透過マスクの両方に適用します。PDF/A を指定した文書では補間を無効にし、補間指定だけが異なる画像も共有します。画像の寸法・形式・画素値・補間指定が同じなら再登録時に同じ参照を返します。`doc.stats().images` は補助マスクを除く登録画像数です。
 
 `Document::register_image` で JPEG、PNG、GIF、WebP を登録できます。アニメーションは先頭フレームのみ、復号結果は 8 ビットのサンプルに対応しています。8 ビットのグレーまたは YCbCr の JPEG はヘッダーと末尾マーカーを確認し、復号せずに埋め込みます。圧縮データ全体の検証や ICC の反映は行いません。`ImageLimits` の幅と高さは厳格に検査し、デコーダーのメモリ制限は実装が対応する範囲で適用します。再描画には登録時の ID を渡すと繰り返しの復号を省けます。
 

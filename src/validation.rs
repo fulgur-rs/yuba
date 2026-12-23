@@ -301,7 +301,7 @@ impl<W: Write, V: Verifier> Write for CheckedWriter<W, V> {
 }
 impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Start a checked document. Use [Self::finish_checked] to request validation.
-    /// Archival targets enable default RGB and gray profiles.
+    /// Archival targets enable default RGB and gray profiles and disable image interpolation.
     pub fn new_checked(out: W, targets: Targets, verifier: V) -> io::Result<Self> {
         let version = targets.pdf_version()?;
         let mut doc = Self::with_version(
@@ -314,6 +314,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             version,
         )?;
         if targets.archive.is_some() {
+            doc.archival = true;
             doc.use_srgb()?;
             // PDF/A-2 and later need a page blending space when transparent
             // content is present without a PDF/A output intent. Referenced

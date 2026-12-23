@@ -17,7 +17,7 @@ pub enum PixelFormat {
 /// Per-image interpretation of samples, without changing document defaults.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImageOptions {
-    /// Smooth the image and its soft mask when scaling.
+    /// Smooth the image and its soft mask when scaling. Ignored for PDF/A.
     pub interpolate: bool,
     /// Match the color channels excluding alpha. Samples are not converted.
     pub profile: Option<crate::IccProfileId>,
@@ -205,7 +205,7 @@ impl<W: Write> Document<W> {
         data: &[u8],
         options: ImageOptions,
     ) -> Result<ImageId> {
-        let interpolate = options.interpolate;
+        let interpolate = options.interpolate && !self.archival;
         use PixelFormat::*;
         let (colors, alpha) = match format {
             Gray => (1, false),
@@ -390,8 +390,10 @@ impl<W: Write> Document<W> {
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,
-        options: ImageOptions,
+        mut options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
+        // Normalize before hashing direct JPEG and PNG payloads as well as decoded pixels.
+        options.interpolate &= !self.archival;
         use ::image::{DynamicImage, ImageFormat, ImageReader};
         use zune_jpeg::{
             JpegDecoder,

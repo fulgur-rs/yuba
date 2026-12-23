@@ -136,6 +136,29 @@ mod external {
             for (i, line) in ["渡り鳥の観察記録", "飛び立つ鶴"].into_iter().enumerate()
             {
                 let mut page = doc.start_page(420., 220.)?;
+                page.begin_artifact(yuba::ArtifactType::Layout)?;
+                let pixels = [
+                    10,
+                    20,
+                    30,
+                    if matches!(archive, A1a | A1b) {
+                        255
+                    } else {
+                        128
+                    },
+                ];
+                let image = page.register_pixels_with_options(
+                    1,
+                    1,
+                    yuba::PixelFormat::Rgba,
+                    &pixels,
+                    yuba::ImageOptions {
+                        interpolate: true,
+                        ..Default::default()
+                    },
+                )?;
+                page.draw_image(image, yuba::PageBox::new(150., 10., 160., 20.))?;
+                page.end_mark()?;
                 if !matches!(archive, A1a | A1b) {
                     page.begin_artifact(yuba::ArtifactType::Layout)?;
                     page.with_transparency(yuba::Transparency::opacity(0.5), |p| {
@@ -717,4 +740,41 @@ fn external_ua_edges() {
             }
         }
     }
+}
+
+#[test]
+fn archive_normalizes_image_interpolation_before_deduplication() -> io::Result<()> {
+    use image::{DynamicImage, ImageFormat};
+    use yuba::{ImageOptions, PixelFormat};
+    let smooth = ImageOptions {
+        interpolate: true,
+        ..Default::default()
+    };
+    for archive in [Some(PdfA::A2a), None] {
+        let mut doc = Document::new_checked(
+            Vec::new(),
+            Targets { archive, ua1: true },
+            Accept(io::sink()),
+        )?;
+        let pixels = [1, 2, 3, 64];
+        let a = doc.register_pixels_with_options(1, 1, PixelFormat::Rgba, &pixels, smooth)?;
+        let b = doc.register_pixels(1, 1, PixelFormat::Rgba, &pixels)?;
+        assert_eq!(a == b, archive.is_some());
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::WebP,
+            ImageFormat::Gif,
+        ] {
+            let mut input = io::Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(3, 2)
+                .write_to(&mut input, format)
+                .unwrap();
+            let data = input.into_inner();
+            let a = doc.register_image_with_options(&data, Default::default(), smooth)?;
+            let b = doc.register_image(&data, Default::default())?;
+            assert_eq!(a == b, archive.is_some(), "{format:?}");
+        }
+    }
+    Ok(())
 }

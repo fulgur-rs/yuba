@@ -264,6 +264,8 @@ PDF 1.6 以降では `Tag::table_headers` に `Some(Box::new(TableHeaders { id, 
 
 確定済みの外部リンクと未確定の内部リンクが混在する場合は、内部リンクの位置で `let slot = links.reserve_slot();` を呼びます。外部リンクは `add_annotation` ですぐに出力できます。後から `doc.fill_annotation(&mut links, &slot, tag, |a| { ... })?` で内部リンクを出力すると、注釈配列には予約した順に並びます。未解決のまま残した位置は配列から省かれ、未定義の PDF オブジェクトは生じません。
 
+リンクの論理的な親が後から決まる場合は、Document ルートを作った後で `let mut reserved = doc.reserve_annotation_tag()?;` として構造要素の番号を予約します。`doc.add_reserved_annotation(&mut links, &mut reserved, |a| { ... })?` で注釈を出力し、ページごとに配列を確定します。同じリンクが複数ページにまたがる場合も予約を共有できます。読み順が決まったら `let id = doc.tag_annotations(&parent, Tag::new(Role::Link), reserved)?;` とし、本文を `attach_tag` で関連付けます。構造ツリー上では本文の後に注釈が並びます。予約を未確定のまま文書を終了するとエラーになります。
+
 次の例では日本語の段落を 2 ページに分けて出力します。構造ツリーには見出しと段落が入り、ページ番号は除外されます。本文のマーク付けと読み順は呼び出し側が管理します。PDF/UA の適合性検証と適合宣言は行いません。
 
 ```sh

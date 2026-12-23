@@ -894,3 +894,54 @@ fn annotation_slots_preserve_reading_order_across_late_bindings() -> std::io::Re
     assert!(text.contains(&format!("[{} 0 R {} 0 R]", late.get(), early.get())));
     Ok(())
 }
+
+#[test]
+fn annotation_tag_can_follow_multiple_pages_and_marked_content() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    assert!(doc.reserve_annotation_tag().is_err());
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut reserved = doc.reserve_annotation_tag()?;
+    let mut other = Document::new(Vec::new())?;
+    other.tag(None, Tag::new(Role::Document))?;
+    let mut foreign = other.reserve_annotation_tag()?;
+    let mut marks = Vec::new();
+    for _ in 0..40 {
+        let mut page = doc.start_page(100., 100.)?;
+        let mut list = page.defer_annotations()?;
+        marks.push(page.begin_deferred_tag()?);
+        page.content().rect(5., 5., 20., 20.).stroke();
+        page.end_mark()?;
+        page.finish()?;
+        assert!(
+            doc.add_reserved_annotation(&mut list, &mut foreign, |_| panic!())
+                .is_err()
+        );
+        assert!(
+            other
+                .add_reserved_annotation(&mut list, &mut foreign, |_| panic!())
+                .is_err()
+        );
+        doc.add_reserved_annotation(&mut list, &mut reserved, |a| {
+            a.subtype(AnnotationType::Link)
+                .rect(Rect::new(5., 5., 25., 25.));
+            a.action()
+                .action_type(pdf_writer::types::ActionType::Uri)
+                .uri(pdf_writer::Str(b"https://example.com/"));
+        })?;
+        doc.finish_annotations(list)?;
+    }
+    let parent = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let link = doc.tag_annotations(&parent, Tag::new(Role::Link), reserved)?;
+    for mark in marks {
+        doc.attach_tag(&link, &mark)?;
+    }
+    doc.close_tag(&link)?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/Type /OBJR").count(), 40);
+    assert_eq!(text.matches("/Type /MCR").count(), 40);
+    assert!(text.rfind("/Type /MCR").unwrap() < text.find("/Type /OBJR").unwrap());
+    assert!(text.contains("/ParentTreeNextKey 80"));
+    assert!(other.finish().is_err());
+    Ok(())
+}

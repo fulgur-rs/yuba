@@ -25,6 +25,17 @@ pub struct TagId {
     id: Ref,
 }
 
+/// Reserved structure element for annotations emitted before their logical
+/// parent is known. Resolve it with [Document::tag_annotations].
+#[must_use = "unresolved annotation tags prevent document completion"]
+pub struct AnnotationTag {
+    owner: Arc<()>,
+    id: Ref,
+    // Most links have just one annotation. Keep it inline until the tag opens.
+    first: Option<(Ref, Ref)>,
+    more: Vec<(Ref, Ref)>,
+}
+
 /// A marked sequence whose position in reading order is still unknown.
 /// Attach once after finishing the page, before finishing the document.
 #[derive(Debug, Clone)]
@@ -265,9 +276,14 @@ struct Element {
     table: Option<Ref>,
     tag: Tag,
     children: Vec<Child>,
+    trailing_annotations: usize,
 }
 impl Element {
-    fn write(self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
+    fn write(mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
+        // Annotations emitted before tag creation follow the logical children.
+        if self.trailing_annotations != 0 {
+            self.children.rotate_left(self.trailing_annotations);
+        }
         w.object(id, |c| {
             let mut node = c.struct_element(id);
             node.parent(self.parent).custom_kind(self.tag.name());
@@ -490,7 +506,48 @@ impl<W: Write> Document<W> {
     /// Create the single Document root with no parent, then add its descendants.
     /// Child elements and marked sequences are appended in call order. Create
     /// children in reading order even when their paint order differs.
-    pub fn tag(&mut self, parent: Option<&TagId>, mut tag: Tag) -> Result<TagId> {
+    pub fn tag(&mut self, parent: Option<&TagId>, tag: Tag) -> Result<TagId> {
+        self.create_tag(parent, tag, None)
+    }
+
+    /// Reserve a non-root element after creating the Document root.
+    /// Use [Self::add_reserved_annotation] to emit annotations immediately.
+    pub fn reserve_annotation_tag(&mut self) -> Result<AnnotationTag> {
+        if self.tags.is_none() {
+            return Err(invalid("missing Document root"));
+        }
+        Ok(AnnotationTag {
+            owner: self.owner.clone(),
+            id: self.writer.reserve()?,
+            first: None,
+            more: Vec::new(),
+        })
+    }
+
+    /// Insert a reserved element in reading order. Its previously emitted
+    /// annotations follow its marked content and child elements, in emission
+    /// order. Table header associations have their own reservation mechanism.
+    pub fn tag_annotations(
+        &mut self,
+        parent: &TagId,
+        tag: Tag,
+        reserved: AnnotationTag,
+    ) -> Result<TagId> {
+        if !Arc::ptr_eq(&self.owner, &reserved.owner) {
+            return Err(invalid("foreign annotation tag"));
+        }
+        if tag.table_headers.is_some() {
+            return Err(invalid("annotation tag cannot reserve table headers"));
+        }
+        self.create_tag(Some(parent), tag, Some(reserved))
+    }
+
+    fn create_tag(
+        &mut self,
+        parent: Option<&TagId>,
+        mut tag: Tag,
+        reserved: Option<AnnotationTag>,
+    ) -> Result<TagId> {
         tag.validate(self.version())?;
         if let Some(name) = tag.custom.as_mut() {
             if name.is_empty() || name.contains('\0') {
@@ -510,7 +567,9 @@ impl<W: Write> Document<W> {
             self.check_tag(parent)?;
             let tree = self.tags.as_mut().unwrap();
             let element = tree.open.get_mut(&parent.id).unwrap();
-            let id = if let Some(links) = &tag.table_headers {
+            let id = if let Some(slot) = &reserved {
+                slot.id
+            } else if let Some(links) = &tag.table_headers {
                 let table = element
                     .table
                     .ok_or_else(|| invalid("header outside a table"))?;
@@ -553,6 +612,12 @@ impl<W: Write> Document<W> {
             tree.roles.insert(name.clone(), tag.role);
         }
         tree.checks.observe(id, &tag);
+        let mut children = Vec::new();
+        if let Some(slot) = reserved {
+            for (page, object) in slot.first.into_iter().chain(slot.more) {
+                children.push(Child::Object { page, object });
+            }
+        }
         tree.open.insert(
             id,
             Element {
@@ -560,7 +625,8 @@ impl<W: Write> Document<W> {
                 logical_role,
                 table,
                 tag,
-                children: Vec::new(),
+                trailing_annotations: children.len(),
+                children,
             },
         );
         Ok(TagId {
@@ -958,26 +1024,10 @@ impl<W: Write> Document<W> {
         tag: Option<&TagId>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        let parent = if let Some(tag) = tag {
+        if let Some(tag) = tag {
             self.check_tag(tag)?;
-            Some(
-                self.tags
-                    .as_mut()
-                    .unwrap()
-                    .index(&mut self.writer, tag.id)?,
-            )
-        } else {
-            None
-        };
-        let object = self.writer.reserve()?;
-        self.writer.object(object, |c| {
-            let mut a = c.annotation(object);
-            a.page(page);
-            if let Some(key) = parent {
-                a.struct_parent(key);
-            }
-            write(&mut a);
-        })?;
+        }
+        let object = self.write_annotation(page, tag.map(|t| t.id), write)?;
         if let Some(tag) = tag {
             self.tags
                 .as_mut()
@@ -990,6 +1040,49 @@ impl<W: Write> Document<W> {
         }
         Ok(object)
     }
+    fn write_annotation(
+        &mut self,
+        page: Ref,
+        tag: Option<Ref>,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        let parent = tag
+            .map(|id| self.tags.as_mut().unwrap().index(&mut self.writer, id))
+            .transpose()?;
+        let object = self.writer.reserve()?;
+        self.writer.object(object, |c| {
+            let mut a = c.annotation(object);
+            a.page(page);
+            if let Some(key) = parent {
+                a.struct_parent(key);
+            }
+            write(&mut a);
+        })?;
+        Ok(object)
+    }
+
+    /// Append a tagged annotation before its element exists in reading order.
+    /// Its StructParent and reverse index are assigned immediately. Only
+    /// references to the page and annotation wait for [Self::tag_annotations].
+    pub fn add_reserved_annotation(
+        &mut self,
+        list: &mut DeferredAnnotations,
+        reserved: &mut AnnotationTag,
+        write: impl FnOnce(&mut Annotation<'_>),
+    ) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &list.owner) || !Arc::ptr_eq(&self.owner, &reserved.owner) {
+            return Err(invalid("foreign annotation array or tag"));
+        }
+        let object = self.write_annotation(list.page, Some(reserved.id), write)?;
+        list.objects.push(Some(object));
+        if reserved.first.is_none() {
+            reserved.first = Some((list.page, object));
+        } else {
+            reserved.more.push((list.page, object));
+        }
+        Ok(object)
+    }
+
     /// Append an annotation after page delivery. The callback writes the
     /// subtype and bounds and any other entries except Type, P and StructParent.
     pub fn add_annotation(

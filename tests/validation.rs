@@ -1522,3 +1522,75 @@ fn cluster_preserves_a_supplementary_variation_selector() {
     assert!(raw.contains("<0001> <0041DB40DD00>"));
     assert!(raw.contains("<0002> <0042>"));
 }
+
+fn sibling_checks(verifier: impl Verifier, malformed: bool) -> Vec<Diagnostic> {
+    use yuba::{Role::*, Tag};
+    let mut doc = yuba::Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(Document)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    for (role, first, last) in [(L, LI, LI), (TOC, TOCI, TOCI), (Table, THead, TBody)] {
+        let container = page.tag(&root, Tag::new(role)).unwrap();
+        let early = page.tag(&container, Tag::new(Div)).unwrap();
+        let wrapper = page.tag(&early, Tag::new(Part)).unwrap();
+        page.close_tag(&early).unwrap();
+        page.tag(&container, Tag::new(last)).unwrap();
+        page.close_tag(&container).unwrap();
+        if malformed {
+            page.tag(&wrapper, Tag::new(first)).unwrap();
+        }
+        let mut caption = Tag::new(Caption);
+        caption.custom = Some("TitleOfSection".into());
+        let caption = page.tag(&wrapper, caption).unwrap();
+        page.begin_tag(&caption).unwrap();
+        page.content().rect(5., 5., 5., 5.).fill_nonzero();
+        page.end_mark().unwrap();
+        page.close_tag(&caption).unwrap();
+        page.close_tag(&wrapper).unwrap();
+    }
+    if malformed {
+        for children in [&[THead, THead][..], &[TFoot, TFoot], &[Caption, Caption]] {
+            let table = page.tag(&root, Tag::new(Table)).unwrap();
+            for &child in children {
+                page.tag(&table, Tag::new(child)).unwrap();
+            }
+        }
+    }
+    page.finish().unwrap();
+    let meta = Metadata {
+        title: Some("Siblings"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        !malformed,
+        "{issues:?}"
+    );
+    issues
+}
+
+#[test]
+fn ua_sibling_checks_follow_logical_order() {
+    assert!(sibling_checks(Accept(io::sink()), false).is_empty());
+    let issues = sibling_checks(Accept(io::sink()), true);
+    assert_eq!(issues.len(), 8, "{issues:?}");
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_siblings() {
+    for malformed in [false, true] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = sibling_checks(verifier, malformed);
+        if malformed {
+            for rule in [
+                "7.2-11", "7.2-12", "7.2-13", "7.2-14", "7.2-16", "7.2-28", "7.2-39", "7.2-40",
+            ] {
+                assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+            }
+        }
+    }
+}

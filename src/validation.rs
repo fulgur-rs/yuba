@@ -10,9 +10,11 @@ use std::io::{self, Write};
 use xmp_writer::XmpWriter;
 mod fonts;
 mod headings;
+mod siblings;
 #[derive(Default)]
 pub(crate) struct UaChecks {
     pub headings: headings::Headings,
+    pub siblings: siblings::Siblings,
     pub link_owner: Option<Ref>,
     pub link_contents: Option<Ref>,
 }
@@ -20,6 +22,7 @@ pub(crate) struct UaChecks {
 impl UaChecks {
     fn report(self, diagnostics: &mut Vec<Diagnostic>) {
         self.headings.report(diagnostics);
+        self.siblings.report(diagnostics);
         for (object, rule, message) in [
             (
                 self.link_owner,

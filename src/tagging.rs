@@ -640,6 +640,7 @@ impl<W: Write> Document<W> {
             {
                 checks.link_owner.get_or_insert(link);
             }
+            checks.siblings.insert(id, parent, tag.role);
             checks
                 .headings
                 .insert(id, (id != tree.document).then_some(parent), tag.role);
@@ -721,6 +722,7 @@ impl<W: Write> Document<W> {
         self.check_tag(tag)?;
         if let Some(checks) = &mut self.ua_checks {
             checks.headings.close(tag.id);
+            checks.siblings.close(tag.id);
         }
         self.tags
             .as_mut()

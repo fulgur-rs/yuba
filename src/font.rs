@@ -232,6 +232,7 @@ impl Column {
 // A bounded string of two-byte CIDs. Never spans a marked-content boundary,
 // a font change, or a content stream.
 struct GlyphString {
+    vertical: bool,
     codes: [u8; 256],
     len: usize,
     adjustments: Vec<(usize, f32)>,
@@ -243,8 +244,9 @@ struct GlyphString {
 }
 
 impl GlyphString {
-    fn new(size: f32) -> Self {
+    fn new(size: f32, vertical: bool) -> Self {
         Self {
+            vertical,
             unit: f64::from(size) / 1000.,
             origin_x: 0.,
             fractional: 0,
@@ -259,14 +261,25 @@ impl GlyphString {
         if self.len == 0 {
             return;
         }
+        // PDFium sorts text objects starting at the same height from left
+        // to right. Show the first vertical CID separately so the next
+        // object starts lower and the column keeps its place in source
+        // order. Both operators use the same text matrix and natural pen.
+        let mut start = 0;
+        if self.vertical && self.len > 2 {
+            content.show(Str(&self.codes[..2]));
+            start = 2;
+        }
         if self.adjustments.is_empty() {
-            content.show(Str(&self.codes[..self.len]));
+            content.show(Str(&self.codes[start..self.len]));
         } else {
             let mut op = content.show_positioned();
             let mut items = op.items();
-            let mut start = 0;
             for (end, amount) in self.adjustments.drain(..) {
-                items.show(Str(&self.codes[start..end])).adjust(amount);
+                if start < end {
+                    items.show(Str(&self.codes[start..end]));
+                }
+                items.adjust(amount);
                 start = end;
             }
             items.show(Str(&self.codes[start..self.len]));
@@ -908,7 +921,7 @@ impl<W: Write> Page<'_, W> {
         }
         // A positive one-em W2 gives extractors the span from the top of
         // the glyph to its baseline. Tc makes the net movement one em down,
-        // keeping a whole column in a single string without per-glyph TJ.
+        // allowing batched columns without per-glyph TJ.
         if vertical && in_text {
             self.drawing.content.set_char_spacing(-2. * size);
         }
@@ -930,7 +943,7 @@ impl<W: Write> Page<'_, W> {
         let count = font.count;
         let mut in_cluster = false;
         let mut cluster = Cluster::default();
-        let mut pending = GlyphString::new(size);
+        let mut pending = GlyphString::new(size, vertical);
         while let Some((key, g)) = first.take().or_else(|| glyphs.next()) {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
             if self.drawing.segment_glyphs == Some(SEGMENT_GLYPHS) {
@@ -1348,7 +1361,7 @@ mod string_tests {
     #[test]
     fn spacing_error_is_measured_from_the_emitted_origin() {
         let mut content = pdf_writer::Content::new();
-        let mut string = GlyphString::new(10.);
+        let mut string = GlyphString::new(10., false);
         for (x, y) in [
             (0., 32.),
             (10.003_906, 32.),
@@ -1382,7 +1395,7 @@ mod string_tests {
     #[test]
     fn consecutive_cids_split_without_losing_the_boundary_glyph() {
         let mut content = pdf_writer::Content::new();
-        let mut string = GlyphString::new(10.);
+        let mut string = GlyphString::new(10., false);
         for i in 0..257 {
             let g = Glyph {
                 id: 1,

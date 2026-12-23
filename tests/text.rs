@@ -168,6 +168,26 @@ fn vertical_selection_preserves_words_and_column_order() -> std::io::Result<()> 
     let pdf = doc.finish()?;
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vertical-selection.pdf");
     std::fs::write(&path, &pdf)?;
+    if let Some(python) = std::env::var_os("YUBA_PDFIUM_PYTHON") {
+        let check = Command::new(python)
+            .arg("-c")
+            .arg(
+                r#"import sys, pypdfium2
+doc = pypdfium2.PdfDocument(sys.argv[1])
+page = doc[0].get_textpage()
+text = page.get_text_range().replace("\r\n", "\n")
+assert text == "朝に花が咲く。\n小鳥が歌う。\n「春」ですね。", repr(text)
+assert page.search("朝に花").get_next() == (0, 3)
+"#,
+            )
+            .arg(&path)
+            .output()?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
     if let Some(python) = std::env::var_os("YUBA_MUPDF_PYTHON") {
         let check = Command::new(python)
             .arg("-c")

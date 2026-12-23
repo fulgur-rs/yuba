@@ -727,7 +727,7 @@ fn vertical_columns_batch_cids_and_share_the_horizontal_subset() -> std::io::Res
         assert_eq!(pdf.matches(item).count(), 1, "{item}");
     }
     assert_eq!(pdf.matches(" Tm").count(), 3);
-    assert_eq!(pdf.matches(" Tj").count(), 2);
+    assert_eq!(pdf.matches(" Tj").count(), 4);
     assert_eq!(pdf.matches(" TJ").count(), 1);
     assert!(pdf.contains(" 200 "));
     Ok(())
@@ -775,7 +775,8 @@ fn vertical_paint_modes_share_one_font_and_keep_columns_batched() -> std::io::Re
     for token in ["/Identity-V", "/FontFile2", "1 Tr", "2 Tr", "3 Tr"] {
         assert_eq!(raw.matches(token).count(), 1, "{token}");
     }
-    for token in [" Tm", " Tj", "-20 Tc"] {
+    assert_eq!(raw.matches(" Tj").count(), 8);
+    for token in [" Tm", "-20 Tc"] {
         assert_eq!(raw.matches(token).count(), 4, "{token}");
     }
     Ok(())

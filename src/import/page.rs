@@ -114,7 +114,7 @@ impl<'a> Data<'a> {
             _ => None,
         }
     }
-    pub fn form_data(&self, limits: Limits) -> Result<Cow<'a, [u8]>> {
+    pub fn form_data(&self, pdf: &lopdf::Document, limits: Limits) -> Result<Cow<'a, [u8]>> {
         if let Some(s) = self.single() {
             return Ok(Cow::Borrowed(&s.content));
         }
@@ -131,7 +131,7 @@ impl<'a> Data<'a> {
                 .checked_sub(bytes.len())
                 .ok_or_else(|| invalid("page contents exceed decode budget"))?;
             if stream.dict.has(b"Filter") {
-                decode(stream, &mut bytes, remaining)?;
+                decode::append(pdf, stream, &mut bytes, remaining)?;
             } else {
                 if stream.content.len() > remaining {
                     return Err(invalid("page contents exceed decode budget"));
@@ -208,67 +208,4 @@ pub(super) fn index(input: &lopdf::Document) -> Result<Vec<ObjectId>> {
         }
     }
     Ok(result)
-}
-
-// The general PDF decoder can recover partial Flate output. A form must
-// contain every instruction, including the tail of the last segment.
-fn decode(stream: &Stream, out: &mut Vec<u8>, remaining: usize) -> Result<()> {
-    let filters = stream.filters().map_err(malformed)?;
-    if filters.is_empty() {
-        return Err(invalid("empty content filter list"));
-    }
-    if !filters.contains(&b"FlateDecode".as_slice()) {
-        stream
-            .decompress_to_writer(out, remaining)
-            .map_err(malformed)?;
-        return Ok(());
-    }
-    if let Some(params) = get(&stream.dict, b"DecodeParms") {
-        let empty = |v: &Object| v.is_null() || v.as_dict().is_ok_and(Dictionary::is_empty);
-        if !empty(params) && !params.as_array().is_ok_and(|a| a.iter().all(empty)) {
-            return Err(invalid("unsupported Flate parameters in segmented content"));
-        }
-    }
-    let decoded;
-    let input = match filters.as_slice() {
-        [b"FlateDecode"] => &stream.content,
-        [
-            outer @ (b"ASCII85Decode" | b"ASCIIHexDecode"),
-            b"FlateDecode",
-        ] => {
-            let mut dict = Dictionary::new();
-            dict.set("Filter", Object::Name(outer.to_vec()));
-            decoded = Stream::new(dict, stream.content.clone())
-                .decompressed_content_with_limit(remaining)
-                .map_err(malformed)?;
-            &decoded
-        }
-        _ => return Err(invalid("unsupported segmented content filter chain")),
-    };
-    inflate(input, out, remaining)
-}
-
-fn inflate(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
-    use flate2::{Decompress, FlushDecompress, Status};
-    let mut decoder = Decompress::new(true);
-    let mut buf = [0; 16384];
-    loop {
-        let start = decoder.total_in() as usize;
-        let before = decoder.total_out();
-        let capacity = buf.len().min(remaining + 1);
-        let status = decoder
-            .decompress(&input[start..], &mut buf[..capacity], FlushDecompress::None)
-            .map_err(malformed)?;
-        let count = (decoder.total_out() - before) as usize;
-        remaining = remaining
-            .checked_sub(count)
-            .ok_or_else(|| invalid("page contents exceed decode budget"))?;
-        out.extend_from_slice(&buf[..count]);
-        if status == Status::StreamEnd {
-            return Ok(());
-        }
-        if count == 0 && decoder.total_in() as usize == start {
-            return Err(invalid("incomplete Flate content"));
-        }
-    }
 }

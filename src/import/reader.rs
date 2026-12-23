@@ -247,6 +247,36 @@ fn stream(h: &Handle, read: bool) -> Result<Stream> {
     Ok(Stream::new(dict, bytes))
 }
 
+// Segmented forms decode before graph copying. Resolve only the numeric
+// operands used by the decoder, leaving other dependencies untouched.
+fn resolve_parameters(
+    pdf: &mut Pdf<impl Read + Seek + 'static>,
+    stream: &mut Stream,
+) -> Result<()> {
+    let Ok(params) = stream.dict.get_mut(b"DecodeParms") else {
+        return Ok(());
+    };
+    let params = match params {
+        Object::Array(items) => items.as_mut_slice(),
+        _ => std::slice::from_mut(params),
+    };
+    for dict in params.iter_mut().filter_map(|v| v.as_dict_mut().ok()) {
+        for key in [
+            b"Columns".as_slice(),
+            b"Colors",
+            b"Predictor",
+            b"BitsPerComponent",
+            b"EarlyChange",
+        ] {
+            if let Ok(Object::Reference((n, g))) = dict.get(key) {
+                let h = pdf.get_object_handle(ObjectRef::new(*n, *g));
+                dict.set(key, h.try_get_int_value().map_err(malformed)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
     fn resource(&mut self, key: ObjectId) -> Result<Object> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
@@ -303,13 +333,18 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                         } else {
                             vec![v]
                         };
+                        let segmented = form && items.len() > 1;
                         let mut refs = Vec::new();
                         for item in items {
                             let r = id(&item)?;
                             if let std::collections::btree_map::Entry::Vacant(entry) =
                                 input.objects.entry(r)
                             {
-                                entry.insert(Object::Stream(stream(&item, form)?));
+                                let mut content = stream(&item, form)?;
+                                if segmented {
+                                    resolve_parameters(self, &mut content)?;
+                                }
+                                entry.insert(Object::Stream(content));
                             }
                             refs.push(Object::Reference(r));
                         }

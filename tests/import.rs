@@ -40,38 +40,39 @@ fn source() -> lopdf::Document {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn rotated_inherited_crop_and_segmented_content() -> Test {
-    let input = source();
-    for ascii in [false, true] {
-        let mut doc = if ascii {
-            Document::new_ascii(Vec::new(), (1, 7))?
-        } else {
-            Document::new(Vec::new())?
-        };
-        let mut import = doc.pdf_source(&input, Limits::default())?;
-        let form = doc.import_page(&mut import, 0)?;
-        assert_eq!(form.size(), [40., 80.]);
-        let n = doc.stats().objects;
-        let again = doc.import_page(&mut import, 0)?;
-        assert_eq!(n, doc.stats().objects);
-        let mut page = doc.start_page(100., 100.)?;
-        page.draw_pdf_page(&form, PageBox::new(0., 10., 40., 90.))?;
-        page.draw_pdf_page(&again, PageBox::new(60., 10., 100., 90.))?;
-        page.finish()?;
-        let pdf = doc.finish()?;
-        assert!(!ascii || pdf.is_ascii());
-        common::check_pixels(
-            pdf,
-            100,
-            100,
-            &[
-                (20, 20, [255, 0, 0]),
-                (20, 80, [0, 0, 255]),
-                (50, 50, [255; 3]),
-                (80, 20, [255, 0, 0]),
-                (80, 80, [0, 0, 255]),
-            ],
-            2,
-        )?;
+    for input in [source(), predicted_source(15)] {
+        for ascii in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Vec::new(), (1, 7))?
+            } else {
+                Document::new(Vec::new())?
+            };
+            let mut import = doc.pdf_source(&input, Limits::default())?;
+            let form = doc.import_page(&mut import, 0)?;
+            assert_eq!(form.size(), [40., 80.]);
+            let n = doc.stats().objects;
+            let again = doc.import_page(&mut import, 0)?;
+            assert_eq!(n, doc.stats().objects);
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_pdf_page(&form, PageBox::new(0., 10., 40., 90.))?;
+            page.draw_pdf_page(&again, PageBox::new(60., 10., 100., 90.))?;
+            page.finish()?;
+            let pdf = doc.finish()?;
+            assert!(!ascii || pdf.is_ascii());
+            common::check_pixels(
+                pdf,
+                100,
+                100,
+                &[
+                    (20, 20, [255, 0, 0]),
+                    (20, 80, [0, 0, 255]),
+                    (50, 50, [255; 3]),
+                    (80, 20, [255, 0, 0]),
+                    (80, 80, [0, 0, 255]),
+                ],
+                2,
+            )?;
+        }
     }
     Ok(())
 }
@@ -742,5 +743,181 @@ fn flpdf_dangling_contents_cannot_become_a_blank_page() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let mut src = doc.open_pdf_source(Cursor::new(bytes), Limits::default())?;
     assert!(doc.append_pdf_page(&mut src, 0).is_err());
+    Ok(())
+}
+
+fn predicted_source(predictor: i64) -> lopdf::Document {
+    use std::io::Write;
+    let mut pdf = source();
+    let page = pdf.page_iter().next().unwrap();
+    let last = pdf
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Contents")
+        .unwrap()
+        .as_array()
+        .unwrap()[1]
+        .as_reference()
+        .unwrap();
+    let hex = pdf.add_object(Object::Name(b"ASCIIHexDecode".to_vec()));
+    let flate = pdf.add_object(Object::Name(b"FlateDecode".to_vec()));
+    let filters = pdf.add_object(Object::Array(vec![hex.into(), flate.into()]));
+    let columns = pdf.add_object(Object::Integer(5));
+    let params = pdf.add_object(dictionary! {"Predictor"=>predictor,"Columns"=>columns});
+    let parms = pdf.add_object(Object::Array(vec![Object::Null, params.into()]));
+    let s = pdf.get_object_mut(last).unwrap().as_stream_mut().unwrap();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut prev = [0; 5];
+    for (i, row) in s.content.chunks(5).enumerate() {
+        let method = match predictor {
+            2 => 1,
+            15 => i as u8,
+            10..=14 => predictor as u8 - 10,
+            _ => 0,
+        };
+        if predictor >= 10 {
+            z.write_all(&[method]).unwrap();
+        }
+        for (j, &v) in row.iter().enumerate() {
+            let left = if j == 0 { 0 } else { row[j - 1] };
+            let up = prev[j];
+            let ul = if j == 0 { 0 } else { prev[j - 1] };
+            let delta = match method {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => [left, up, ul]
+                    .into_iter()
+                    .min_by_key(|&n| {
+                        (i32::from(left) + i32::from(up) - i32::from(ul) - i32::from(n)).abs()
+                    })
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            z.write_all(&[v.wrapping_sub(delta)]).unwrap();
+        }
+        prev.copy_from_slice(row);
+    }
+    let mut bytes = z
+        .finish()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        .into_bytes();
+    bytes.push(b'>');
+    *s = Stream::new(dictionary! {"Filter"=>filters,"DecodeParms"=>parms}, bytes);
+    pdf
+}
+
+#[test]
+fn indirect_filters_and_predictors_preserve_merged_instructions() -> Test {
+    for predictor in [1, 2, 10, 11, 12, 13, 14, 15] {
+        let input = predicted_source(predictor);
+        for file in [false, true] {
+            if file && !cfg!(feature = "flpdf") {
+                continue;
+            }
+            let mut doc = Document::new(Vec::new())?;
+            let mut src = match file {
+                #[cfg(feature = "flpdf")]
+                true => {
+                    let mut bytes = Vec::new();
+                    input.clone().save_to(&mut bytes)?;
+                    doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
+                }
+                _ => doc.pdf_source(&input, Limits::default())?,
+            };
+            let form = doc.import_page(&mut src, 0)?;
+            let mut page = doc.start_page(40., 80.)?;
+            page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
+            page.finish()?;
+            let output = lopdf::Document::load_mem(&doc.finish()?)?;
+            let stream = output
+                .objects
+                .values()
+                .filter_map(|o| o.as_stream().ok())
+                .find(|s| {
+                    s.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                        == Some(b"Form".as_slice())
+                })
+                .unwrap();
+            assert_eq!(
+                stream.get_plain_content()?,
+                b"1 0 0 rg 10 20 40 40 re f \n40 0 0 40 50 20 cm /Im Do"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_predictor_does_not_emit_imported_objects() -> Test {
+    for (columns, colors, budget) in [
+        (6, 1, None),
+        (0, 1, None),
+        (i64::MAX, 3, None),
+        (5, 1, Some(50)),
+    ] {
+        let mut input = predicted_source(15);
+        let params = input
+            .objects
+            .values_mut()
+            .filter_map(|o| o.as_dict_mut().ok())
+            .find(|d| d.has(b"Predictor"))
+            .unwrap();
+        params.set("Columns", columns);
+        params.set("Colors", colors);
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(
+            &input,
+            Limits {
+                max_decoded_bytes: budget,
+                ..Default::default()
+            },
+        )?;
+        let before = doc.stats().objects;
+        assert!(doc.import_page(&mut src, 0).is_err());
+        assert_eq!(before, doc.stats().objects);
+        doc.start_page(20., 20.)?.finish()?;
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lzw_end_marker_and_budget_are_required_for_both_width_switches() -> Test {
+    use weezl::{BitOrder, encode::Encoder};
+    for early in [0, 1] {
+        let mut input = source();
+        let id = input.page_iter().next().unwrap();
+        let first = input.get_dictionary(id)?.get(b"Contents")?.as_array()?[0].as_reference()?;
+        let mut encoder = if early == 1 {
+            Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+        } else {
+            Encoder::new(BitOrder::Msb, 8)
+        };
+        let plain = b"1 0 0 rg 10 20 40 40 re f ".repeat(2000);
+        let data = encoder.encode(&plain)?;
+        *input.get_object_mut(first)?.as_stream_mut()? = Stream::new(
+            dictionary! {"Filter"=>"LZWDecode","DecodeParms"=>dictionary!{"EarlyChange"=>early}},
+            data,
+        );
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(
+            &input,
+            Limits {
+                max_decoded_bytes: Some(plain.len() - 1),
+                ..Default::default()
+            },
+        )?;
+        assert!(doc.import_page(&mut src, 0).is_err());
+        let mut src = doc.pdf_source(&input, Limits::default())?;
+        doc.import_page(&mut src, 0)?;
+        input.get_object_mut(first)?.as_stream_mut()?.content.pop();
+        let mut src = doc.pdf_source(&input, Limits::default())?;
+        assert!(doc.import_page(&mut src, 0).is_err());
+    }
     Ok(())
 }

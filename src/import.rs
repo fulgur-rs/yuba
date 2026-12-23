@@ -51,6 +51,7 @@ impl Input<'_> {
         }
     }
 }
+mod decode;
 mod page;
 use page::Data;
 
@@ -165,7 +166,7 @@ impl<W: Write> Document<W> {
         let data = Data::get(&input.page, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
-        let contents = data.form_data(source.limits)?;
+        let contents = data.form_data(&input.page, source.limits)?;
         let contents = match contents {
             std::borrow::Cow::Owned(bytes) => {
                 std::borrow::Cow::Owned(crate::page::encode(bytes, self.compress)?)

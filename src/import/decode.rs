@@ -1,0 +1,240 @@
+// The general PDF decoder can recover partial Flate output. A form must
+// contain every instruction, including the tail of the last segment.
+use super::page::resolve;
+use super::*;
+use std::borrow::Cow;
+
+pub(super) fn append(
+    pdf: &lopdf::Document,
+    stream: &Stream,
+    out: &mut Vec<u8>,
+    remaining: usize,
+) -> Result<()> {
+    let filters = resolve(pdf, stream.dict.get(b"Filter").map_err(malformed)?)?;
+    let filters = match filters {
+        Object::Array(a) => a.as_slice(),
+        _ => std::slice::from_ref(filters),
+    };
+    if filters.is_empty() {
+        return Err(invalid("empty content filter list"));
+    }
+    let parms = stream
+        .dict
+        .get(b"DecodeParms")
+        .ok()
+        .map(|p| resolve(pdf, p))
+        .transpose()?;
+    let parms = match parms {
+        None | Some(Object::Null) => None,
+        Some(Object::Array(a)) if a.len() == filters.len() => Some(a.as_slice()),
+        Some(p @ Object::Dictionary(_)) if filters.len() == 1 => Some(std::slice::from_ref(p)),
+        _ => return Err(invalid("invalid content filter parameters")),
+    };
+    let mut input = Cow::Borrowed(stream.content.as_slice());
+    for (i, filter) in filters.iter().enumerate() {
+        let name = resolve(pdf, filter)?.as_name().map_err(malformed)?;
+        let params = parms
+            .map(|a| resolve(pdf, &a[i]))
+            .transpose()?
+            .filter(|v| !v.is_null())
+            .map(Object::as_dict)
+            .transpose()
+            .map_err(malformed)?;
+        let last = i + 1 == filters.len();
+        if matches!(name, b"FlateDecode" | b"LZWDecode") {
+            let mut intermediate = Vec::new();
+            let target = if last { &mut *out } else { &mut intermediate };
+            let start = target.len();
+            if name == b"FlateDecode" {
+                inflate(&input, target, remaining)?;
+            } else {
+                let early = params
+                    .and_then(|d| d.get(b"EarlyChange").ok())
+                    .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
+                    .transpose()?
+                    .unwrap_or(1);
+                lzw(&input, target, remaining, early)?;
+            }
+            unfilter(pdf, params, target, start)?;
+            input = Cow::Owned(intermediate);
+        } else {
+            let decoded = if filters.len() == 1 && stream.filters().is_ok() && parms.is_none() {
+                stream.decompressed_content_with_limit(remaining)
+            } else {
+                let mut dict = Dictionary::new();
+                dict.set("Filter", Object::Name(name.to_vec()));
+                Stream::new(dict, input.into_owned()).decompressed_content_with_limit(remaining)
+            }
+            .map_err(malformed)?;
+            if last {
+                out.extend_from_slice(&decoded);
+            }
+            input = Cow::Owned(decoded);
+        }
+    }
+    Ok(())
+}
+
+// Reconstruct each row over its own encoded bytes. No allocation depends
+// on dimensions from the stream dictionary. Earlier segments stay untouched.
+fn unfilter(
+    pdf: &lopdf::Document,
+    params: Option<&Dictionary>,
+    bytes: &mut Vec<u8>,
+    start: usize,
+) -> Result<()> {
+    let Some(params) = params else { return Ok(()) };
+    let number = |key: &[u8], default| -> Result<usize> {
+        let Ok(value) = params.get(key) else {
+            return Ok(default);
+        };
+        let n = resolve(pdf, value)?.as_i64().map_err(malformed)?;
+        usize::try_from(n).map_err(malformed)
+    };
+    let predictor = number(b"Predictor", 1)?;
+    if predictor == 1 {
+        return Ok(());
+    }
+    if !matches!(predictor, 2 | 10..=15) || number(b"BitsPerComponent", 8)? != 8 {
+        return Err(invalid("unsupported predictor in segmented content"));
+    }
+    let colors = number(b"Colors", 1)?;
+    let row = number(b"Columns", 1)?
+        .checked_mul(colors)
+        .filter(|&v| v != 0)
+        .ok_or_else(|| invalid("invalid predictor dimensions"))?;
+    let png = predictor != 2;
+    let stride = row
+        .checked_add(usize::from(png))
+        .ok_or_else(|| invalid("predictor row overflow"))?;
+    let data = &mut bytes[start..];
+    if !data.len().is_multiple_of(stride) {
+        return Err(invalid("incomplete predictor row"));
+    }
+    let mut dst = 0;
+    for pos in (0..data.len()).step_by(stride) {
+        let method = if png { data[pos] } else { 1 };
+        let src = pos + usize::from(png);
+        for x in 0..row {
+            let left = if x >= colors { data[dst - colors] } else { 0 };
+            let up = if dst >= row { data[dst - row] } else { 0 };
+            let prediction = match method {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let corner = if dst >= row && x >= colors {
+                        data[dst - row - colors]
+                    } else {
+                        0
+                    };
+                    paeth(left, up, corner)
+                }
+                _ => return Err(invalid("invalid PNG row filter")),
+            };
+            data[dst] = data[src + x].wrapping_add(prediction);
+            dst += 1;
+        }
+    }
+    bytes.truncate(start + dst);
+    Ok(())
+}
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let a = i16::from(up) - i16::from(corner);
+    let b = i16::from(left) - i16::from(corner);
+    let c = (a + b).abs();
+    if a.abs() <= b.abs() && a.abs() <= c {
+        left
+    } else if b.abs() <= c {
+        up
+    } else {
+        corner
+    }
+}
+
+fn inflate(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut decoder = Decompress::new(true);
+    let mut buf = [0; 16384];
+    loop {
+        let start = decoder.total_in() as usize;
+        let before = decoder.total_out();
+        let capacity = buf.len().min(remaining + 1);
+        let status = decoder
+            .decompress(&input[start..], &mut buf[..capacity], FlushDecompress::None)
+            .map_err(malformed)?;
+        let count = (decoder.total_out() - before) as usize;
+        remaining = remaining
+            .checked_sub(count)
+            .ok_or_else(|| invalid("page contents exceed decode budget"))?;
+        out.extend_from_slice(&buf[..count]);
+        if status == Status::StreamEnd {
+            return Ok(());
+        }
+        if count == 0 && decoder.total_in() as usize == start {
+            return Err(invalid("incomplete Flate content"));
+        }
+    }
+}
+
+fn lzw(mut input: &[u8], out: &mut Vec<u8>, mut remaining: usize, early: i64) -> Result<()> {
+    use weezl::{BitOrder, LzwStatus, decode::Decoder};
+    let mut decoder = match early {
+        0 => Decoder::new(BitOrder::Msb, 8),
+        1 => Decoder::with_tiff_size_switch(BitOrder::Msb, 8),
+        _ => return Err(invalid("invalid LZW EarlyChange")),
+    };
+    let mut buf = [0; 16384];
+    loop {
+        let capacity = buf.len().min(remaining + 1);
+        let result = decoder.decode_bytes(input, &mut buf[..capacity]);
+        let status = result.status.map_err(malformed)?;
+        input = &input[result.consumed_in..];
+        remaining = remaining
+            .checked_sub(result.consumed_out)
+            .ok_or_else(|| invalid("page contents exceed decode budget"))?;
+        out.extend_from_slice(&buf[..result.consumed_out]);
+        match status {
+            LzwStatus::Done => return Ok(()),
+            LzwStatus::NoProgress => return Err(invalid("incomplete LZW content")),
+            LzwStatus::Ok => (),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lzw_png_prediction_uses_component_stride_and_preserves_prefix() {
+        use lopdf::dictionary;
+        use weezl::{BitOrder, encode::Encoder};
+
+        let pdf = lopdf::Document::new();
+        let mut params = dictionary! {"Predictor"=>15,"Columns"=>2,"Colors"=>3};
+        for method in [4, 5] {
+            let rows = [1, 255, 20, 30, 2, 5, 6, method, 1, 2, 3, 1, 2, 3];
+            let encoded = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+                .encode(&rows)
+                .unwrap();
+            let stream = Stream::new(
+                dictionary! {"Filter"=>"LZWDecode","DecodeParms"=>params.clone()},
+                encoded,
+            );
+            let mut target = vec![42];
+            let result = append(&pdf, &stream, &mut target, rows.len());
+            if method == 4 {
+                result.unwrap();
+                assert_eq!(target, [42, 255, 20, 30, 1, 25, 36, 0, 22, 33, 1, 27, 39]);
+                assert!(append(&pdf, &stream, &mut Vec::new(), rows.len() - 1).is_err());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        params.set("BitsPerComponent", 16);
+        assert!(unfilter(&pdf, Some(&params), &mut vec![0; 7], 0).is_err());
+    }
+}

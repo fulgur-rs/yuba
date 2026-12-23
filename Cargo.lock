@@ -1309,6 +1309,7 @@ dependencies = [
  "tiny-skia-path",
  "ttf-parser",
  "usvg",
+ "weezl 0.2.1",
  "xmp-writer",
  "zune-jpeg",
 ]

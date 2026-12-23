@@ -68,7 +68,7 @@ impl FromStr for Timestamp {
     }
 }
 
-/// Borrowed document properties. IDs are supplied by the application.
+/// Borrowed document properties. Explicit IDs take precedence over generated ones.
 #[derive(Default)]
 pub struct Metadata<'a> {
     pub title: Option<&'a str>,
@@ -84,6 +84,15 @@ pub struct Metadata<'a> {
 }
 
 impl<W: Write> Document<W> {
+    /// Generate a missing XMP instance ID (also used as the default document ID)
+    /// as a UUIDv8 from the serialized PDF objects and
+    /// metadata when calling [`Self::finish_with_metadata`] with XMP enabled.
+    /// Call immediately after construction, before reserving any objects.
+    /// Hashing is incremental and independent of output buffering.
+    pub fn enable_content_ids(&mut self) -> io::Result<()> {
+        self.writer.enable_content_ids()
+    }
+
     /// Finalize metadata after all pages. The callback can attach other
     /// catalog entries, e.g. outlines. PDF 2.0 stores text fields in XMP only.
     pub fn finish_with_metadata(
@@ -93,18 +102,12 @@ impl<W: Write> Document<W> {
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<W> {
         let info = self.write_info(metadata)?;
-        let xmp = include_xmp.then(|| self.xmp(metadata).finish(None));
-        let packet = if let Some(xml) = xmp {
-            let data = self.writer.stream_data(xml.as_bytes())?;
-            let id = self.reserve()?;
-            self.object(id, |c| {
-                data.filters(&mut c.metadata(id, data.bytes()), None);
-            })?;
-            Some(id)
-        } else {
-            None
-        };
-        self.finish_with(info, |catalog| {
+        let packet = include_xmp.then(|| self.reserve()).transpose()?;
+        let xmp = include_xmp.then(|| self.xmp(metadata));
+        let generate = include_xmp && metadata.instance_id.is_none() && self.writer.hashing();
+        let seed = generate.then(|| self.xmp(metadata).finish(None));
+        let root = self.catalog;
+        let mut writer = self.prepare_catalog(|catalog| {
             if let Some(id) = packet {
                 catalog.metadata(id);
             }
@@ -112,7 +115,22 @@ impl<W: Write> Document<W> {
                 catalog.lang(TextStr(lang));
             }
             extra(catalog);
-        })
+        })?;
+        if let (Some(id), Some(mut xml)) = (packet, xmp) {
+            // Include deferred fonts, structure and catalog in the ID.
+            if let Some(urn) = seed.and_then(|s| writer.content_id(s.as_bytes())) {
+                xml.instance_id(&urn);
+                if metadata.document_id.is_none() {
+                    xml.document_id(&urn);
+                }
+            }
+            let bytes = xml.finish(None);
+            let data = writer.stream_data(bytes.as_bytes())?;
+            writer.object(id, |c| {
+                data.filters(&mut c.metadata(id, data.bytes()), None);
+            })?;
+        }
+        writer.finish(root, info)
     }
     pub(crate) fn write_info(
         &mut self,

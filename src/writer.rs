@@ -58,6 +58,7 @@ pub(crate) struct Writer<W> {
     chunk: Chunk,
     count: usize,
     failed: bool,
+    content_hash: Option<Box<blake3::Hasher>>,
 }
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
@@ -80,6 +81,7 @@ impl<W: Write> Writer<W> {
             chunk: Chunk::with_capacity(16 * 1024),
             count: 0,
             failed: false,
+            content_hash: None,
         })
     }
     // Inspect operators before compression discards their typed limits.
@@ -147,6 +149,37 @@ impl<W: Write> Writer<W> {
         }
         Ok(())
     }
+    pub fn enable_content_ids(&mut self) -> Result<()> {
+        if self.objects() != 1 || self.count != 0 {
+            return Err(invalid("enable content IDs before writing objects"));
+        }
+        self.content_hash = Some(Box::default());
+        Ok(())
+    }
+
+    pub fn hashing(&self) -> bool {
+        self.content_hash.is_some()
+    }
+
+    pub fn content_id(&mut self, seed: &[u8]) -> Option<String> {
+        let mut hash = self.content_hash.take()?;
+        // Include buffered objects without forcing another write.
+        let digest = hash.update(self.chunk.as_bytes()).update(seed).finalize();
+        // UUIDv8 with 122 application-defined bits from the digest.
+        let mut bytes = *digest.as_bytes();
+        bytes[6] = 0x80 | (bytes[6] & 0x0f);
+        bytes[8] = 0x80 | (bytes[8] & 0x3f);
+        let hex = blake3::Hash::from(bytes).to_hex();
+        Some(format!(
+            "urn:uuid:{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        ))
+    }
+
     pub fn drain(&mut self) -> Result<()> {
         if self.failed {
             return Err(invalid("failed PDF writer"));
@@ -158,6 +191,9 @@ impl<W: Write> Writer<W> {
                 return Err(invalid("binary object in ASCII PDF"));
             }
             self.out.write_all(self.chunk.as_bytes())?;
+            if let Some(hash) = &mut self.content_hash {
+                hash.update(self.chunk.as_bytes());
+            }
             self.pos += self.chunk.len() as u64;
             self.chunk = Chunk::with_capacity(16 * 1024);
             self.count = 0;

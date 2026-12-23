@@ -116,3 +116,58 @@ fn viewer_version_constraints() {
         assert!(!pdf.any_warnings());
     }
 }
+
+#[test]
+fn content_ids_cover_late_objects_and_metadata_independent_of_flush() -> std::io::Result<()> {
+    fn render(title: &str, mode: i32, flush: bool) -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        doc.enable_content_ids()?;
+        doc.start_page(100., 100.)?.finish()?;
+        let marker = doc.reserve()?;
+        doc.object(marker, |chunk| chunk.indirect(marker).primitive(42))?;
+        assert!(doc.pending_bytes() > 0);
+        if flush {
+            doc.flush()?;
+            assert_eq!(doc.pending_bytes(), 0);
+        }
+        doc.finish_with_metadata(
+            &Metadata {
+                title: Some(title),
+                ..Default::default()
+            },
+            true,
+            |c| {
+                c.insert(pdf_writer::Name(b"TestMarker")).primitive(marker);
+                c.insert(pdf_writer::Name(b"TestValue")).primitive(mode);
+            },
+        )
+    }
+    fn id(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes)
+            .split_once("<xmpMM:InstanceID>")
+            .unwrap()
+            .1
+            .split_once('<')
+            .unwrap()
+            .0
+            .to_owned()
+    }
+    let original = render("A", 0, false)?;
+    let urn = id(&original);
+    let uuid = urn.strip_prefix("urn:uuid:").unwrap();
+    assert_eq!(uuid.len(), 36);
+    assert_eq!(&uuid[14..15], "8");
+    assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    assert_eq!(original, render("A", 0, true)?);
+    assert_ne!(id(&original), id(&render("A", 1, false)?));
+    assert_ne!(id(&original), id(&render("B", 0, false)?));
+    assert!(String::from_utf8_lossy(&original).contains(&format!(
+        "<xmpMM:DocumentID>{}</xmpMM:DocumentID>",
+        id(&original)
+    )));
+    let mut doc = Document::new(Vec::new())?;
+    doc.start_page(10., 10.)?.finish()?;
+    doc.flush()?;
+    assert!(doc.enable_content_ids().is_err());
+    Ok(())
+}

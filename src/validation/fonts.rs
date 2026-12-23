@@ -16,7 +16,8 @@ pub(super) fn inspect(fonts: &[Font]) -> Issues {
         }
         // Empty entries track text operators without a mapping. Never emit
         // them as empty destination strings in a ToUnicode CMap.
-        for (code, text) in &font.text {
+        for (code, mapping) in &font.text {
+            let text = &mapping.value;
             if text.is_empty() {
                 issues.missing.get_or_insert_with(|| {
                     format!("{} subset index {code} has no Unicode mapping", font.key)

@@ -1378,3 +1378,131 @@ fn type3_source_zero_uses_a_named_code() {
     );
     assert!(issues.is_empty(), "{issues:?}");
 }
+
+fn cluster_pdf(
+    data: std::sync::Arc<Vec<u8>>,
+    verifier: impl Verifier,
+    ids: [u16; 2],
+    source: &str,
+    later: Option<&str>,
+) -> (Vec<u8>, Vec<Diagnostic>) {
+    use yuba::{Glyph, Role, Tag};
+    let targets = Targets {
+        archive: Some(PdfA::A2u),
+        ua1: true,
+    };
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier).unwrap();
+    let font = doc.register_font(data, 0, &[]).unwrap();
+    let root = doc.tag(None, Tag::new(Role::Document)).unwrap();
+    let para = doc.tag(Some(&root), Tag::new(Role::P)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    page.begin_tag(&para).unwrap();
+    let first = Glyph {
+        id: ids[0],
+        text: source,
+        x: 10.,
+        y: 40.,
+    };
+    let second = Glyph {
+        id: ids[1],
+        text: "",
+        x: 22.,
+        y: 40.,
+    };
+    page.draw_clustered_glyphs(font, 12., [(0, first), (0, second)])
+        .unwrap();
+    page.end_mark().unwrap();
+    page.finish().unwrap();
+    if let Some(text) = later {
+        let mut page = doc.start_page(100., 100.).unwrap();
+        page.begin_tag(&para).unwrap();
+        page.draw_glyphs(font, 12., &[Glyph { text, ..first }])
+            .unwrap();
+        page.end_mark().unwrap();
+        page.finish().unwrap();
+    }
+    doc.finish_checked(
+        &Metadata {
+            title: Some("Clusters"),
+            language: Some("ja"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn cluster_mappings_follow_the_face_and_yield_to_explicit_text() {
+    // Format 6 maps A and C to the same glyph, and B to a different one.
+    let cmap = test_font::words(&[0, 1, 3, 1, 0, 12, 6, 16, 0, 65, 3, 1, 2, 1]);
+    let data = test_font::fixture(vec![(b"cmap", cmap)]);
+    let run = |source, later| cluster_pdf(data.clone(), Accept(io::sink()), [2, 1], source, later);
+    for (later, mapping) in [(None, "<0001> <0042>"), (Some("xy"), "<0001> <00780079>")] {
+        let (pdf, issues) = run("AB", later);
+        assert!(issues.is_empty(), "{issues:?}");
+        let raw = String::from_utf8_lossy(&pdf);
+        assert!(raw.contains(mapping));
+        assert!(raw.contains("<0002> <0041>"));
+        assert_eq!(raw.matches("/ActualText").count(), 1);
+    }
+    for source in ["ABC", "B"] {
+        let (_, issues) = run(source, None);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|d| d.rule == "yuba.missing-unicode")
+                .count(),
+            2,
+            "{issues:?}"
+        );
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF, a Japanese font and pdftotext"]
+fn cluster_only_japanese_has_per_code_mappings_and_one_logical_copy() {
+    use std::process::{Command, Stdio};
+    let data = std::sync::Arc::new(
+        std::fs::read(
+            std::env::var_os("YUBA_TEST_FONT")
+                .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )
+        .unwrap(),
+    );
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let ids = ['本', '日'].map(|c| face.glyph_index(c).unwrap().0);
+    let verifier =
+        VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+    let (pdf, issues) = cluster_pdf(data, verifier, ids, "日本", None);
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut child = Command::new("pdftotext")
+        .args(["-raw", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&pdf).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "日本");
+}
+
+#[test]
+fn cluster_preserves_a_supplementary_variation_selector() {
+    // Format 6 maps A and B to glyphs 1 and 2. Format 14 maps A + VS17 to 3.
+    let mut cmap = test_font::words(&[
+        0, 2, 0, 5, 0, 34, 3, 1, 0, 20, 6, 14, 0, 65, 2, 1, 2, 14, 0, 30, 0, 1,
+    ]);
+    cmap.extend([
+        0x0e, 1, 0, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 1, 0, 0, 65, 0, 3,
+    ]);
+    let data = test_font::fixture(vec![(b"cmap", cmap)]);
+    let (pdf, issues) = cluster_pdf(data, Accept(io::sink()), [3, 2], "A\u{e0100}B", None);
+    assert!(issues.is_empty(), "{issues:?}");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("<0001> <0041DB40DD00>"));
+    assert!(raw.contains("<0002> <0042>"));
+}

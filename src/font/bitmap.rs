@@ -123,7 +123,7 @@ impl<W: Write> Document<W> {
 
 pub(super) fn embed(
     banks: Vec<Bank>,
-    text: BTreeMap<u16, String>,
+    text: BTreeMap<u16, Mapping>,
     w: &mut Writer<impl Write>,
 ) -> Result<()> {
     for (
@@ -148,9 +148,9 @@ pub(super) fn embed(
         for i in 1..=entries.len() {
             names.push(format!("G{i}"));
             if let Some(t) = text.get(&((slot * CAPACITY + i - 1) as u16))
-                && !t.is_empty()
+                && !t.value.is_empty()
             {
-                cmap.pair_with_multiple(i as u8, t.chars());
+                cmap.pair_with_multiple(i as u8, t.value.chars());
             }
         }
         w.object(unicode, |c| {

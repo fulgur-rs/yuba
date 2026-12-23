@@ -1,5 +1,7 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
 mod bitmap;
+mod cluster;
+use cluster::{Cluster, Mapping};
 mod color;
 mod outline;
 mod sbix;
@@ -348,7 +350,7 @@ pub(crate) struct Font {
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
     pub(crate) used_notdef: bool,
-    pub(crate) text: BTreeMap<u16, String>,
+    pub(crate) text: BTreeMap<u16, Mapping>,
 }
 // The font arena owns the buffers and coordinates. Index only slots so
 // neither rehashing nor collisions require duplicating those resources.
@@ -600,7 +602,10 @@ impl<W: Write> Page<'_, W> {
     /// Draw a shaped run in visual order. Each pair contains a cluster key
     /// (usually the source byte offset) and an absolute glyph position.
     /// Adjacent glyphs with equal keys share the first glyph's text, emitted
-    /// once as ActualText. Their individual CIDs keep any existing mappings.
+    /// once as ActualText. For individual CIDs, a unique match between the
+    /// cluster text and the font's Unicode cmap supplies a fallback mapping.
+    /// Explicit single-glyph mappings take precedence, even on later pages.
+    /// Unresolved codes remain unmapped and can fail conformance checks.
     /// A single glyph, including a ligature, uses its ordinary ToUnicode map.
     pub fn draw_clustered_glyphs<'t>(
         &mut self,
@@ -737,6 +742,7 @@ impl<W: Write> Page<'_, W> {
         }
         let count = font.count;
         let mut in_cluster = false;
+        let mut cluster = Cluster::default();
         let mut pending = GlyphString::new(size);
         while let Some((key, g)) = first.take().or_else(|| glyphs.next()) {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
@@ -772,19 +778,15 @@ impl<W: Write> Page<'_, W> {
             if g.id == 0 && !bitmap {
                 font.used_notdef = true;
             }
-            // A single glyph can stand for several Unicode sequences. Keep
-            // the first ToUnicode mapping stable for pages already emitted.
-            let alternate = if !in_cluster && !continues && !g.text.is_empty() {
-                let mapping = font.text.entry(cid).or_default();
-                if mapping.is_empty() {
-                    *mapping = g.text.into();
-                    false
-                } else {
-                    mapping != g.text && actual_text.is_none()
+            let alternate = if in_cluster || continues {
+                if !in_cluster {
+                    cluster.start(g.text);
                 }
+                cluster.record(font, cid, g.id);
+                false
+            } else if !g.text.is_empty() {
+                font.text.entry(cid).or_default().set_explicit(g.text) && actual_text.is_none()
             } else {
-                // Track only codes actually shown. A later page may supply
-                // the mapping before finish_checked builds the CMap.
                 if checked {
                     font.text.entry(cid).or_default();
                 }
@@ -1011,8 +1013,8 @@ impl Font {
             },
         );
         for (id, text) in self.text {
-            if !text.is_empty() {
-                cmap.pair_with_multiple(id, text.chars());
+            if !text.value.is_empty() {
+                cmap.pair_with_multiple(id, text.value.chars());
             }
         }
         w.object(unicode, |c| {

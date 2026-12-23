@@ -237,7 +237,7 @@ impl<W: Write> Page<'_, W> {
     }
 }
 
-// Share the image and CharProc. Its resource name must match the one
+// Visible aliases share the image and CharProc. Its resource name must match the one
 // referenced by the original CharProc, even in this single-code font.
 pub(super) fn alias(
     banks: &[Bank],
@@ -245,10 +245,23 @@ pub(super) fn alias(
     w: &mut Writer<impl Write>,
     id: Ref,
     unicode: Ref,
+    hidden: bool,
 ) -> Result<u8> {
     let index = usize::from(cid);
     let code = (index % CAPACITY + 1) as u8;
     let entry = &banks[index / CAPACITY].entries[index % CAPACITY];
+    let (proc, image) = if hidden {
+        let mut program = pdf_writer::Content::new();
+        program.start_color_glyph(entry.width);
+        let bytes = w.finish_content(program)?;
+        let proc = w.reserve()?;
+        w.object(proc, |c| {
+            c.stream(proc, &bytes);
+        })?;
+        (proc, None)
+    } else {
+        (entry.proc, entry.image)
+    };
     let key = format!("G{code}");
     let name = Name(key.as_bytes());
     w.object(id, |c| {
@@ -261,9 +274,9 @@ pub(super) fn alias(
             .widths([entry.width])
             .to_unicode(unicode);
         f.encoding_custom().differences().consecutive(code, [name]);
-        f.char_procs().pair(name, entry.proc);
+        f.char_procs().pair(name, proc);
         let mut resources = f.resources();
-        if let Some(image) = entry.image {
+        if let Some(image) = image {
             resources.x_objects().pair(name, image);
         }
     })?;

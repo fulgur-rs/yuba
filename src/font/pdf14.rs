@@ -2,10 +2,28 @@
 //! directly to character codes and share the embedded glyph program.
 use super::*;
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    Horizontal,
+    Vertical,
+    InvisibleBitmap,
+}
+impl Kind {
+    pub fn new(vertical: bool, invisible_bitmap: bool) -> Self {
+        if invisible_bitmap {
+            Self::InvisibleBitmap
+        } else if vertical {
+            Self::Vertical
+        } else {
+            Self::Horizontal
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Aliases {
-    // Retain at most the latest alternative per code and writing mode.
-    latest: BTreeMap<(u16, bool), (Box<str>, Ref)>,
+    // Retain at most the latest alternative per code and font kind.
+    latest: BTreeMap<(u16, Kind), (Box<str>, Ref)>,
     pub(super) descendant: Option<(Ref, String)>,
 }
 
@@ -15,11 +33,12 @@ impl Font {
         w: &mut Writer<impl Write>,
         cid: u16,
         text: &str,
-        vertical: bool,
+        kind: Kind,
         compress: bool,
     ) -> Result<Ref> {
+        let vertical = kind == Kind::Vertical;
         let aliases = self.aliases.get_or_insert_with(Default::default);
-        if let Some((existing, id)) = aliases.latest.get(&(cid, vertical))
+        if let Some((existing, id)) = aliases.latest.get(&(cid, kind))
             && &**existing == text
         {
             return Ok(*id);
@@ -61,14 +80,15 @@ impl Font {
                 map.finish()
             }
             Encoding::Bitmap { banks, .. } => {
-                let code = bitmap::alias(banks, cid, w, id, unicode)?;
+                let code =
+                    bitmap::alias(banks, cid, w, id, unicode, kind == Kind::InvisibleBitmap)?;
                 let mut map = UnicodeCmap::<u8>::new(Name(b"Yuba-Bitmap"), info);
                 map.pair_with_multiple(code, text.chars());
                 map.finish()
             }
         };
         write_font_stream(w, unicode, &bytes, compress, |_| {})?;
-        aliases.latest.insert((cid, vertical), (text.into(), id));
+        aliases.latest.insert((cid, kind), (text.into(), id));
         Ok(id)
     }
 }
@@ -94,4 +114,41 @@ pub(super) fn part<'a>(rest: &mut &'a str, more: bool) -> Result<&'a str> {
     let (part, tail) = rest.split_at(split);
     *rest = tail;
     Ok(part)
+}
+
+#[test]
+fn bitmap_aliases_keep_width_only_programs_separate()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    mod fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/test_font.rs"
+        ));
+    }
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+    let id = doc.register_font(fixture::cbdt_fixture(1, false)?, 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(
+        id,
+        20.,
+        &[Glyph {
+            id: 1,
+            x: 10.,
+            y: 20.,
+            text: "a",
+        }],
+    )?;
+    p.finish()?;
+    let mut alternate =
+        |hidden| doc.fonts[id.slot].alias(&mut doc.writer, 0, "b", Kind::new(false, hidden), false);
+    let visible = alternate(false)?;
+    let hidden = alternate(true)?;
+    assert_ne!(visible, hidden);
+    assert_eq!(visible, alternate(false)?);
+    assert_eq!(hidden, alternate(true)?);
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches(" d0").count(), 2);
+    assert_eq!(pdf.matches("/G1 Do").count(), 1);
+    Ok(())
 }

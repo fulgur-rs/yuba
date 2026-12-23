@@ -1034,7 +1034,7 @@ impl<W: Write> Page<'_, W> {
                         &mut self.doc.writer,
                         cid,
                         text,
-                        vertical,
+                        pdf14::Kind::new(vertical, bitmap && matches!(mode, GlyphPaint::Invisible)),
                         self.doc.compress_fonts,
                     )
                     .inspect_err(|_| self.doc.writer.invalidate())?,

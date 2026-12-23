@@ -315,6 +315,20 @@ impl<W: Write> Document<W> {
     }
 }
 impl<W: Write> Page<'_, W> {
+    /// Register during drawing, sharing the document cache even across page flushes.
+    /// See [Document::register_pixels_with_options].
+    pub fn register_pixels_with_options(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: &[u8],
+        options: ImageOptions,
+    ) -> Result<ImageId> {
+        self.doc
+            .register_pixels_with_options(width, height, format, data, options)
+    }
+
     /// Draw a registered image in a rectangle in the current PDF coordinate system.
     pub fn draw_image(&mut self, image: ImageId, bounds: PageBox) -> Result<()> {
         let id = *self

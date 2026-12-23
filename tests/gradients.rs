@@ -611,3 +611,60 @@ fn decreasing_radius_keeps_parameter_direction_and_root_order()
     }
     Ok(())
 }
+
+#[test]
+fn resources_can_be_registered_after_page_flush() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{GradientSpread, ImageOptions, PageBox, PixelFormat};
+    let mut doc = Document::new(Vec::new())?;
+    let bounds = Rect::from_xywh(0., 0., 100., 100.).unwrap();
+    let path = PathBuilder::from_rect(bounds);
+    let axis = Gradient::Linear([0., 0., 25., 0.]);
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let mut page = doc.start_page(100., 100.)?;
+    let basic = page.register_gradient(axis, &stops)?;
+    page.fill_gradient(basic, &path, FillRule::NonZero)?;
+    page.flush_content()?;
+    assert!(page.register_gradient(axis, &[]).is_err());
+    let spread =
+        page.register_gradient_with_spread(axis, &stops, GradientSpread::Reflect, bounds)?;
+    let repeat = page.register_repeating_gradient(axis, 0.1..0.4, &stops)?;
+    page.fill_gradient(spread, &path, FillRule::NonZero)?;
+    page.fill_gradient(repeat, &path, FillRule::NonZero)?;
+    let options = ImageOptions {
+        interpolate: true,
+        ..Default::default()
+    };
+    let samples = [20, 40, 50, 128];
+    assert!(
+        page.register_pixels_with_options(2, 1, PixelFormat::Rgba, &samples, options)
+            .is_err()
+    );
+    let id = page.register_pixels_with_options(1, 1, PixelFormat::Rgba, &samples, options)?;
+    page.draw_image(id, PageBox::new(0., 0., 25., 25.))?;
+    page.finish()?;
+    let n = doc.stats().objects;
+    assert_eq!(basic, doc.register_gradient(axis, &stops)?);
+    assert_eq!(
+        spread,
+        doc.register_gradient_with_spread(axis, &stops, GradientSpread::Reflect, bounds)?
+    );
+    assert_eq!(
+        repeat,
+        doc.register_repeating_gradient(axis, 0.1..0.4, &stops)?
+    );
+    assert_eq!(
+        id,
+        doc.register_pixels_with_interpolation(1, 1, PixelFormat::Rgba, &samples, true)?
+    );
+    assert_eq!(n, doc.stats().objects);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}

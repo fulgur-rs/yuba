@@ -229,6 +229,40 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Register during drawing, sharing the document cache even across page flushes.
+    /// See [Document::register_gradient].
+    pub fn register_gradient(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        self.doc.register_gradient(shape, stops)
+    }
+
+    /// Register during drawing, sharing the document cache even across page flushes.
+    /// See [Document::register_gradient_with_spread].
+    pub fn register_gradient_with_spread(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        self.doc
+            .register_gradient_with_spread(shape, stops, spread, bounds)
+    }
+
+    /// Register during drawing, sharing the document cache even across page flushes.
+    /// See [Document::register_repeating_gradient].
+    pub fn register_repeating_gradient(
+        &mut self,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        self.doc.register_repeating_gradient(shape, interval, stops)
+    }
+
     /// Clip a shading to a path without changing the surrounding graphics state.
     pub fn fill_gradient(
         &mut self,

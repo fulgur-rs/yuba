@@ -119,7 +119,7 @@ PDF 1.x で欧文を描く場合は `page.draw_standard_text(yuba::StandardFont:
 
 ## グラデーション
 
-`Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定します。両端を除いて同じ位置に複数の色を指定すると、その位置で最初の色から最後の色に切り替わります。色はすべての色を同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。
+`Document::register_gradient` に `Gradient::Linear([x0, y0, x1, y1])` または `Gradient::Radial([x0, y0, r0, x1, y1, r1])` と色の配列を渡します。配列は位置と色の組で、位置は 0 から 1 まで昇順に指定します。両端を除いて同じ位置に複数の色を指定すると、その位置で最初の色から最後の色に切り替わります。色はすべての色を同じ色空間にそろえます。両端の外には端点の色が続きます。`Page::fill_gradient` は現在の PDF 座標系で指定したパス内を塗ります。同一の定義を複数ページで共有できます。描画中は、本文の一部を送信した後でも `Page::register_gradient`、`Page::register_gradient_with_spread`、`Page::register_repeating_gradient` で同じ文書に登録できます。
 
 線形・放射グラデーションを繰り返すには `Document::register_gradient_with_spread(shape, stops, spread, bounds)` を使います。`GradientSpread::Repeat` は同じ向きに繰り返し、`Reflect` は 1 周期ごとに向きを反転します。`bounds` には線幅を含む描画範囲をグラデーションの座標系で指定します。放射の場合、始円と終円の半径はどちらも負にならないようにします。半径が等しい場合は中心をずらし、正の半径を指定します。円が通過する帯の中で、後から通る円の色を使います。焦点は終円の内側、円周上、外側に置けます。始円と終円が内接する場合は、円が通過する半平面だけを塗ります。PDF の計算関数で各周期の色を求めるため、繰り返し回数分の色定義を保持しません。
 
@@ -178,7 +178,7 @@ fn composite(doc: &mut yuba::Document<impl std::io::Write>) -> std::io::Result<(
 
 ## 画像
 
-`Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
+`Document::register_pixels` は上の行から順に並べた 8 ビットの Gray、GrayAlpha、RGB、RGBA、CMYK を借用します。アルファは乗算前の値を使います。描画中に初めて必要になった画素は `page.register_pixels_with_options(width, height, format, data, options)?` で登録できます。登録後は原本を解放でき、同一文書内で `ImageId` を使い回せます。`Page::draw_image` の矩形は PDF 座標です。[透過画像を 3 ページに描画する例](examples/pixels.rs) を参照してください。
 
 画像の色とアルファは 4,096 画素ずつ分離します。圧縮結果と出力用オブジェクトのバッファは一時的にメモリ上に置きます。`register_pixels_with_interpolation` は拡大時の補間指定を画像本体と透過マスクの両方に適用します。画像の寸法・形式・画素値・補間指定が同じなら再登録時に同じ参照を返します。`doc.stats().images` は補助マスクを除く登録画像数です。
 

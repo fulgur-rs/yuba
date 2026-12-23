@@ -434,14 +434,17 @@ fn adobe_four_channel_jpeg_keeps_dct_and_inverts_all_inks() -> Result<(), Box<dy
 }
 
 #[cfg(feature = "verapdf")]
-fn reference_rgb(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn reference_rgb<const N: usize>(
+    path: &str,
+    samples: &[[u8; N]],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
     // Compute the reference from the original inks and ICC file, outside
     // PDF. Match the renderers' relative colorimetric intent and black
-    // point compensation. transicc reads percentages and emits RGB8.
+    // point compensation. transicc reads CMYK percentages or RGB/gray bytes and emits RGB8.
     let mut child = Command::new("transicc")
         .args(["-n", "-e", "-t1", "-b", "-o*sRGB"])
         .arg(format!("-i{path}"))
@@ -454,8 +457,14 @@ fn reference_rgb(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std
     let output = std::thread::scope(|scope| -> std::io::Result<_> {
         let feed = scope.spawn(move || -> std::io::Result<()> {
             for sample in samples {
-                let [c, m, y, k] = sample.map(|v| f64::from(v) * 100. / 255.);
-                writeln!(input, "{c} {m} {y} {k}")?;
+                for &channel in sample {
+                    if N == 4 {
+                        write!(input, "{} ", f64::from(channel) * 100. / 255.)?;
+                    } else {
+                        write!(input, "{channel} ")?;
+                    }
+                }
+                writeln!(input)?;
             }
             Ok(())
         });
@@ -476,11 +485,22 @@ fn reference_rgb(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std
 // PDF output to the same raw inks passed directly to PostScript colorimage,
 // with the input profile supplied externally instead of embedded by Yuba.
 #[cfg(feature = "verapdf")]
-fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn gs_grid<const N: usize>(
+    path: &str,
+    samples: &[[u8; N]],
+    width: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
+    let (space, paint) = match N {
+        1 => ("Gray", "setgray"),
+        3 => ("RGB", "setrgbcolor"),
+        4 => ("CMYK", "setcmykcolor"),
+        _ => unreachable!(),
+    };
+    let height = samples.len() / width;
     let mut child = Command::new("gs")
         .args([
             "-q",
@@ -489,9 +509,9 @@ fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::erro
             "-dNOPAUSE",
             "-sDEVICE=ppmraw",
             "-r72",
-            "-g25x50",
         ])
-        .arg(format!("-sDefaultCMYKProfile={path}"))
+        .arg(format!("-g{width}x{}", 2 * height))
+        .arg(format!("-sDefault{space}Profile={path}"))
         .args(["-sOutputFile=-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -499,24 +519,110 @@ fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::erro
     let input = child.stdin.as_mut().unwrap();
     writeln!(
         input,
-        "25 25 8 [1 0 0 -1 0 50] {{currentfile 100 string readstring pop}} false 4 colorimage"
+        "{width} {height} 8 [1 0 0 -1 0 {}] {{currentfile {} string readstring pop}} false {N} colorimage",
+        2 * height,
+        N * width
     )?;
     input.write_all(samples.as_flattened())?;
     // Ghostscript uses a different transform for vector paint. Supply
     // the same inks as PostScript paths in the lower half of the reference.
     for (i, sample) in samples.iter().enumerate() {
-        let [c, m, y, k] = sample.map(|v| f32::from(v) / 255.);
+        for &channel in sample {
+            write!(input, "{} ", f32::from(channel) / 255.)?;
+        }
         writeln!(
             input,
-            "{c} {m} {y} {k} setcmykcolor {} {} 1 1 rectfill",
-            i % 25,
-            24 - i / 25
+            "{paint} {} {} 1 1 rectfill",
+            i % width,
+            height - 1 - i / width
         )?;
     }
     writeln!(input, "showpage")?;
     let output = child.wait_with_output()?;
     assert!(output.status.success() && output.stdout.starts_with(b"P6"));
     Ok(output.stdout[output.stdout.len() - 6 * samples.len()..].to_vec())
+}
+
+#[cfg(feature = "verapdf")]
+fn check_grid<const N: usize>(
+    names: [&str; 2],
+    columns: usize,
+    format: PixelFormat,
+    samples: &[[u8; N]],
+    color: impl Fn([u8; N]) -> yuba::paint::Color,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut rows = Vec::new();
+    assert!(samples.len().is_multiple_of(columns));
+    let width = columns * 8;
+    let height = samples.len() / columns * 8;
+    for name in names {
+        let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
+        let expected = reference_rgb(&path, samples)?;
+        let gs = gs_grid(&path, samples, columns)?;
+        let profile = doc.register_icc_profile(&std::fs::read(path)?)?;
+        let id = doc.register_pixels_with_options(
+            columns as u32,
+            (height / 8) as u32,
+            format,
+            samples.as_flattened(),
+            yuba::ImageOptions {
+                profile: Some(profile),
+                ..Default::default()
+            },
+        )?;
+        rows.push((profile, id, expected, gs));
+    }
+    assert_ne!(rows[0].2, rows[1].2);
+    assert_ne!(rows[0].3, rows[1].3);
+    let mut page = doc.start_page((width * 2) as f32, (2 * height) as f32)?;
+    for (index, (profile, id, _, _)) in rows.iter().enumerate() {
+        let x = index as f32 * width as f32;
+        page.draw_image(
+            *id,
+            PageBox::new(x, height as f32, x + width as f32, (height * 2) as f32),
+        )?;
+        for (i, sample) in samples.iter().enumerate() {
+            let left = x + (i % columns) as f32 * 8.;
+            let bottom = (height - (i / columns + 1) * 8) as f32;
+            page.set_fill_icc(*profile, color(*sample))?;
+            page.content().rect(left, bottom, 4., 8.).fill_nonzero();
+            page.set_stroke_icc(*profile, color(*sample))?;
+            page.content()
+                .set_line_width(4.)
+                .move_to(left + 6., bottom)
+                .line_to(left + 6., bottom + 8.)
+                .stroke();
+        }
+    }
+    page.finish()?;
+    common::check_first_page(doc.finish()?, width * 2, height * 2, 1, |cmd, px| {
+        for (index, (_, _, expected, gs)) in rows.iter().enumerate() {
+            for (i, sample) in samples.iter().enumerate() {
+                let x = index * width + (i % columns) * 8;
+                let y = (i / columns) * 8 + 4;
+                for (kind, col, row) in [
+                    ("image", x + 4, y),
+                    ("fill", x + 2, y + height),
+                    ("stroke", x + 6, y + height),
+                ] {
+                    let pos = 3 * (row * width * 2 + col);
+                    let actual = &px[pos..pos + 3];
+                    let offset = if row >= height { expected.len() } else { 0 };
+                    let target = if cmd == "gs" {
+                        &gs[offset + 3 * i..offset + 3 * i + 3]
+                    } else {
+                        &expected[3 * i..3 * i + 3]
+                    };
+                    assert_eq!(
+                        actual, target,
+                        "{cmd} {kind} {} {:?}: {actual:?} vs {target:?}",
+                        names[index], sample
+                    );
+                }
+            }
+        }
+    })
 }
 
 #[cfg(feature = "verapdf")]
@@ -528,75 +634,35 @@ fn mixed_ink_grid_tracks_profile_changes() -> Result<(), Box<dyn std::error::Err
     let samples: Vec<_> = (0..625)
         .map(|i| [i / 125, i / 25 % 5, i / 5 % 5, i % 5].map(|n| levels[n]))
         .collect();
-    let mut doc = Document::new(Vec::new())?;
-    let mut expected = Vec::new();
-    let mut images = Vec::new();
-    for name in ["default_cmyk", "ps_cmyk"] {
-        let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
-        let rgb = reference_rgb(&path, &samples)?;
-        let gs = gs_grid(&path, &samples)?;
-        expected.push((rgb, gs));
-        let profile = doc.register_icc_profile(&std::fs::read(path)?)?;
-        images.push((
-            profile,
-            doc.register_pixels_with_options(
-                25,
-                25,
-                PixelFormat::Cmyk,
-                samples.as_flattened(),
-                yuba::ImageOptions {
-                    profile: Some(profile),
-                    ..Default::default()
-                },
-            )?,
-        ));
-    }
-    assert_ne!(expected[0].0, expected[1].0);
-    assert_ne!(expected[0].1, expected[1].1);
-    let mut page = doc.start_page(400., 400.)?;
-    for (index, (profile, id)) in images.into_iter().enumerate() {
-        let x = index as f32 * 200.;
-        page.draw_image(id, PageBox::new(x, 200., x + 200., 400.))?;
-        for (i, &[c, m, y, k]) in samples.iter().enumerate() {
-            let left = x + (i % 25) as f32 * 8.;
-            let bottom = 192. - (i / 25) as f32 * 8.;
-            let color = yuba::paint::Color::Cmyk(c, m, y, k);
-            page.set_fill_icc(profile, color)?;
-            page.content().rect(left, bottom, 4., 8.).fill_nonzero();
-            page.set_stroke_icc(profile, color)?;
-            page.content()
-                .set_line_width(4.)
-                .move_to(left + 6., bottom)
-                .line_to(left + 6., bottom + 8.)
-                .stroke();
-        }
-    }
-    page.finish()?;
-    common::check_first_page(doc.finish()?, 400, 400, 1, |cmd, px| {
-        for (idx, (rgb, gs)) in expected.iter().enumerate() {
-            let (reference, vector) = if cmd == "gs" {
-                gs.split_at(rgb.len())
-            } else {
-                (rgb.as_slice(), rgb.as_slice())
-            };
-            for (i, target) in reference.as_chunks::<3>().0.iter().enumerate() {
-                let offset = 3 * ((8 * (i / 25) + 4) * 400 + 200 * idx + 8 * (i % 25) + 4);
-                let actual = &px[offset..offset + 3];
-                assert_eq!(actual, target, "{cmd} {:?} profile {idx}", samples[i]);
-                for (kind, pos) in [
-                    ("fill", offset + 3 * (400 * 200 - 2)),
-                    ("stroke", offset + 3 * (400 * 200 + 2)),
-                ] {
-                    assert_eq!(
-                        &px[pos..pos + 3],
-                        &vector[3 * i..3 * i + 3],
-                        "{cmd} {kind} {:?} profile {idx}",
-                        samples[i]
-                    );
-                }
-            }
-        }
-    })
+    check_grid(
+        ["default_cmyk", "ps_cmyk"],
+        25,
+        PixelFormat::Cmyk,
+        &samples,
+        |[c, m, y, k]| yuba::paint::Color::Cmyk(c, m, y, k),
+    )
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires transicc, Ghostscript ICC profiles, Poppler and Ghostscript"]
+fn rgb_and_gray_profile_changes() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::paint::Color;
+    let levels = [0, 36, 73, 109, 146, 182, 219, 255];
+    let rgb: Vec<_> = (0..512)
+        .map(|i| [i / 64, i / 8 % 8, i % 8].map(|n| levels[n]))
+        .collect();
+    check_grid(["srgb", "a98"], 16, PixelFormat::Rgb, &rgb, |[r, g, b]| {
+        Color::Rgb(r, g, b)
+    })?;
+    let gray: Vec<_> = (0..=255).map(|g| [g]).collect();
+    check_grid(
+        ["default_gray", "ps_gray"],
+        16,
+        PixelFormat::Gray,
+        &gray,
+        |[g]| Color::Gray(g),
+    )
 }
 
 #[cfg(feature = "verapdf")]

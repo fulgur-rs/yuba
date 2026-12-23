@@ -55,6 +55,30 @@ impl<W: Write> Page<'_, W> {
         if text.is_empty() {
             return Ok(origin);
         }
+        let run = ShapedRun::new(registered, size, origin, text, options)?;
+        self.draw_clustered_glyphs(font, size, run.glyphs(origin, text))?;
+        Ok(run.end)
+    }
+}
+
+/// Validated positioning shared by direct drawing and field appearances.
+/// Cluster offsets refer to the original UTF-8 string.
+#[derive(Debug)]
+pub(crate) struct ShapedRun {
+    shaped: rustybuzz::GlyphBuffer,
+    scale: f64,
+    reverse: bool,
+    end: [f32; 2],
+}
+
+impl ShapedRun {
+    pub(crate) fn new(
+        registered: &crate::font::Font,
+        size: f32,
+        origin: [f32; 2],
+        text: &str,
+        options: TextOptions<'_>,
+    ) -> Result<Self> {
         u32::try_from(text.len()).map_err(|_| invalid("text exceeds shaping cluster range"))?;
         let face = registered.shaping_face()?;
         let scale = f64::from(size) / f64::from(face.units_per_em());
@@ -98,35 +122,53 @@ impl<W: Write> Page<'_, W> {
         if !end.iter().all(|v| v.is_finite()) {
             return Err(invalid("text advance overflow"));
         }
+        Ok(Self {
+            shaped,
+            scale,
+            reverse,
+            end,
+        })
+    }
+    pub(crate) fn glyphs<'a>(
+        &'a self,
+        origin: [f32; 2],
+        text: &'a str,
+    ) -> impl Iterator<Item = (usize, Glyph<'a>)> + 'a {
+        let infos = self.shaped.glyph_infos();
+        let positions = self.shaped.glyph_positions();
+        let scale = self.scale;
+        let reverse = self.reverse;
         // Find the logical end only on the first glyph of each cluster.
         // The forward scans are disjoint, even for long combining sequences.
         let mut pen = origin.map(f64::from);
-        let glyphs = infos.iter().zip(positions).enumerate().map(|(i, (g, p))| {
-            let prev = i.checked_sub(1).map(|j| infos[j].cluster);
-            let source = if prev == Some(g.cluster) {
-                ""
-            } else {
-                let limit = if reverse {
-                    prev
+        infos
+            .iter()
+            .zip(positions)
+            .enumerate()
+            .map(move |(i, (g, p))| {
+                let prev = i.checked_sub(1).map(|j| infos[j].cluster);
+                let source = if prev == Some(g.cluster) {
+                    ""
                 } else {
-                    infos[i + 1..]
-                        .iter()
-                        .find(|n| n.cluster != g.cluster)
-                        .map(|n| n.cluster)
+                    let limit = if reverse {
+                        prev
+                    } else {
+                        infos[i + 1..]
+                            .iter()
+                            .find(|n| n.cluster != g.cluster)
+                            .map(|n| n.cluster)
+                    };
+                    &text[g.cluster as usize..limit.map_or(text.len(), |n| n as usize)]
                 };
-                &text[g.cluster as usize..limit.map_or(text.len(), |n| n as usize)]
-            };
-            let glyph = Glyph {
-                id: g.glyph_id as u16,
-                x: (pen[0] + f64::from(p.x_offset) * scale) as f32,
-                y: (pen[1] + f64::from(p.y_offset) * scale) as f32,
-                text: source,
-            };
-            pen[0] += f64::from(p.x_advance) * scale;
-            pen[1] += f64::from(p.y_advance) * scale;
-            (g.cluster as usize, glyph)
-        });
-        self.draw_clustered_glyphs(font, size, glyphs)?;
-        Ok(end)
+                let glyph = Glyph {
+                    id: g.glyph_id as u16,
+                    x: (pen[0] + f64::from(p.x_offset) * scale) as f32,
+                    y: (pen[1] + f64::from(p.y_offset) * scale) as f32,
+                    text: source,
+                };
+                pen[0] += f64::from(p.x_advance) * scale;
+                pen[1] += f64::from(p.y_advance) * scale;
+                (g.cluster as usize, glyph)
+            })
     }
 }

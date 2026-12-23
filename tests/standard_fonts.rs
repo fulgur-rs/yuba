@@ -12,6 +12,7 @@ fn shared_once_across_pages_and_local_to_each_resource_dictionary()
         doc.flush()?;
         assert_eq!(doc.stats().pages, i as u32 + 1);
     }
+    assert_eq!(doc.stats().standard_fonts, 14);
     let bytes = doc.finish()?;
     let text = String::from_utf8_lossy(&bytes);
     assert_eq!(text.matches("/Subtype /Type1").count(), 14);
@@ -47,7 +48,7 @@ fn invalid_runs_do_not_write_partial_text() -> std::io::Result<()> {
     use StandardFont::*;
     let mut doc = Document::new(Vec::new())?;
     let mut page = doc.start_page(100., 100.)?;
-    for text in ["abc水", "a\nb", "\u{80}"] {
+    for text in ["abc水", "a\nb", "\u{80}", "A\u{a0}B", "A\u{ad}B"] {
         assert!(
             page.draw_standard_text(TimesRoman, 9., [0., 0.], text)
                 .is_err()

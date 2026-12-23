@@ -617,6 +617,9 @@ impl Font {
 
 #[cfg(feature = "text")]
 impl Font {
+    pub(crate) fn bitmap_only(&self) -> bool {
+        self.bitmap.is_some()
+    }
     pub(crate) fn shaping_face(&self) -> Result<rustybuzz::Face<'_>> {
         let mut face = rustybuzz::Face::from_slice(self.data.as_ref().as_ref(), self.index)
             .ok_or_else(|| invalid("cannot shape this face"))?;

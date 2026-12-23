@@ -26,7 +26,7 @@ pub use tagging::{
     TableHeaderScope, Tag, TagId,
 };
 mod forms;
-pub use forms::{Checkbox, FieldGroup};
+pub use forms::{Checkbox, FieldFont, FieldGroup, TextField};
 mod metadata;
 pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
 mod page;
@@ -71,7 +71,14 @@ pub struct DocumentStats {
     pub bytes_written: u64,
     pub pending_bytes: usize,
     pub index_bytes: usize,
+    /// Registered embedded fonts, including faces not yet used.
     pub fonts: usize,
+    /// Distinct viewer-supplied standard fonts used so far.
+    pub standard_fonts: usize,
+    /// AcroForm fields, including nonterminal groups.
+    pub form_fields: usize,
+    /// Widget references kept for deferred field child arrays.
+    pub widgets: usize,
     /// Distinct registered images, excluding auxiliary masks.
     pub images: usize,
     /// Distinct glyphs per registered face, excluding the implicit .notdef.
@@ -213,6 +220,9 @@ impl<W: Write> Document<W> {
             pending_bytes: self.pending_bytes(),
             index_bytes: self.index_bytes(),
             fonts: self.fonts.len(),
+            standard_fonts: self.standard_fonts.len(),
+            form_fields: self.fields.as_deref().map_or(0, forms::Fields::len),
+            widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
             images: self.images.len(),
             pending_tag_pages: self
                 .tags
@@ -261,8 +271,8 @@ impl<W: Write> Document<W> {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
             files.write(&mut catalog, dests);
-            if let Some(roots) = fields {
-                catalog.form().fields(roots);
+            if let Some(fields) = fields {
+                fields.write(&mut catalog);
             }
             if let Some(id) = outline {
                 catalog.outlines(id);

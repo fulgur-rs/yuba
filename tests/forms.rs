@@ -17,6 +17,9 @@ fn repeated_widgets_share_a_field_and_appearances() -> Result<(), Box<dyn std::e
         doc.flush()?;
         assert!(doc.stats().bytes_written > 0);
     }
+    let stats = doc.stats();
+    assert_eq!(stats.form_fields, 3);
+    assert_eq!(stats.widgets, 4);
     let bytes = doc.finish()?;
     let text = String::from_utf8_lossy(&bytes);
     assert_eq!(text.matches("/Subtype /Widget").count(), 4);
@@ -154,4 +157,216 @@ fn checkbox_pixels() -> Result<(), Box<dyn std::error::Error>> {
         ],
         24,
     )
+}
+
+#[test]
+fn editable_text_uses_shared_default_resources_and_clipped_appearance()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldFont, StandardFont};
+    let mut doc = Document::new(Vec::new())?;
+    let face = FieldFont::Standard(StandardFont::Helvetica);
+    assert!(
+        doc.text_field(None, "title", "Title", "水", face, 10.)
+            .is_err()
+    );
+    assert!(
+        doc.text_field(None, "title", "Title", "a\nb", face, 10.)
+            .is_err()
+    );
+    assert!(
+        doc.text_field(None, "title", "Title", "ok", face, f32::NAN)
+            .is_err()
+    );
+    let field = doc.text_field(None, "title", "Title", "Résumé", face, 10.)?;
+    for width in [120., 90.] {
+        let mut page = doc.start_page(240., 120.)?;
+        page.text_field(&field, PageBox::new(10., 40., width, 60.), None)?;
+        page.draw_standard_text(StandardFont::Helvetica, 10., [20., 100.], "Review")?;
+        page.finish()?;
+        doc.flush()?;
+    }
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/Tx BMC").count(), 2);
+    assert_eq!(text.matches("/Subtype /Type1").count(), 1);
+    assert_eq!(text.matches("/FT /Tx").count(), 1);
+    assert!(text.contains("/DA (/Helvetica 10 Tf"));
+    assert!(!text.contains("NeedAppearances"));
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let root = pdf.root_handle()?;
+    let form = root.try_get_key(b"/AcroForm")?;
+    let face = form
+        .try_get_key(b"/DR")?
+        .try_get_key(b"/Font")?
+        .try_get_key(b"/Helvetica")?;
+    let field = form.try_get_key(b"/Fields")?.try_get_array_item(0)?;
+    let kids = field.try_get_key(b"/Kids")?;
+    for i in 0..2 {
+        let widget = kids.try_get_array_item(i)?;
+        let ap = widget.try_get_key(b"/AP")?.try_get_key(b"/N")?;
+        let local = ap
+            .try_get_stream_dict()?
+            .try_get_key(b"/Resources")?
+            .try_get_key(b"/Font")?
+            .try_get_key(b"/Helvetica")?;
+        assert!(face.is_same_object_as(&local));
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[cfg(all(feature = "text", feature = "verapdf"))]
+#[test]
+#[ignore = "requires veraPDF, Noto Sans CJK, qpdf and Poppler"]
+fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldFont, Role, Tag, validation::*};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A2a),
+            ua1: true,
+        },
+        verifier,
+    )?;
+    let data = std::sync::Arc::new(std::fs::read(
+        std::env::var_os("YUBA_TEST_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let font = doc.register_font(data, 0, &[])?;
+    let field = doc.text_field(None, "city", "都市", "京都", FieldFont::Embedded(font), 16.)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut tag = Tag::new(Role::Form);
+    tag.alt = Some("都市".into());
+    let tag = doc.tag(Some(&root), tag)?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.text_field(&field, PageBox::new(10., 10., 180., 40.), Some(&tag))?;
+    page.finish()?;
+    let (pdf, errors) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("申請"),
+            language: Some("ja"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(errors.is_empty(), "{errors:?}");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Ff 1"));
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), pdf)?;
+    assert!(
+        std::process::Command::new("qpdf")
+            .arg("--check")
+            .arg(file.path())
+            .status()?
+            .success()
+    );
+    let result = std::process::Command::new("pdftotext")
+        .arg(file.path())
+        .arg("-")
+        .output()?;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)?.contains("京都"));
+    Ok(())
+}
+
+#[test]
+fn form_values_are_delivered_before_widgets() -> std::io::Result<()> {
+    use std::{cell::RefCell, io::Write, rc::Rc};
+    use yuba::{FieldFont, StandardFont};
+    #[derive(Clone, Default)]
+    struct Sink(Rc<RefCell<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let mut doc = Document::new(sink.clone())?;
+    let parent = doc.field_group(None, "section")?;
+    let text = doc.text_field(
+        Some(&parent),
+        "name",
+        "Name",
+        "early-value",
+        FieldFont::Standard(StandardFont::Courier),
+        12.,
+    )?;
+    let flag = doc.checkbox(Some(&parent), "ok", "checked-early", true)?;
+    doc.flush()?;
+    {
+        let buf = sink.0.borrow();
+        let prefix = String::from_utf8_lossy(&buf);
+        assert!(prefix.contains("(early-value)") && prefix.contains("(checked-early)"));
+        assert!(!prefix.contains("/Widget") && !prefix.contains("xref"));
+    }
+    for _ in 0..2 {
+        let mut page = doc.start_page(200., 100.)?;
+        page.text_field(&text, PageBox::new(10., 50., 170., 80.), None)?;
+        page.checkbox(&flag, area(), None)?;
+        page.finish()?;
+    }
+    doc.finish()?;
+    let buf = sink.0.borrow();
+    assert_eq!(String::from_utf8_lossy(&buf).matches("/Tx BMC").count(), 1);
+    Ok(())
+}
+
+#[cfg(feature = "text")]
+#[test]
+#[ignore = "requires Noto Sans CJK and Noto Color Emoji"]
+fn embedded_field_rejects_missing_and_bitmap_glyphs_before_claiming_name() -> std::io::Result<()> {
+    use yuba::FieldFont;
+    let mut doc = Document::new(Vec::new())?;
+    let mut register = |path| doc.register_font(std::sync::Arc::new(std::fs::read(path)?), 0, &[]);
+    let text = FieldFont::Embedded(register(
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    )?);
+    let bitmap = FieldFont::Embedded(register("/usr/share/fonts/noto/NotoColorEmoji.ttf")?);
+    let before = doc.stats().objects;
+    for (font, value) in [
+        (text, "\u{10fffd}"),
+        (bitmap, "😀"),
+        (text, "一\u{2028}二"),
+        (text, "一\u{2029}二"),
+    ] {
+        assert!(
+            doc.text_field(None, "city", "都市", value, font, 12.)
+                .is_err(),
+            "{value:?}"
+        );
+        assert_eq!(doc.stats().objects, before);
+    }
+    let field = doc.text_field(None, "city", "都市", "京都", text, 12.)?;
+    let mut page = doc.start_page(120., 90.)?;
+    page.text_field(&field, PageBox::new(10., 10., 90., 40.), None)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn reject_overflowing_widget_extent() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let field = doc.checkbox(None, "flag", "flag", true)?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        page.checkbox(&field, PageBox::new(-f32::MAX, 10., f32::MAX, 30.), None)
+            .is_err()
+    );
+    page.checkbox(&field, area(), None)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
 }

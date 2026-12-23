@@ -62,14 +62,15 @@ impl StandardFont {
     pub(crate) const fn bit(self) -> u16 {
         1 << self as u8
     }
-    const fn win_ansi(self) -> bool {
+    pub(crate) const fn win_ansi(self) -> bool {
         !matches!(self, Self::Symbol | Self::ZapfDingbats)
     }
 }
 
-fn encode(c: char) -> Option<u8> {
+pub(crate) fn encode(c: char) -> Option<u8> {
     match c {
-        ' '..='~' | '\u{a0}'..='ÿ' => Some(c as u8),
+        // WinAnsi maps 0xa0 and 0xad to ordinary space and hyphen.
+        ' '..='~' | '¡'..='¬' | '®'..='ÿ' => Some(c as u8),
         '€' => Some(128),
         '‚' => Some(130),
         'ƒ' => Some(131),
@@ -127,7 +128,8 @@ impl<W: Write> Document<W> {
 
 impl<W: Write> Page<'_, W> {
     /// Draw one Unicode line using WinAnsi. Unsupported characters and
-    /// symbolic faces return an error before the run is emitted.
+    /// symbolic faces return an error before the run is emitted. This
+    /// includes nonbreaking space and soft hyphen, which WinAnsi aliases.
     pub fn draw_standard_text(
         &mut self,
         font: StandardFont,

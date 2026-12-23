@@ -224,7 +224,9 @@ pdfinfo -struct-text target/tagged.pdf
 
 `page.link(rect, yuba::LinkTarget::Named("第2章"), Some("第2章へ"), None)?` で前方リンクを作れます。後続ページで `page.destination("第2章", yuba::Destination::Fit)?` を呼んでください。宛先の重複は登録時、未解決の宛先は文書の終了時にエラーになります。外部リンクは `LinkTarget::Uri` で HTTP・HTTPS・mailto に対応します。最後の引数にリンクの構造要素を渡すと注釈を関連付けます。添付ファイルと名前付き宛先には共通の `Names` 辞書を使用します。
 
-## フォームのチェックボックス
+## 入力フォーム
+
+### チェックボックス
 
 `Document::field_group` で項目を階層化し、`Document::checkbox` で項目名、読み上げ用のラベル、初期値を指定します。名前は同じ親の中で一意にし、区切りのピリオドを含めないでください。表示用のラベルはページ本文にも描画してください。
 
@@ -244,6 +246,26 @@ fn review(out: impl std::io::Write) -> std::io::Result<()> {
 ```
 
 この例の 2 ページは同じ `review.approved` の値を共有します。各ページに独立した値が必要なら項目を分けます。Tagged PDF では各ウィジェットに `Role::Form` のタグを渡します。ウィジェットはページごとに出力し、項目の親子関係と参照を文書の終端まで保持します。空のグループや未配置の項目が残ると文書の確定に失敗します。
+
+### 単一行のテキスト欄
+
+```rust
+fn entry(out: impl std::io::Write) -> std::io::Result<()> {
+    use yuba::{Document, FieldFont, PageBox, StandardFont};
+    let mut doc = Document::new(out)?;
+    let field = doc.text_field(None, "title", "件名", "Résumé",
+        FieldFont::Standard(StandardFont::Helvetica), 12.)?;
+    let mut page = doc.start_page(300., 400.)?;
+    page.text_field(&field, PageBox::new(20., 340., 270., 365.), None)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+```
+
+`FieldFont::Standard` は PDF 1.x で WinAnsi の初期値を持つ編集可能な欄を作ります。`text` 機能の `FieldFont::Embedded(font_id)` は登録済みのアウトラインフォントを使います。日本語などの初期値を組版してサブセットを埋め込み、欄は読み取り専用にします。どちらも欄の外に出る部分をクリップします。
+
+初期値とラベルは項目の定義時に出力します。最後の配置後に `TextField` とそのクローンを破棄すれば、表示に使った値を解放できます。文書側には名前と子の参照、直近の表示サイズと外観の参照が残ります。`doc.stats()` の `form_fields`、`widgets`、`standard_fonts` でそれぞれ項目、配置、使用した標準書体の数を取得できます。
 
 ## しおり
 

@@ -1,4 +1,5 @@
 //! Emit widgets with each page. Complete the field hierarchy at document end.
+mod text;
 use crate::{Document, Page, TagId, Writer, invalid};
 use pdf_writer::{
     Name, Rect, Ref, TextStr,
@@ -9,6 +10,7 @@ use std::{
     io::{Result, Write},
     sync::Arc,
 };
+pub use text::{FieldFont, TextField};
 
 #[derive(Clone, Debug)]
 struct Handle {
@@ -30,46 +32,62 @@ pub struct FieldGroup(Handle);
 
 /// A checkbox value shared by one or more widget annotations.
 #[derive(Clone, Debug)]
-pub struct Checkbox(Handle);
+pub struct Checkbox(Handle, bool);
 
 #[derive(Default)]
 pub(crate) struct Fields {
-    names: BTreeMap<(Option<usize>, Box<str>), usize>,
+    names: std::collections::BTreeSet<(Option<usize>, Box<str>)>,
+    roots: Vec<Ref>,
     nodes: Vec<Node>,
+    widgets: usize,
     appearances: Option<[Ref; 2]>,
+    fonts: BTreeMap<String, Ref>,
 }
 struct Node {
     id: Ref,
     kids: Vec<Ref>,
-    kind: Kind,
-}
-enum Kind {
-    Group,
-    Checkbox { label: Box<str>, checked: bool },
+    array: Ref,
+    last: Option<([f32; 2], Ref)>,
 }
 
 impl<W: Write> Document<W> {
-    fn field(&mut self, parent: Option<&FieldGroup>, name: &str, kind: Kind) -> Result<Handle> {
+    fn field(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        write: impl FnOnce(&mut pdf_writer::writers::Field<'_>),
+    ) -> Result<Handle> {
         if name.trim().is_empty() || name.contains('.') || name.chars().any(char::is_control) {
             return Err(invalid("invalid partial field name"));
         }
         let parent = parent.map(|g| g.0.index(&self.owner)).transpose()?;
         let fields = self.fields.get_or_insert_with(Default::default);
         let index = fields.nodes.len();
-        let std::collections::btree_map::Entry::Vacant(entry) =
-            fields.names.entry((parent, name.into()))
-        else {
+        if !fields.names.insert((parent, name.into())) {
             return Err(invalid("duplicate field name"));
-        };
+        }
+        // Only the child references are unknown. Emit the dictionary before
+        // any pages so labels and values never accumulate in the document.
         let id = self.writer.reserve()?;
+        let array = self.writer.reserve()?;
+        self.writer.object(id, |c| {
+            let mut f = c.form_field(id);
+            f.partial_name(TextStr(name)).pair(Name(b"Kids"), array);
+            if let Some(p) = parent {
+                f.parent(fields.nodes[p].id);
+            }
+            write(&mut f);
+        })?;
         if let Some(p) = parent {
             fields.nodes[p].kids.push(id);
+        } else {
+            fields.roots.push(id);
         }
-        entry.insert(index);
         fields.nodes.push(Node {
             id,
+            array,
             kids: Vec::new(),
-            kind,
+            last: None,
         });
         Ok(Handle {
             owner: self.owner.clone(),
@@ -80,7 +98,7 @@ impl<W: Write> Document<W> {
     /// Start a group of fields. Add at least one child before finishing.
     /// Use a partial name without dots, unique among its siblings.
     pub fn field_group(&mut self, parent: Option<&FieldGroup>, name: &str) -> Result<FieldGroup> {
-        self.field(parent, name, Kind::Group).map(FieldGroup)
+        self.field(parent, name, |_| {}).map(FieldGroup)
     }
 
     /// Define a checkbox with an accessible label and initial value.
@@ -95,16 +113,33 @@ impl<W: Write> Document<W> {
         if label.trim().is_empty() {
             return Err(invalid("missing checkbox label"));
         }
-        self.field(
-            parent,
-            name,
-            Kind::Checkbox {
-                label: label.into(),
-                checked,
-            },
-        )
-        .map(Checkbox)
+        self.field(parent, name, |f| {
+            let state = || {
+                if checked {
+                    CheckBoxState::Yes
+                } else {
+                    CheckBoxState::Off
+                }
+            };
+            f.field_type(FieldType::Button)
+                .alternate_name(TextStr(label))
+                .checkbox_value(state())
+                .checkbox_default_value(state());
+        })
+        .map(|h| Checkbox(h, checked))
     }
+}
+
+fn widget_bounds(area: Rect) -> Result<()> {
+    if ![area.x2 - area.x1, area.y2 - area.y1]
+        .into_iter()
+        .all(f32::is_finite)
+        || area.x1 >= area.x2
+        || area.y1 >= area.y2
+    {
+        return Err(invalid("invalid widget rectangle"));
+    }
+    Ok(())
 }
 
 impl<W: Write> Page<'_, W> {
@@ -113,20 +148,11 @@ impl<W: Write> Page<'_, W> {
     /// the field value and the two appearance streams.
     pub fn checkbox(&mut self, field: &Checkbox, area: Rect, tag: Option<&TagId>) -> Result<Ref> {
         let index = field.0.index(&self.doc.owner)?;
-        if ![area.x1, area.y1, area.x2, area.y2]
-            .into_iter()
-            .all(f32::is_finite)
-            || area.x1 >= area.x2
-            || area.y1 >= area.y2
-        {
-            return Err(invalid("invalid widget rectangle"));
-        }
+        widget_bounds(area)?;
         let fields = self.doc.fields.as_mut().unwrap();
         let node = &fields.nodes[index];
         let parent = node.id;
-        let Kind::Checkbox { checked, .. } = node.kind else {
-            unreachable!()
-        };
+        let checked = field.1;
         let [off, on] = match fields.appearances {
             Some(pair) => pair,
             None => {
@@ -147,17 +173,27 @@ impl<W: Write> Page<'_, W> {
                 .pair(Name(b"Off"), off)
                 .pair(Name(b"Yes"), on);
         })?;
-        self.doc.fields.as_mut().unwrap().nodes[index].kids.push(id);
+        self.doc.fields.as_mut().unwrap().add_widget(index, id);
         Ok(id)
     }
 }
 
 impl Fields {
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    pub(crate) fn widgets(&self) -> usize {
+        self.widgets
+    }
+    fn add_widget(&mut self, index: usize, id: Ref) {
+        self.nodes[index].kids.push(id);
+        self.widgets += 1;
+    }
     pub(crate) fn finish(
         self,
         w: &mut Writer<impl Write>,
         colors: crate::color::Defaults,
-    ) -> Result<Vec<Ref>> {
+    ) -> Result<FormResources> {
         if self.nodes.iter().any(|node| node.kids.is_empty()) {
             return Err(invalid("empty field group or missing widget"));
         }
@@ -175,33 +211,33 @@ impl Fields {
                 })?;
             }
         }
-        let mut roots = Vec::new();
-        for ((parent, name), index) in self.names {
-            let node = &self.nodes[index];
-            w.object(node.id, |c| {
-                let mut f = c.form_field(node.id);
-                f.partial_name(TextStr(&name))
-                    .children(node.kids.iter().copied());
-                if let Some(parent) = parent {
-                    f.parent(self.nodes[parent].id);
-                } else {
-                    roots.push(node.id);
-                }
-                if let Kind::Checkbox { label, checked } = &node.kind {
-                    let state = || {
-                        if *checked {
-                            CheckBoxState::Yes
-                        } else {
-                            CheckBoxState::Off
-                        }
-                    };
-                    f.field_type(FieldType::Button)
-                        .alternate_name(TextStr(label))
-                        .checkbox_value(state())
-                        .checkbox_default_value(state());
-                }
+        for node in self.nodes {
+            w.object(node.array, |c| {
+                c.indirect(node.array).array().items(node.kids);
             })?;
         }
-        Ok(roots)
+        Ok(FormResources {
+            roots: self.roots,
+            fonts: self.fonts,
+        })
+    }
+}
+
+pub(crate) struct FormResources {
+    roots: Vec<Ref>,
+    fonts: BTreeMap<String, Ref>,
+}
+impl FormResources {
+    pub(crate) fn write(self, catalog: &mut pdf_writer::writers::Catalog<'_>) {
+        let mut form = catalog.form();
+        form.fields(self.roots);
+        if let Some(name) = self.fonts.keys().next() {
+            form.default_appearance(pdf_writer::Str(format!("/{name} 0 Tf 0 g").as_bytes()));
+            let mut resources = form.default_resources();
+            let mut fonts = resources.fonts();
+            for (key, id) in self.fonts {
+                fonts.pair(Name(key.as_bytes()), id);
+            }
+        }
     }
 }

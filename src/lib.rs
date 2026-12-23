@@ -16,7 +16,7 @@ mod image;
 pub mod import;
 pub use ::image::Limits as ImageLimits;
 pub use gradient::{Gradient, GradientId, GradientSpread};
-pub use image::{ImageId, ImageOptions, PixelFormat};
+pub use image::{ImageId, ImageOptions, JpegMetadata, PixelFormat, jpeg_metadata};
 mod labels;
 mod number_tree;
 mod tagging;

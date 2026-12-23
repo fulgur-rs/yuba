@@ -19,7 +19,8 @@ pub enum PixelFormat {
 pub struct ImageOptions {
     /// Smooth the image and its soft mask when scaling. Ignored for PDF/A.
     pub interpolate: bool,
-    /// Match the color channels excluding alpha. Samples are not converted.
+    /// Override the embedded image profile and document defaults. Match the
+    /// color channels excluding alpha. Samples are not converted.
     pub profile: Option<crate::IccProfileId>,
 }
 
@@ -39,30 +40,62 @@ impl<I: Iterator<Item = u8>> Read for Samples<I> {
     }
 }
 
-// Four components alone do not establish sample polarity. The JPEG
-// decoder also reports CMYK for unmarked data. Check real APP14 segments
-// before the first scan, never marker-like bytes inside another segment.
-fn adobe_transform(data: &[u8]) -> Option<u8> {
-    let mut remaining = data.strip_prefix(&[0xff, 0xd8])?;
-    let mut transform = None;
+// Inspect actual marker bodies, never marker-like bytes within another
+// segment. Bound APP2 data before the decoder copies and joins fragments.
+/// Metadata found before a JPEG's first scan. No samples are decoded.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct JpegMetadata {
+    adobe: Option<u8>,
+    /// Total bytes of ICC payloads, before validating the profile and fragment order.
+    pub icc_bytes: usize,
+    /// An APP1 marker is present, possibly carrying Exif orientation.
+    pub has_app1: bool,
+    /// An APP2 marker contains metadata other than an ICC profile.
+    pub has_other_app2: bool,
+}
+
+/// Inspect JPEG marker headers without allocating or reading entropy data.
+/// This does not establish that the JPEG can be decoded or embedded directly.
+pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
+    let bad = || invalid("invalid JPEG marker");
+    let mut remaining = data.strip_prefix(&[0xff, 0xd8]).ok_or_else(bad)?;
+    let mut meta = JpegMetadata::default();
+    let mut seen_adobe = false;
     loop {
-        remaining = remaining.strip_prefix(&[0xff])?;
+        remaining = remaining.strip_prefix(&[0xff]).ok_or_else(bad)?;
         while let Some(rest) = remaining.strip_prefix(&[0xff]) {
             remaining = rest;
         }
-        let (&marker, tail) = remaining.split_first()?;
+        let (&marker, tail) = remaining.split_first().ok_or_else(bad)?;
         if marker == 0xda {
-            return transform;
+            return Ok(meta);
         }
-        let length = u16::from_be_bytes(tail.get(..2)?.try_into().ok()?) as usize;
-        let body = tail.get(2..length)?;
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            remaining = tail;
+            continue;
+        }
+        let length = u16::from_be_bytes(*tail.first_chunk().ok_or_else(bad)?) as usize;
+        let body = tail.get(2..length).ok_or_else(bad)?;
         if marker == 0xee {
-            if transform.is_some() || body.len() != 12 || !body.starts_with(b"Adobe") {
-                return None;
+            // Four channels alone do not establish sample polarity.
+            meta.adobe = if !seen_adobe && body.len() == 12 && body.starts_with(b"Adobe") {
+                Some(body[11])
+            } else {
+                None
+            };
+            seen_adobe = true;
+        } else if marker == 0xe2 && body.starts_with(b"ICC_PROFILE\0") {
+            if body.len() <= 14 {
+                return Err(invalid("empty JPEG ICC segment"));
             }
-            transform = Some(body[11]);
+            meta.icc_bytes += body.len() - 14;
+        } else if marker == 0xe1 {
+            meta.has_app1 = true;
+        } else if marker == 0xe2 {
+            meta.has_other_app2 = true;
         }
-        remaining = tail.get(length..)?;
+        remaining = &tail[length..];
     }
 }
 
@@ -490,8 +523,9 @@ impl<W: Write> Document<W> {
     /// Register an encoded image with an explicit profile for the decoded
     /// channels. Supported JPEGs and static non-interlaced 8-bit RGB and
     /// grayscale PNGs without transparency retain their compressed payloads.
-    /// Adobe CMYK and YCCK JPEGs retain four channels unless RGB output
-    /// is requested through an RGB profile or RGB-only document defaults.
+    /// Adobe CMYK and YCCK JPEGs retain four channels with an embedded CMYK
+    /// profile, even with RGB-only document defaults. A caller-supplied RGB
+    /// profile selects RGB decoding. Decoding is not an ICC transform.
     /// Unmarked four-component JPEGs use the RGB decoder.
     /// PNGs are validated and hashed by row before any image object is written.
     pub fn register_image_with_options(
@@ -507,7 +541,8 @@ impl<W: Write> Document<W> {
     /// Returns the image ID and dimensions, or `None` without writing anything
     /// when decoding is needed. This lets callers reuse existing decoded pixels.
     /// Checks the header, dimension limits and end marker, not entropy data.
-    /// The caller handles orientation and embedded color profiles.
+    /// A JPEG ICC profile takes precedence over document defaults unless
+    /// overridden by [ImageOptions::profile]. The caller handles orientation.
     pub fn register_direct_jpeg(
         &mut self,
         data: &[u8],
@@ -522,6 +557,13 @@ impl<W: Write> Document<W> {
         if !data.ends_with(&[0xff, 0xd9]) {
             return Err(invalid("missing JPEG end marker"));
         }
+        let metadata = jpeg_metadata(data)?;
+        if limits
+            .max_alloc
+            .is_some_and(|max| metadata.icc_bytes as u64 > max)
+        {
+            return Err(invalid("JPEG ICC profile exceeds image allocation budget"));
+        }
         let mut jpeg = JpegDecoder::new(ZCursor::new(data));
         jpeg.decode_headers()
             .map_err(|_| invalid("invalid JPEG header"))?;
@@ -535,11 +577,15 @@ impl<W: Write> Document<W> {
             (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
                 let keep_inks = match options.profile {
                     Some(profile) => profile.channels() == 4,
-                    None => self.colors.profile(4).is_some() || self.colors.profile(3).is_none(),
+                    None => {
+                        metadata.icc_bytes != 0
+                            || self.colors.profile(4).is_some()
+                            || self.colors.profile(3).is_none()
+                    }
                 };
                 keep_inks
                     && matches!(
-                        (color, adobe_transform(data)),
+                        (color, metadata.adobe),
                         (ColorSpace::CMYK, Some(0)) | (ColorSpace::YCCK, Some(2))
                     )
             }
@@ -547,8 +593,17 @@ impl<W: Write> Document<W> {
         };
         if info.pixel_density == 8 && direct {
             i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
+            let channels = info.components;
+            if options.profile.is_none() && metadata.icc_bytes != 0 {
+                let icc = jpeg
+                    .icc_profile()
+                    .filter(|bytes| bytes.len() == metadata.icc_bytes)
+                    .ok_or_else(|| invalid("incomplete or inconsistent JPEG ICC profile"))?;
+                options.profile = Some(self.register_profile(&icc, Some(channels))?);
+            }
+            drop(jpeg);
             let mut hash = blake3::Hasher::new();
-            let space = self.image_space(info.components as usize, options, &mut hash)?;
+            let space = self.image_space(channels as usize, options, &mut hash)?;
             hash.update(b"JPEG")
                 .update(&[options.interpolate as u8])
                 .update(data);

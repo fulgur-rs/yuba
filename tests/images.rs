@@ -903,3 +903,99 @@ fn rendering_intent_pixels() -> Result<(), Box<dyn std::error::Error>> {
         |[c, m, y, k]| Color::Cmyk(c, m, y, k),
     )
 }
+
+fn jpeg_with_profile(source: &[u8], profile: &[u8]) -> Vec<u8> {
+    let mut bytes = source.to_vec();
+    let parts = profile.chunks(32_000);
+    let count = parts.len() as u8;
+    // Insert at the same offset to test out-of-order APP2 segments.
+    for (i, part) in parts.enumerate() {
+        let mut marker = vec![0xff, 0xe2];
+        marker.extend(((part.len() + 16) as u16).to_be_bytes());
+        marker.extend(b"ICC_PROFILE\0");
+        marker.extend([i as u8 + 1, count]);
+        marker.extend(part);
+        bytes.splice(2..2, marker);
+    }
+    bytes
+}
+
+#[test]
+fn jpeg_profile_is_used_once_and_explicit_options_win() -> Result<(), Box<dyn std::error::Error>> {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+        &[23, 120, 190],
+        1,
+        1,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    let bytes = jpeg_with_profile(&jpeg, yuba::SRGB);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_image(&bytes, Default::default())?;
+    let count = doc.stats().objects;
+    let profile = doc.register_icc_profile(yuba::SRGB)?;
+    assert_eq!(count, doc.stats().objects);
+    let options = yuba::ImageOptions {
+        profile: Some(profile),
+        ..Default::default()
+    };
+    assert_eq!(
+        id,
+        doc.register_image_with_options(&bytes, Default::default(), options)?
+    );
+    let wrong = jpeg_with_profile(&jpeg, yuba::SGRAY);
+    assert!(doc.register_image(&wrong, Default::default()).is_err());
+    assert_eq!(count, doc.stats().objects);
+    let mut broken = bytes.clone();
+    broken[18] = 0;
+    assert!(doc.register_image(&broken, Default::default()).is_err());
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_alloc = Some(128);
+    assert!(doc.register_image(&bytes, limits).is_err());
+    assert_eq!(count, doc.stats().objects);
+    doc.register_image_with_options(&wrong, Default::default(), options)?;
+    let reference = doc.icc_profile_ref(profile)?.get();
+    let mut page = doc.start_page(20., 20.)?;
+    page.draw_image(id, PageBox::new(0., 0., 20., 20.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(pdf.windows(bytes.len()).any(|w| w == bytes));
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches(&format!("/ColorSpace [/ICCBased {reference} 0 R]"))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript CMYK profile"]
+fn split_jpeg_profile_precedes_document_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("/usr/share/ghostscript/iccprofiles/default_cmyk.icc")?;
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    for source in INKS {
+        let bytes = jpeg_with_profile(source, &data);
+        let (id, _, _) = doc
+            .register_direct_jpeg(&bytes, Default::default(), Default::default())?
+            .unwrap();
+        let profile = doc.register_icc_profile(&data)?;
+        let options = yuba::ImageOptions {
+            profile: Some(profile),
+            ..Default::default()
+        };
+        assert_eq!(
+            id,
+            doc.register_image_with_options(&bytes, Default::default(), options)?
+        );
+        let mut page = doc.start_page(256., 16.)?;
+        page.draw_image(id, PageBox::new(0., 0., 256., 16.))?;
+        page.finish()?;
+    }
+    let pdf = doc.finish()?;
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("/DCTDecode").count(), 2);
+    assert_eq!(raw.matches("/N 4").count(), 1);
+    Ok(())
+}

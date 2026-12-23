@@ -225,7 +225,18 @@ impl<W: Write> Document<W> {
     /// released after registration. Checks header fields and tag bounds,
     /// leaving the validity of the color transforms to the profile provider.
     pub fn register_icc_profile(&mut self, data: &[u8]) -> Result<IccProfileId> {
+        self.register_profile(data, None)
+    }
+
+    pub(crate) fn register_profile(
+        &mut self,
+        data: &[u8],
+        expected: Option<u8>,
+    ) -> Result<IccProfileId> {
         let (channels, output) = inspect(data, self.version())?;
+        if expected.is_some_and(|n| channels != n) {
+            return Err(invalid("ICC profile does not match image channels"));
+        }
         let key = IccProfileId {
             channels,
             digest: blake3::hash(data).into(),

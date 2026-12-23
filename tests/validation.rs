@@ -132,6 +132,14 @@ mod external {
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;
             let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+            doc.set_tag_layout(
+                &para,
+                &yuba::layout::Layout {
+                    placement: Some(yuba::layout::Placement::Block),
+                    text_align: Some(yuba::layout::TextAlign::Start),
+                    ..Default::default()
+                },
+            )?;
             let link = doc.tag(Some(&para), Tag::new(Role::Link))?;
             for (i, line) in ["渡り鳥の観察記録", "飛び立つ鶴"].into_iter().enumerate()
             {

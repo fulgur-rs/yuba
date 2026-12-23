@@ -227,6 +227,14 @@ fn table_and_list_attributes() {
     assert!(doc.tag(Some(&root), list.clone()).is_err());
     list.numbering = Some(ListNumbering::Decimal);
     let l = doc.tag(Some(&root), list).unwrap();
+    doc.set_tag_layout(
+        &l,
+        &yuba::layout::Layout {
+            start_indent: Some(8.),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let item = doc.tag(Some(&l), Tag::new(Role::LI)).unwrap();
     let label = doc.tag(Some(&item), Tag::new(Role::Lbl)).unwrap();
     let body = doc.tag(Some(&item), Tag::new(Role::LBody)).unwrap();
@@ -254,6 +262,7 @@ fn table_and_list_attributes() {
     for key in [
         "/O /List",
         "/ListNumbering /Decimal",
+        "/StartIndent 8",
         "/O /Table",
         "/Scope /Column",
         "/ColSpan 2",
@@ -802,6 +811,7 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
     let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+    let mut shared = None;
     for is_header in [true, false] {
         let row = doc.tag(Some(&table), Tag::new(Role::TR))?;
         let mut page = doc.start_page(450., 100.)?;
@@ -813,6 +823,18 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
                 linked_cell(Role::TD, None, &[&key])
             };
             let id = page.tag(&row, cell)?;
+            if let Some(layout) = &shared {
+                page.reuse_tag_layout(&id, layout)?;
+            } else {
+                shared = Some(page.set_tag_layout(
+                    &id,
+                    &yuba::layout::Layout {
+                        inline_align: Some(yuba::layout::InlineAlign::Center),
+                        table_padding: Some(yuba::layout::Sides::uniform(1.)),
+                        ..Default::default()
+                    },
+                )?);
+            }
             page.begin_tag(&id)?;
             page.content()
                 .rect(10. + index as f32 * 10., 30., 5., 5.)
@@ -1125,6 +1147,13 @@ fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::
             checked: (i < 2).then_some(FieldState::Unchecked),
         });
         let id = page.tag(&root, tag)?;
+        page.set_tag_layout(
+            &id,
+            &yuba::layout::Layout {
+                placement: Some(yuba::layout::Placement::Inline),
+                ..Default::default()
+            },
+        )?;
         page.begin_tag(&id)?;
         page.content()
             .rect(10., 10. + i as f32 * 20., 8., 8.)

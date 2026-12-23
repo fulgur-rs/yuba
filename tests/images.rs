@@ -434,13 +434,133 @@ fn adobe_four_channel_jpeg_keeps_dct_and_inverts_all_inks() -> Result<(), Box<dy
 }
 
 #[cfg(feature = "verapdf")]
-#[test]
-#[ignore = "requires transicc, Ghostscript CMYK profiles, Poppler and Ghostscript"]
-fn managed_ink_jpegs_match_independent_transforms() -> Result<(), Box<dyn std::error::Error>> {
+fn reference_rgb(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
+    // Compute the reference from the original inks and ICC file, outside
+    // PDF. Match the renderers' relative colorimetric intent and black
+    // point compensation. transicc reads percentages and emits RGB8.
+    let mut child = Command::new("transicc")
+        .args(["-n", "-e", "-t1", "-b", "-o*sRGB"])
+        .arg(format!("-i{path}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    // Drain stdout while feeding large grids, even on small pipes.
+    let output = std::thread::scope(|scope| -> std::io::Result<_> {
+        let feed = scope.spawn(move || -> std::io::Result<()> {
+            for sample in samples {
+                let [c, m, y, k] = sample.map(|v| f64::from(v) * 100. / 255.);
+                writeln!(input, "{c} {m} {y} {k}")?;
+            }
+            Ok(())
+        });
+        let output = child.wait_with_output()?;
+        feed.join().unwrap()?;
+        Ok(output)
+    })?;
+    assert!(output.status.success(), "{output:?}");
+    let converted = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<u8>, _>>()?;
+    assert_eq!(converted.len(), 3 * samples.len());
+    Ok(converted)
+}
+
+// Ghostscript can differ from transicc in saturated colors. Compare its
+// PDF output to the same raw inks passed directly to PostScript colorimage,
+// with the input profile supplied externally instead of embedded by Yuba.
+#[cfg(feature = "verapdf")]
+fn gs_grid(path: &str, samples: &[[u8; 4]]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("gs")
+        .args([
+            "-q",
+            "-dSAFER",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-sDEVICE=ppmraw",
+            "-r72",
+            "-g25x25",
+        ])
+        .arg(format!("-sDefaultCMYKProfile={path}"))
+        .args(["-sOutputFile=-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        "25 25 8 [1 0 0 -1 0 25] {{currentfile 100 string readstring pop}} false 4 colorimage"
+    )?;
+    input.write_all(samples.as_flattened())?;
+    writeln!(input, "showpage")?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success() && output.stdout.starts_with(b"P6"));
+    Ok(output.stdout[output.stdout.len() - 3 * samples.len()..].to_vec())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires transicc, Ghostscript CMYK profiles, Poppler and Ghostscript"]
+fn mixed_ink_grid_tracks_profile_changes() -> Result<(), Box<dyn std::error::Error>> {
+    // All 5^4 combinations, including overprints, rich blacks and partial inks.
+    let levels = [0, 64, 128, 192, 255];
+    let samples: Vec<_> = (0..625)
+        .map(|i| [i / 125, i / 25 % 5, i / 5 % 5, i % 5].map(|n| levels[n]))
+        .collect();
+    let mut doc = Document::new(Vec::new())?;
+    let mut expected = Vec::new();
+    let mut images = Vec::new();
+    for name in ["default_cmyk", "ps_cmyk"] {
+        let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
+        let rgb = reference_rgb(&path, &samples)?;
+        let gs = gs_grid(&path, &samples)?;
+        expected.push((rgb, gs));
+        let profile = doc.register_icc_profile(&std::fs::read(path)?)?;
+        images.push(doc.register_pixels_with_options(
+            25,
+            25,
+            PixelFormat::Cmyk,
+            samples.as_flattened(),
+            yuba::ImageOptions {
+                profile: Some(profile),
+                ..Default::default()
+            },
+        )?);
+    }
+    assert_ne!(expected[0].0, expected[1].0);
+    assert_ne!(expected[0].1, expected[1].1);
+    let mut page = doc.start_page(400., 200.)?;
+    for (index, id) in images.into_iter().enumerate() {
+        let x = index as f32 * 200.;
+        page.draw_image(id, PageBox::new(x, 0., x + 200., 200.))?;
+    }
+    page.finish()?;
+    common::check_first_page(doc.finish()?, 400, 200, 1, |cmd, px| {
+        for (idx, (rgb, gs)) in expected.iter().enumerate() {
+            let reference = if cmd == "gs" { gs } else { rgb };
+            for (i, target) in reference.as_chunks::<3>().0.iter().enumerate() {
+                let offset = 3 * ((8 * (i / 25) + 4) * 400 + 200 * idx + 8 * (i % 25) + 4);
+                let actual = &px[offset..offset + 3];
+                assert_eq!(actual, target, "{cmd} {:?} profile {idx}", samples[i]);
+            }
+        }
+    })
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires transicc, Ghostscript CMYK profiles, Poppler and Ghostscript"]
+fn managed_ink_jpegs_match_independent_transforms() -> Result<(), Box<dyn std::error::Error>> {
     const SAMPLES: [[u8; 4]; 16] = [
         [255, 0, 0, 0],
         [0, 255, 0, 0],
@@ -465,28 +585,7 @@ fn managed_ink_jpegs_match_independent_transforms() -> Result<(), Box<dyn std::e
     for (index, name) in ["default_cmyk", "ps_cmyk"].iter().enumerate() {
         let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
         let icc = std::fs::read(&path)?;
-        // Compute the reference from the original inks and ICC file, outside
-        // PDF. Match the renderers' relative colorimetric intent and black
-        // point compensation. transicc reads percentages and emits RGB8.
-        let mut child = Command::new("transicc")
-            .args(["-n", "-e", "-t1", "-b", "-o*sRGB"])
-            .arg(format!("-i{path}"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let input = child.stdin.as_mut().unwrap();
-        for sample in SAMPLES {
-            let [c, m, y, k] = sample.map(|v| f64::from(v) * 100. / 255.);
-            writeln!(input, "{c} {m} {y} {k}")?;
-        }
-        let output = child.wait_with_output()?;
-        assert!(output.status.success(), "{output:?}");
-        let converted = std::str::from_utf8(&output.stdout)?
-            .split_whitespace()
-            .map(str::parse)
-            .collect::<Result<Vec<u8>, _>>()?;
-        expected[index].copy_from_slice(&converted);
+        expected[index].copy_from_slice(&reference_rgb(&path, &SAMPLES)?);
         let profile = doc.register_icc_profile(&icc)?;
         if index == 0 {
             doc.set_default_profile(profile)?;

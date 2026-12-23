@@ -106,3 +106,78 @@ fn deep_outline_is_iterative_and_closed_sections_are_not_counted_twice() -> std:
     assert!(root.contains("/Count 3\n"));
     Ok(())
 }
+
+#[test]
+fn forward_bookmarks_share_a_destination_before_and_after_its_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.bookmark_named(1, "First", false, "次章")?;
+    doc.bookmark_named(1, "Second", false, "次章")?;
+    doc.flush()?;
+    let prefix = doc.stats().bytes_written as usize;
+    let mut first = doc.start_page(100., 100.)?;
+    first.link(
+        yuba::PageBox::new(1., 1., 20., 20.),
+        yuba::LinkTarget::Named("次章"),
+        None,
+        None,
+    )?;
+    first.finish()?;
+    let reserved = doc.named_destination_ref("次章")?;
+    let mut page = doc.start_page(100., 100.)?;
+    let dest = page.destination("次章", Destination::Fit)?;
+    assert_eq!(reserved, dest);
+    assert!(page.destination("次章", Destination::Fit).is_err());
+    let page_id = page.finish_with(|_| {})?;
+    doc.bookmark_named(2, "Third", false, "次章")?;
+    let bytes = doc.finish()?;
+    let early = String::from_utf8_lossy(&bytes[..prefix]);
+    assert!(early.contains("/Title (First)"));
+    assert!(!early.contains("/Type /Page"));
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(
+        text.matches(&format!("/Dest {} 0 R", dest.get())).count(),
+        3
+    );
+    assert_eq!(
+        text.matches(&format!("[{} 0 R /Fit]", page_id.get()))
+            .count(),
+        1
+    );
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    let mut helper = pdf.outline();
+    let tree = helper.get_tree()?;
+    assert_eq!(
+        tree.get_outlines_for_page(&mut helper, flpdf::QpdfObjGen::new(page_id.get(), 0))?
+            .count(),
+        3
+    );
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn invalid_and_missing_bookmark_names() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().objects;
+    for name in ["", "bad\nname"] {
+        assert!(doc.bookmark_named(1, "Bad", false, name).is_err());
+    }
+    assert_eq!(doc.stats().objects, before);
+    doc.bookmark_named(1, "Missing", false, "missing")?;
+    doc.start_page(100., 100.)?.finish()?;
+    assert!(
+        doc.finish()
+            .unwrap_err()
+            .to_string()
+            .contains("unresolved named destination")
+    );
+    Ok(())
+}

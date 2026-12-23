@@ -9,7 +9,7 @@ use pdf_writer::{
     types::{ActionType, AnnotationFlags, AnnotationType},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::{Result, Write},
 };
 
@@ -28,7 +28,9 @@ pub enum LinkTarget<'a> {
 #[derive(Default)]
 pub(crate) struct Destinations {
     defined: BTreeMap<Vec<u8>, Ref>,
-    pending: BTreeSet<Vec<u8>>,
+    // Links use the name directly. Bookmarks can also reserve the array
+    // object before its page exists without storing names on the outline stack.
+    pending: BTreeMap<Vec<u8>, Option<Ref>>,
 }
 impl Destinations {
     pub fn finish(self, w: &mut Writer<impl Write>) -> Result<Option<Ref>> {
@@ -36,6 +38,26 @@ impl Destinations {
             return Err(invalid("unresolved named destination"));
         }
         name_tree::write(w, self.defined)
+    }
+}
+
+impl<W: Write> crate::Document<W> {
+    /// Get the shared destination array for a document-wide name. This may
+    /// reserve a forward reference. Only [Page::destination] may define it,
+    /// and must do so before document completion. Repeated calls with the
+    /// same name return the same reference, including after page delivery.
+    pub fn named_destination_ref(&mut self, name: &str) -> Result<Ref> {
+        let key = key(name)?;
+        if let Some(&id) = self.destinations.defined.get(&key) {
+            return Ok(id);
+        }
+        let slot = self.destinations.pending.entry(key).or_default();
+        if let Some(id) = *slot {
+            return Ok(id);
+        }
+        let id = self.writer.reserve()?;
+        *slot = Some(id);
+        Ok(id)
     }
 }
 fn key(name: &str) -> Result<Vec<u8>> {
@@ -54,7 +76,8 @@ impl<W: Write> Page<'_, W> {
         }
         view.check()?;
         let page = self.drawing.marks.page(&mut self.doc.writer)?;
-        let id = view.write(&mut self.doc.writer, page)?;
+        let reserved = self.doc.destinations.pending.get(&key).copied().flatten();
+        let id = view.write(&mut self.doc.writer, page, reserved)?;
         self.doc.destinations.pending.remove(&key);
         self.doc.destinations.defined.insert(key, id);
         Ok(id)
@@ -157,7 +180,7 @@ impl<W: Write> Page<'_, W> {
         if let Some(key) = named
             && !self.doc.destinations.defined.contains_key(&key)
         {
-            self.doc.destinations.pending.insert(key);
+            self.doc.destinations.pending.entry(key).or_default();
         }
         Ok(id)
     }
@@ -172,8 +195,11 @@ impl Destination {
         }
         Ok(())
     }
-    fn write(self, w: &mut Writer<impl Write>, page: Ref) -> Result<Ref> {
-        let id = w.reserve()?;
+    fn write(self, w: &mut Writer<impl Write>, page: Ref, reserved: Option<Ref>) -> Result<Ref> {
+        let id = match reserved {
+            Some(id) => id,
+            None => w.reserve()?,
+        };
         w.object(id, |c| {
             let dest = c.destination(id).page(page);
             match self {
@@ -192,7 +218,7 @@ impl<W: Write> crate::Document<W> {
             return Err(invalid("destination requires an emitted page"));
         }
         view.check()?;
-        view.write(&mut self.writer, page)
+        view.write(&mut self.writer, page, None)
     }
 }
 

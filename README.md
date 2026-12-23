@@ -397,6 +397,8 @@ fn entry(out: impl std::io::Write) -> std::io::Result<()> {
 
 `let id = page.finish_with(|_| {})?;` で確定したページを参照し、`doc.bookmark(1, "第1章", false, id, yuba::Destination::Fit)?;` のようにしおりを読み順で追加します。先行するしおりのうち、レベルの値が小さい最後のものが親になります。第3引数を `true` にすると子を折りたたみます。未確定の枝だけを保持し、確定した項目から書き出します。ページ参照は同じ文書のものを使ってください。しおりを使う場合、カタログの `Outlines` は Yuba が管理します。
 
+宛先のページを出力する前でも、`doc.bookmark_named(1, "第2章", false, "章2")?;` でしおりを追加できます。後続ページで `page.destination("章2", yuba::Destination::Fit)?;` を呼びます。同じ名前のしおりは宛先配列を共有します。低水準 API で同じ配列を参照する場合は `doc.named_destination_ref("章2")?` を使います。
+
 ## 添付ファイル
 
 `doc.attach(yuba::Attachment::new("data.csv"), csv_bytes)?` はバイト列を借用して、その場でファイルを埋め込みます。ファイル名は重複やパス区切りを含まない名前を指定します。日本語名には PDF 1.7 以上を使用してください。圧縮、MIME タイプ、説明、更新日時を指定でき、`relationship` を設定すると文書の関連ファイルにも登録します。PDF 1.7 で関連ファイルを使う場合は PDF/A-3 を対象としてください。添付を使う場合はカタログの `Names` と `AF` を手動で追加しないでください。

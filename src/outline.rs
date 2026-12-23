@@ -49,6 +49,31 @@ impl<W: Write> Document<W> {
         view: Destination,
     ) -> Result<()> {
         let dest = self.destination(page, view)?;
+        self.push_bookmark(level, title, closed, dest)
+    }
+
+    /// Add a bookmark to a named destination, even before its page is written.
+    /// Define the name with [crate::Page::destination] before finishing the
+    /// document. All bookmarks for one name share the same destination array.
+    /// Nesting and initial visibility follow [Self::bookmark].
+    pub fn bookmark_named(
+        &mut self,
+        level: i32,
+        title: impl Into<String>,
+        closed: bool,
+        name: &str,
+    ) -> Result<()> {
+        let dest = self.named_destination_ref(name)?;
+        self.push_bookmark(level, title, closed, dest)
+    }
+
+    fn push_bookmark(
+        &mut self,
+        level: i32,
+        title: impl Into<String>,
+        closed: bool,
+        dest: Ref,
+    ) -> Result<()> {
         let id = self.reserve()?;
         if self.outline.root.is_none() {
             self.outline.root = Some(Branch::new(self.reserve()?));

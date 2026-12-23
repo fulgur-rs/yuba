@@ -67,6 +67,8 @@ fn unresolved_names_fail_finalization() {
 #[ignore = "requires qpdf and pdfinfo"]
 fn multi_level_destinations() -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
+    doc.bookmark_named(1, "Last", false, "sec1024")?;
+    doc.bookmark_named(1, "First", false, "sec0000")?;
     let mut page = doc.start_page(100., 100.)?;
     for n in (0..1025).rev() {
         page.destination(&format!("sec{n:04}"), Destination::Fit)?;
@@ -75,7 +77,7 @@ fn multi_level_destinations() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("named-dests.pdf");
     std::fs::write(&path, doc.finish()?)?;
     let checked = std::process::Command::new("qpdf")
-        .arg("--check")
+        .args(["--suppress-recovery", "--check"])
         .arg(&path)
         .output()?;
     let listed = std::process::Command::new("pdfinfo")

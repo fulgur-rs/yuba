@@ -313,6 +313,8 @@ Chunking reduces working buffer size. Yuba imposes no additional fixed page coun
 
 Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add children in reading order with `doc.tag(Some(&parent), tag)`. Wrap each continuous run in `page.begin_tag(&id)?` and `page.end_mark()?`. Reuse the ID on each page of a multi-page paragraph. Wrap page numbers and decorations in `begin_artifact` and `end_mark`.
 
+Use `begin_artifact_with(Artifact { ... })` for a bounding box, a subtype or page edge attachments. PDF 1.7 backgrounds require explicit bounds in PDF page coordinates. PDF 2.0 also supports inline line numbers and redactions. A redaction artifact only labels the drawing. Remove sensitive content before generating the PDF. See [the tagged example](examples/tagged.rs) for a footer that stays outside the reading order.
+
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.
 
 Use `Tag::new(Role::Note)` for footnotes and endnotes. Each note receives a unique document ID in the same `IDTree` as table headers. The index retains one object reference per note after closing its tag. Check the count with `doc.stats().note_ids`.

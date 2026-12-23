@@ -274,7 +274,7 @@ fn conflicting_custom_role_and_artifact_versions() {
         assert!(doc.tag(Some(&root), custom).is_err());
         let mut page = doc.start_page(40., 40.).unwrap();
         for (kind, min) in [
-            (ArtifactType::Background, (1, 7)),
+            (ArtifactType::Background, (2, 0)),
             (ArtifactType::Inline, (2, 0)),
         ] {
             let result = page.begin_artifact(kind);
@@ -1142,5 +1142,151 @@ fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::
     };
     let (_, issues) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
     assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}
+
+#[test]
+fn artifact_properties_respect_versions_and_keep_marks_balanced() -> std::io::Result<()> {
+    use yuba::{Artifact, ArtifactAttachment as Edge, ArtifactSubtype as Sub};
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let mut page = doc.start_page(100., 80.)?;
+        let bounds = Rect::new(-2., 65., 98., 80.);
+        for bad in [
+            Rect::new(0., 0., f32::NAN, 1.),
+            Rect::new(0., 0., 0., 1.),
+            Rect::new(0., 1., 1., 0.),
+        ] {
+            assert!(
+                page.begin_artifact_with(Artifact {
+                    bounds: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+        for invalid in [
+            Artifact {
+                kind: Some(ArtifactType::Layout),
+                attached: &[Edge::Top],
+                ..Default::default()
+            },
+            Artifact {
+                kind: Some(ArtifactType::Pagination),
+                attached: &[Edge::Top, Edge::Top],
+                ..Default::default()
+            },
+            Artifact {
+                kind: Some(ArtifactType::Inline),
+                subtype: Some(Sub::Header),
+                ..Default::default()
+            },
+            Artifact {
+                subtype: Some(Sub::Footer),
+                ..Default::default()
+            },
+        ] {
+            assert!(page.begin_artifact_with(invalid).is_err());
+        }
+        page.begin_artifact_with(Artifact::default())?;
+        page.end_mark()?;
+        page.begin_artifact_with(Artifact {
+            kind: Some(ArtifactType::Pagination),
+            subtype: (version >= (1, 7)).then_some(Sub::Header),
+            bounds: Some(bounds),
+            attached: &[Edge::Top, Edge::Left],
+        })?;
+        page.content().rect(0., 66., 10., 8.).fill_nonzero();
+        page.flush_content()?;
+        assert!(page.begin_artifact(ArtifactType::Layout).is_err());
+        page.end_mark()?;
+        let background = page.begin_artifact_with(Artifact {
+            kind: Some(ArtifactType::Background),
+            bounds: Some(Rect::new(0., 0., 100., 80.)),
+            attached: &[Edge::Bottom, Edge::Right],
+            ..Default::default()
+        });
+        assert_eq!(background.is_ok(), version >= (1, 7));
+        if background.is_ok() {
+            page.end_mark()?;
+        }
+        for subtype in [Sub::LineNumber, Sub::Redaction] {
+            let inline = page.begin_artifact_with(Artifact {
+                kind: Some(ArtifactType::Inline),
+                subtype: Some(subtype),
+                ..Default::default()
+            });
+            assert_eq!(inline.is_ok(), version == (2, 0));
+            if inline.is_ok() {
+                page.end_mark()?;
+            }
+        }
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("/Artifact BMC"));
+        assert!(s.contains("/BBox [-2 65 98 80]"));
+        assert!(s.contains("/Attached [/Top /Left]"));
+        assert_eq!(s.contains("/Attached [/Bottom /Right]"), version >= (1, 7));
+        assert_eq!(s.contains("/Subtype /Header"), version >= (1, 7));
+        assert_eq!(s.contains("/Subtype /LineNum"), version == (2, 0));
+        assert_eq!(s.contains("/Subtype /Redaction"), version == (2, 0));
+        assert!(!s.contains("/MCID") && !s.contains("/StructParents"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn ua_artifacts_surround_tagged_content() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Artifact, ArtifactAttachment as Edge, ArtifactSubtype, validation::*};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_artifact_with(Artifact {
+        kind: Some(ArtifactType::Background),
+        bounds: Some(Rect::new(0., 0., 100., 100.)),
+        attached: &[Edge::Left, Edge::Bottom, Edge::Right, Edge::Top],
+        ..Default::default()
+    })?;
+    page.content()
+        .set_fill_gray(0.9)
+        .rect(0., 0., 100., 100.)
+        .fill_nonzero();
+    page.end_mark()?;
+    let paragraph = page.tag(&root, Tag::new(Role::P))?;
+    page.begin_tag(&paragraph)?;
+    page.content()
+        .set_fill_gray(0.)
+        .rect(10., 50., 70., 8.)
+        .fill_nonzero();
+    page.end_mark()?;
+    page.begin_artifact_with(Artifact {
+        kind: Some(ArtifactType::Pagination),
+        subtype: Some(ArtifactSubtype::Footer),
+        bounds: Some(Rect::new(10., 5., 90., 6.)),
+        attached: &[Edge::Bottom],
+    })?;
+    page.content().rect(10., 5., 80., 1.).fill_nonzero();
+    page.end_mark()?;
+    page.finish()?;
+    let metadata = yuba::Metadata {
+        title: Some("Artifacts"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (pdf, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut parsed = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(pdf),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 1);
+    assert!(!parsed.any_warnings());
     Ok(())
 }

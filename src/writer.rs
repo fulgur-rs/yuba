@@ -149,6 +149,48 @@ impl<W: Write> Writer<W> {
         }
         Ok(())
     }
+    /// Write a stream of unknown length between complete object batches.
+    /// Keep the writer poisoned until the stream and its length are committed.
+    pub fn stream<T>(
+        &mut self,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
+        body: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<(Ref, T)> {
+        self.drain()?;
+        let id = self.reserve()?;
+        let length = self.reserve()?;
+        self.failed = true;
+        let mut header = Chunk::new();
+        {
+            let mut d = header.indirect(id).dict();
+            d.pair(pdf_writer::Name(b"Length"), length);
+            dict(&mut d);
+        }
+        check_limits(self.version, header.limits())?;
+        // pdf-writer 0.14 only accepts contiguous payloads for Stream.
+        // Keep its dictionary serialization and replace the object terminator.
+        let prefix = header
+            .as_bytes()
+            .strip_suffix(b"\nendobj\n\n")
+            .ok_or_else(|| invalid("unexpected stream dictionary framing"))?;
+        self.offsets[id.get() as usize] = self.pos;
+        let mut out = StreamOutput {
+            writer: self,
+            limit: MAX_OFFSET,
+        };
+        out.write_all(prefix)?;
+        out.write_all(b"\nstream\n")?;
+        let start = out.writer.pos;
+        out.limit = start + i32::MAX as u64;
+        let result = body(&mut out)?;
+        let len = i32::try_from(out.writer.pos - start).map_err(|_| invalid("stream too long"))?;
+        out.limit = MAX_OFFSET;
+        out.write_all(b"\nendstream\nendobj\n\n")?;
+        self.failed = false;
+        self.object(length, |c| c.indirect(length).primitive(len))?;
+        Ok((id, result))
+    }
+
     pub fn enable_content_ids(&mut self) -> Result<()> {
         if self.objects() != 1 || self.count != 0 {
             return Err(invalid("enable content IDs before writing objects"));
@@ -235,6 +277,36 @@ impl<W: Write> Writer<W> {
         ))
     }
 }
+struct StreamOutput<'a, W> {
+    writer: &'a mut Writer<W>,
+    limit: u64,
+}
+impl<W: Write> Write for StreamOutput<'_, W> {
+    fn write(&mut self, b: &[u8]) -> Result<usize> {
+        let w = &mut self.writer;
+        let pos = w
+            .pos
+            .checked_add(b.len() as u64)
+            .filter(|&n| n <= MAX_OFFSET)
+            .ok_or_else(|| invalid("classic xref overflow"))?;
+        if pos > self.limit {
+            return Err(invalid("stream too long"));
+        }
+        if w.ascii && !b.is_ascii() {
+            return Err(invalid("binary stream in ASCII PDF"));
+        }
+        w.out.write_all(b)?;
+        if let Some(hash) = &mut w.content_hash {
+            hash.update(b);
+        }
+        w.pos = pos;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.writer.out.flush()
+    }
+}
+
 pub(crate) struct Tail {
     offsets: Vec<u64>,
     root: Ref,
@@ -284,4 +356,18 @@ fn write_index(
         pos
     )?;
     out.flush()
+}
+
+#[test]
+fn stream_limit_rejects_the_first_excess_write() -> Result<()> {
+    let mut writer = Writer::new(Vec::new(), (1, 7), false)?;
+    let limit = writer.pos + 3;
+    let mut output = StreamOutput {
+        writer: &mut writer,
+        limit,
+    };
+    output.write_all(b"123")?;
+    assert!(output.write_all(b"4").is_err());
+    assert_eq!(writer.out.len() as u64, limit);
+    Ok(())
 }

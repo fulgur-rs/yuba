@@ -53,6 +53,12 @@ fn ascii85(bytes: &[u8]) -> Result<Vec<u8>> {
     i32::try_from(size).map_err(|_| invalid("ASCII85 stream too long"))?;
     let mut out = Vec::new();
     out.try_reserve_exact(size).map_err(std::io::Error::other)?;
+    encode_groups(bytes, &mut out);
+    out.extend_from_slice(b"~>");
+    Ok(out)
+}
+
+fn encode_groups(bytes: &[u8], out: &mut Vec<u8>) {
     let (groups, tail) = bytes.as_chunks::<4>();
     for group in groups {
         if *group == [0; 4] {
@@ -66,8 +72,35 @@ fn ascii85(bytes: &[u8]) -> Result<Vec<u8>> {
         group[..tail.len()].copy_from_slice(tail);
         out.extend_from_slice(&digits(group)[..tail.len() + 1]);
     }
-    out.extend_from_slice(b"~>");
-    Ok(out)
+}
+
+pub(crate) fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()> {
+    // Only pad the final partial group, irrespective of read boundaries.
+    const N: usize = 32 * 1024;
+    let mut bytes = vec![0; N];
+    let mut encoded = Vec::with_capacity(N / 4 * 5);
+    let mut pending = 0;
+    loop {
+        let n = match input.read(&mut bytes[pending..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let total = pending + n;
+        let complete = total / 4 * 4;
+        if complete > 0 {
+            encoded.clear();
+            encode_groups(&bytes[..complete], &mut encoded);
+            out.write_all(&encoded)?;
+            bytes.copy_within(complete..total, 0);
+        }
+        pending = total - complete;
+        if n == 0 {
+            encoded.clear();
+            encode_groups(&bytes[..pending], &mut encoded);
+            encoded.extend_from_slice(b"~>");
+            return out.write_all(&encoded);
+        }
+    }
 }
 
 fn digits(group: [u8; 4]) -> [u8; 5] {

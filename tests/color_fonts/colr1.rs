@@ -1044,7 +1044,11 @@ fn composite_with_unclipped_solid() -> Test {
     let mut p = composite(2);
     p[1..4].copy_from_slice(&[0, 0, 14]);
     yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)?;
-    p[4] = 5;
+    for mode in [5, 6, 8] {
+        p[4] = mode;
+        yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)?;
+    }
+    p[4] = 7;
     assert_eq!(
         yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)
             .unwrap_err()
@@ -1052,4 +1056,42 @@ fn composite_with_unclipped_solid() -> Test {
         std::io::ErrorKind::Unsupported
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn composite_operand_bounds_follow_translated_outline() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let mut ids = vec![];
+    for mode in [5, 6, 8] {
+        let mut p = composite(mode);
+        p[1..4].copy_from_slice(&[0, 0, 14]);
+        p[17] = 0x20;
+        p[23..25].copy_from_slice(&1200u16.to_be_bytes());
+        ids.push(doc.register_font(layered(&p), 0, &[])?);
+    }
+    let mut page = doc.start_page(480., 100.)?;
+    for (i, id) in ids.into_iter().enumerate() {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: (i * 160) as f32,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        480,
+        100,
+        &[
+            (10, 50, [255, 127, 127]),
+            (130, 50, [127, 127, 255]),
+            (290, 50, [255, 127, 127]),
+            (450, 50, [255, 127, 127]),
+        ],
+        4,
+    )
 }

@@ -19,8 +19,8 @@ enum Step<'a> {
     FinishMask(u16, Transform, Option<Rect>),
     Discard(Paint<'a>, Transform),
     Resume,
-    Source,
-    Compose(Composite),
+    Source(bool),
+    Compose(Composite, Option<Rect>),
 }
 
 fn unsupported(message: &'static str) -> std::io::Error {
@@ -51,16 +51,14 @@ impl<W: Write> Page<'_, W> {
         let colr = &mut Instance::new(colr.clone(), face)?;
         colr.remaining = self.doc.colr_limits.max_variation_work;
         let clip = clip_box(colr, gid)?;
-        let explicit = clip.is_some();
-        let mut bounds = clip.unwrap_or(outlines);
-        self.begin_group(bounds)?;
+        self.begin_group(clip.unwrap_or(outlines))?;
         // Masks and sweep forms use local glyph coordinates. Drop the lookup table
         // once the complete color glyph has been emitted.
         let mut forms = brush::Forms::default();
         let mut backdrops = Vec::new();
         let mut events = 0usize;
         let mut foreground = None;
-        walk(
+        let bounds = walk(
             colr,
             &mut palette,
             root,
@@ -70,15 +68,10 @@ impl<W: Write> Page<'_, W> {
                 clip,
             },
             self.doc.colr_limits,
-            |event| {
+            |event, bounds| {
                 events += 1;
                 match event {
-                    Event::BeginMask(t) => {
-                        if !explicit {
-                            extend_bounds(&mut bounds, outlines, t)?;
-                        }
-                        self.begin_group(bounds)?;
-                    }
+                    Event::BeginMask(_) => self.begin_group(bounds)?,
                     Event::FinishMask(key, t) => {
                         self.set_group_bounds(bounds)?;
                         let art = self.end_group(Default::default())?;
@@ -118,9 +111,6 @@ impl<W: Write> Page<'_, W> {
                         mode.draw(self, bounds, backdrop, source)?;
                     }
                     Event::Clip(points) => {
-                        if !explicit {
-                            include_points(&mut bounds, points);
-                        }
                         let [a, b, c, d] = points;
                         self.content()
                             .save_state()
@@ -138,14 +128,11 @@ impl<W: Write> Page<'_, W> {
                     Event::Layer(key, t, brush) => {
                         if let Some(group) = self.layer_outline(id, face, key, outlines)? {
                             if events == 1
-                                && !explicit
+                                && clip.is_none()
                                 && t.is_identity()
                                 && matches!(brush, brush::Brush::Solid(None, 1.))
                             {
                                 foreground = Some(key);
-                            }
-                            if !explicit && !t.is_identity() {
-                                extend_bounds(&mut bounds, outlines, t)?;
                             }
                             self.content()
                                 .save_state()
@@ -421,8 +408,10 @@ fn walk<'a>(
         mut clip,
     }: Geometry,
     limits: ColrLimits,
-    mut emit: impl FnMut(Event<'a>) -> Result<()>,
-) -> Result<()> {
+    mut emit: impl FnMut(Event<'a>, Rect) -> Result<()>,
+) -> Result<Rect> {
+    let explicit = clip.is_some();
+    let mut bounds = clip.unwrap_or(outlines);
     let mut stack = vec![Step::Visit(root, Transform::default())];
     let mut active = HashSet::new();
     let mut left = limits.layers.unwrap_or(65536);
@@ -431,7 +420,21 @@ fn walk<'a>(
     // the paint budget. No PDF resources are needed for those operands.
     let mut discarded = 0;
     while let Some(step) = stack.pop() {
-        let mut send = |event| if discarded == 0 { emit(event) } else { Ok(()) };
+        let mut send = |event| {
+            if discarded != 0 {
+                return Ok(());
+            }
+            if !explicit {
+                match &event {
+                    Event::Layer(_, t, _) | Event::BeginMask(t) if !t.is_identity() => {
+                        extend_bounds(&mut bounds, outlines, *t)?
+                    }
+                    Event::Clip(points) => include_points(&mut bounds, *points),
+                    _ => {}
+                }
+            }
+            emit(event, bounds)
+        };
         let (paint, t) = match step {
             Step::Visit(p, t) => (p, t),
             Step::Discard(p, t) => {
@@ -451,11 +454,18 @@ fn walk<'a>(
                 }
                 continue;
             }
-            Step::Source => {
+            Step::Source(bounded) => {
                 send(Event::Source)?;
+                // The second operand only contributes within the first
+                // one's extent. Use the accumulated glyph bounds as a
+                // conservative rectangle, including transformed outlines.
+                if bounded && clip.is_none() {
+                    clip = Some(bounds);
+                }
                 continue;
             }
-            Step::Compose(mode) => {
+            Step::Compose(mode, previous) => {
+                clip = previous;
                 if discarded == 0 {
                     composite_depth -= 1;
                 }
@@ -516,7 +526,18 @@ fn walk<'a>(
                         stack.push(Step::Visit(source, t));
                     }
                     mode => {
-                        let mode = Composite::new(mode)?;
+                        let mut mode = Composite::new(mode)?;
+                        let mut first = backdrop;
+                        let mut second = source;
+                        let bounded = matches!(mode, Composite::Mask { .. });
+                        if let Composite::Mask { swap, invert } = &mut mode {
+                            // In is bounded by either operand. Out is bounded
+                            // only by the artwork, never by the inverted mask.
+                            if (if *invert { !*swap } else { is_brush(&first) }) && clip.is_none() {
+                                std::mem::swap(&mut first, &mut second);
+                                *swap = !*swap;
+                            }
+                        }
                         if discarded == 0 {
                             if composite_depth >= limits.max_composite_depth {
                                 return Err(invalid("COLR glyph exceeds composite depth budget"));
@@ -524,10 +545,10 @@ fn walk<'a>(
                             composite_depth += 1;
                         }
                         send(Event::Backdrop)?;
-                        stack.push(Step::Compose(mode));
-                        stack.push(Step::Visit(source, t));
-                        stack.push(Step::Source);
-                        stack.push(Step::Visit(backdrop, t));
+                        stack.push(Step::Compose(mode, clip));
+                        stack.push(Step::Visit(second, t));
+                        stack.push(Step::Source(bounded));
+                        stack.push(Step::Visit(first, t));
                     }
                 }
             }
@@ -606,7 +627,7 @@ fn walk<'a>(
         }
     }
 
-    Ok(())
+    Ok(bounds)
 }
 
 /// Check the COLR v1 paints used by a run before committing a page to a
@@ -694,8 +715,7 @@ impl ColrLimits {
             };
             colr.remaining = self.max_variation_work;
             let clip = clip_box(&mut colr, gid)?;
-            let mut bounds = clip.unwrap_or(outlines);
-            walk(
+            let bounds = walk(
                 &mut colr,
                 &mut palette,
                 root,
@@ -705,24 +725,10 @@ impl ColrLimits {
                     clip,
                 },
                 self,
-                |event| {
-                    match event {
-                        Event::Fill(_, area, brush) => brush.check(area)?,
-                        Event::Layer(_, t, brush) => {
-                            if clip.is_none() {
-                                extend_bounds(&mut bounds, outlines, t)?;
-                            }
-                            brush.check(outlines)?;
-                        }
-                        Event::Clip(points) if clip.is_none() => {
-                            include_points(&mut bounds, points)
-                        }
-                        Event::BeginMask(t) if clip.is_none() => {
-                            extend_bounds(&mut bounds, outlines, t)?
-                        }
-                        _ => {}
-                    }
-                    Ok(())
+                |event, _| match event {
+                    Event::Fill(_, area, brush) => brush.check(area),
+                    Event::Layer(_, _, brush) => brush.check(outlines),
+                    _ => Ok(()),
                 },
             )?;
             crate::PageSettings::new(bounds).validate()

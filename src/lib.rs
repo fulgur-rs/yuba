@@ -17,7 +17,8 @@ pub mod import;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{
-    ImageId, ImageOptions, JpegMetadata, PixelFormat, image_orientation, jpeg_metadata,
+    ImageId, ImageOptions, JpegMetadata, PixelFormat, gif_icc_bytes, image_orientation,
+    jpeg_metadata,
 };
 mod labels;
 mod number_tree;

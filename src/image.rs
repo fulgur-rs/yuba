@@ -40,6 +40,54 @@ impl<I: Iterator<Item = u8>> Read for Samples<I> {
     }
 }
 
+/// Size of the ICC application data preceding the first GIF frame, or zero
+/// if absent. Does not decode pixels or validate the profile itself.
+pub fn gif_icc_bytes(data: &[u8]) -> Result<usize> {
+    Ok(gif_profile_blocks(data)?.map_or(0, |(_, size)| size))
+}
+
+// Skip the global palette and whole extension sub-blocks. ICC identifiers
+// inside comments, palettes or compressed image data are not metadata.
+fn gif_profile_blocks(data: &[u8]) -> Result<Option<(&[u8], usize)>> {
+    let truncated = || invalid("truncated GIF header or extension");
+    if !data.starts_with(b"GIF89a") && !data.starts_with(b"GIF87a") {
+        return Err(invalid("invalid GIF signature"));
+    }
+    let flags = *data.get(10).ok_or_else(truncated)?;
+    let palette = if flags & 0x80 == 0 {
+        0
+    } else {
+        6 << (flags & 7)
+    };
+    let mut rest = data.get(13 + palette..).ok_or_else(truncated)?;
+    let mut profile = None;
+    while rest.starts_with(b"!") {
+        const ICC: &[u8] = b"!\xff\x0bICCRGBG1012";
+        let tagged = rest.starts_with(ICC);
+        rest = rest
+            .get(if tagged { ICC.len() } else { 2 }..)
+            .ok_or_else(truncated)?;
+        let start = rest;
+        let mut size = 0;
+        loop {
+            let (&n, tail) = rest.split_first().ok_or_else(truncated)?;
+            if n == 0 {
+                if tagged {
+                    if profile.is_some() || size == 0 {
+                        return Err(invalid("duplicate or empty GIF ICC profile"));
+                    }
+                    profile = Some((&start[..start.len() - rest.len()], size));
+                }
+                rest = tail;
+                break;
+            }
+            size += usize::from(n);
+            rest = tail.get(usize::from(n)..).ok_or_else(truncated)?;
+        }
+    }
+    Ok(profile)
+}
+
 // Inspect actual marker bodies, never marker-like bytes within another
 // segment. Bound APP2 data before the decoder copies and joins fragments.
 /// Metadata found before a JPEG's first scan. No samples are decoded.
@@ -585,7 +633,7 @@ impl<W: Write> Page<'_, W> {
 
 impl<W: Write> Document<W> {
     /// Embed a JPEG, PNG, GIF or WebP. Animated images use the first frame.
-    /// Embedded ICC profiles on JPEG, PNG and WebP images override document
+    /// Embedded ICC profiles before the first frame override document
     /// defaults. An incompatible profile returns an error. To override the
     /// embedded interpretation use [Self::register_image_with_options].
     /// Width and height limits are strict. Decoder allocation limits are best effort.
@@ -733,6 +781,22 @@ impl<W: Write> Document<W> {
             None
         } else {
             match encoded {
+                Some(ImageFormat::Gif) => {
+                    if let Some((mut blocks, size)) = gif_profile_blocks(data)? {
+                        if budget.max_alloc.is_some_and(|max| size as u64 > max) {
+                            return Err(invalid("GIF ICC profile exceeds image allocation budget"));
+                        }
+                        let mut bytes = Vec::with_capacity(size);
+                        while let Some((&n, rest)) = blocks.split_first() {
+                            let (part, next) = rest.split_at(usize::from(n));
+                            bytes.extend_from_slice(part);
+                            blocks = next;
+                        }
+                        Some(Cow::Owned(bytes))
+                    } else {
+                        None
+                    }
+                }
                 Some(ImageFormat::WebP) => webp_chunk(data, b"ICCP")?.map(Cow::Borrowed),
                 Some(ImageFormat::Png) if png_source::declares_profile(data) => Some(Cow::Owned(
                     decoder

@@ -1187,3 +1187,112 @@ fn image_orientation_reads_exif_without_decoding_pixels() -> std::io::Result<()>
     assert_eq!(yuba::image_orientation(INKS[0])?, None);
     Ok(())
 }
+
+#[test]
+fn gif_profile_survives_palette_expansion() -> Result<(), Box<dyn std::error::Error>> {
+    // GIF89a, one black pixel. Split the ICC application extension into sub-blocks.
+    fn gif(icc: &[u8]) -> Vec<u8> {
+        let mut bytes =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xff\x0bICCRGBG1012".to_vec();
+        for part in icc.chunks(255) {
+            bytes.push(part.len() as u8);
+            bytes.extend_from_slice(part);
+        }
+        bytes.extend_from_slice(b"\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;");
+        bytes
+    }
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let output = doc.register_icc_profile(yuba::SRGB)?;
+    doc.set_output_intent(output, yuba::OutputIntentSubtype::PDFA, "sRGB", None)?;
+    // Give the source a distinct creation year, keeping RGB channels.
+    let mut source = yuba::SRGB.to_vec();
+    source[24..26].copy_from_slice(&2024u16.to_be_bytes());
+    source[84..100].fill(0);
+    assert_ne!(source, yuba::SRGB);
+    let data = gif(&source);
+    let id = doc.register_image(&data, Default::default())?;
+    let options = yuba::ImageOptions {
+        profile: Some(output),
+        ..Default::default()
+    };
+    let overridden = doc.register_image_with_options(&data, Default::default(), options)?;
+    assert_ne!(id, overridden);
+    let invalid = gif(yuba::SGRAY);
+    assert!(doc.register_image(&invalid, Default::default()).is_err());
+    assert_eq!(
+        overridden,
+        doc.register_image_with_options(&invalid, Default::default(), options)?
+    );
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_alloc = Some(512);
+    assert!(doc.register_image(&data, limits).is_err());
+    let mut page = doc.start_page(10., 10.)?;
+    page.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+    page.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let page = flpdf::pages::page_refs(&mut pdf)?[0];
+    let images = pdf
+        .get_object_handle(page)
+        .try_get_key(b"/Resources")?
+        .try_get_key(b"/XObject")?
+        .try_get_dict_as_map()?;
+    assert_eq!(images.len(), 1);
+    let space = images
+        .values()
+        .next()
+        .unwrap()
+        .try_get_stream_dict()?
+        .try_get_key(b"/ColorSpace")?;
+    assert_eq!(space.try_get_array_item(0)?.try_get_name()?, b"/ICCBased");
+    let input = space.try_get_array_item(1)?;
+    let output = pdf
+        .root_handle()?
+        .try_get_key(b"/OutputIntents")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/DestOutputProfile")?;
+    for (profile, expected) in [(input, source.as_slice()), (output, yuba::SRGB)] {
+        assert_eq!(
+            profile
+                .try_get_stream_dict()?
+                .try_get_key(b"/N")?
+                .as_integer(),
+            Some(3)
+        );
+        assert_eq!(
+            profile
+                .get_stream_data(flpdf::DecodeLevel::Generalized)?
+                .as_slice(),
+            expected
+        );
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn gif_icc_scan_respects_extension_boundaries() {
+    let header = b"GIF89a\x01\0\x01\0\0\0\0";
+    let extension = b"!\xff\x0bICCRGBG1012\x02ab\x01c\0";
+    let mut bytes = header.to_vec();
+    bytes.extend([b'!', 0xfe, extension.len() as u8]);
+    bytes.extend(extension);
+    bytes.push(0);
+    assert_eq!(yuba::gif_icc_bytes(&bytes).unwrap(), 0);
+    let offset = bytes.len();
+    bytes.extend(extension);
+    for len in offset + 1..bytes.len() {
+        assert!(yuba::gif_icc_bytes(&bytes[..len]).is_err());
+    }
+    assert_eq!(yuba::gif_icc_bytes(&bytes).unwrap(), 3);
+    bytes.extend(extension);
+    assert!(yuba::gif_icc_bytes(&bytes).is_err());
+    bytes.insert(offset, b',');
+    assert_eq!(yuba::gif_icc_bytes(&bytes).unwrap(), 0);
+}

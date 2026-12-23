@@ -1224,3 +1224,110 @@ fn repeated_segment_still_checks_intermediate_filter_budget() -> Test {
     }
     Ok(())
 }
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn split_form_stops_reading_payloads_at_the_decode_budget() -> Test {
+    use std::{
+        cell::Cell,
+        io::{self, Read, Seek, SeekFrom},
+        rc::Rc,
+    };
+    struct Counted(Cursor<Vec<u8>>, Rc<Cell<usize>>);
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.set(self.1.get() + n);
+            Ok(n)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    let mut input = source();
+    let id = input.page_iter().next().unwrap();
+    let objects = (0..16)
+        .map(|_| {
+            Object::Reference(input.add_object(Stream::new(dictionary! {}, vec![b' '; 256 * 1024])))
+        })
+        .collect::<Vec<_>>();
+    input.get_dictionary_mut(id)?.set("Contents", objects);
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let size = bytes.len();
+    let count = Rc::new(Cell::new(0));
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(
+        Counted(Cursor::new(bytes), count.clone()),
+        Limits {
+            max_decoded_bytes: Some(10),
+            ..Default::default()
+        },
+    )?;
+    let err = doc.import_page(&mut src, 0).err().unwrap();
+    assert!(err.to_string().contains("decode budget"), "{err}");
+    assert!(
+        count.get() < size / 2,
+        "read {} of {size} bytes",
+        count.get()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
+    use std::io::{self, Read, Seek, SeekFrom};
+    struct Changing {
+        input: Cursor<Vec<u8>>,
+        offset: u64,
+        seen: bool,
+        fail: bool,
+    }
+    impl Read for Changing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.input.position();
+            let n = self.input.read(buf)?;
+            if (pos..self.input.position()).contains(&self.offset) {
+                if self.seen {
+                    if self.fail {
+                        return Err(io::Error::other("segment read failed"));
+                    }
+                    buf[(self.offset - pos) as usize] = b'Q';
+                }
+                self.seen = true;
+            }
+            Ok(n)
+        }
+    }
+    impl Seek for Changing {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.input.seek(to)
+        }
+    }
+    let mut input = source();
+    let id = input.page_iter().next().unwrap();
+    let a = input.add_object(Stream::new(dictionary! {}, vec![b' '; 256 * 1024]));
+    let b = input.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+    input
+        .get_dictionary_mut(id)?
+        .set("Contents", vec![Object::Reference(a), Object::Reference(b)]);
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    for (fail, message) in [(false, "content changed"), (true, "segment read failed")] {
+        let mut doc = Document::new(Vec::new())?;
+        let reader = Changing {
+            input: Cursor::new(bytes.clone()),
+            offset: 128 * 1024,
+            seen: false,
+            fail,
+        };
+        let mut src = doc.open_pdf_source(reader, Limits::default())?;
+        let err = doc.import_page(&mut src, 0).err().unwrap();
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}

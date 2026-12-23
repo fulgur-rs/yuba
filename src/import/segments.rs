@@ -6,7 +6,7 @@ use std::{borrow::Cow, io::Read};
 impl Data<'_> {
     pub(super) fn form_data<'s>(
         &'s self,
-        pdf: &'s lopdf::Document,
+        input: &'s Loaded<'s>,
         limits: Limits,
         check_ascii: bool,
     ) -> Result<FormData<'s>> {
@@ -18,7 +18,9 @@ impl Data<'_> {
             .unwrap_or(usize::MAX)
             .min(i32::MAX as usize);
         let mut reader = Segments {
-            pdf,
+            input,
+            #[cfg(feature = "flpdf")]
+            fingerprints: HashMap::new(),
             streams: self.streams.iter(),
             limit,
             remaining: limit,
@@ -82,11 +84,12 @@ impl FormData<'_> {
 }
 
 /// Combines page content streams, borrowing unfiltered input and reusing
-/// the same allocation for each decoded segment. The source is immutable
-/// between validation and replay.
+/// the same allocation for decoded segments. File input is fetched on demand.
 pub(super) struct Segments<'a> {
-    pdf: &'a lopdf::Document,
-    streams: std::slice::Iter<'a, &'a Stream>,
+    input: &'a Loaded<'a>,
+    #[cfg(feature = "flpdf")]
+    fingerprints: HashMap<ObjectId, blake3::Hash>,
+    streams: std::slice::Iter<'a, (ObjectId, &'a Stream)>,
     limit: usize,
     remaining: usize,
     scratch: Vec<u8>,
@@ -102,8 +105,22 @@ impl Segments<'_> {
         self.raw.unwrap_or(&self.scratch)
     }
 
+    fn payload<'a>(&mut self, _id: ObjectId, stream: &'a Stream) -> Result<Cow<'a, Stream>> {
+        #[cfg(feature = "flpdf")]
+        if let Some(reader) = self.input.reader {
+            let payload = reader.borrow_mut().segment(_id)?;
+            // A seekable file can change between validation and replay.
+            let hash = blake3::hash(&payload.content);
+            if *self.fingerprints.entry(_id).or_insert(hash) != hash {
+                return Err(invalid("PDF page content changed during import"));
+            }
+            return Ok(Cow::Owned(payload));
+        }
+        Ok(Cow::Borrowed(stream))
+    }
+
     fn advance(&mut self) -> Result<bool> {
-        let Some(stream) = self.streams.next() else {
+        let Some(&(id, stream)) = self.streams.next() else {
             return Ok(false);
         };
         self.pos = 0;
@@ -113,23 +130,29 @@ impl Segments<'_> {
             .remaining
             .checked_sub(usize::from(self.newline))
             .ok_or_else(exceeded)?;
-        if stream.dict.has(b"Filter") {
-            // Raw input borrows its own bytes, so it does not evict the
-            // last decoded stream. Check its largest stage on every use.
-            if let Some((cached, peak)) = self.cached
-                && std::ptr::eq(cached, *stream)
-            {
-                if peak > self.remaining {
-                    return Err(exceeded());
-                }
-            } else {
-                self.scratch.clear();
-                let peak = decode::append(self.pdf, stream, &mut self.scratch, self.remaining)?;
-                self.cached = Some((stream, peak));
+        self.raw = None;
+        if let Some((cached, peak)) = self.cached
+            && std::ptr::eq(cached, stream)
+        {
+            if peak > self.remaining {
+                return Err(exceeded());
             }
-            self.raw = None;
         } else {
-            self.raw = Some(&stream.content);
+            let source = self.payload(id, stream)?;
+            if source.dict.has(b"Filter") {
+                self.scratch.clear();
+                let peak =
+                    decode::append(&self.input.page, &source, &mut self.scratch, self.remaining)?;
+                self.cached = Some((stream, peak));
+            } else {
+                match source {
+                    Cow::Borrowed(raw) => self.raw = Some(&raw.content),
+                    Cow::Owned(raw) => {
+                        self.scratch = raw.content;
+                        self.cached = Some((stream, self.scratch.len()));
+                    }
+                }
+            }
         }
         self.remaining = self
             .remaining
@@ -174,7 +197,9 @@ fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
         "Contents"=>(0..64).map(|i| Object::Reference(if i%2==0 { raw } else { filtered })).collect::<Vec<_>>()
     });
     let data = Data::get(&pdf, page)?;
-    let FormData::Segmented(mut reader) = data.form_data(&pdf, Limits::default(), false)? else {
+    let mut input = Input::Parsed(&pdf);
+    let loaded = input.load(page, true)?;
+    let FormData::Segmented(mut reader) = data.form_data(&loaded, Limits::default(), false)? else {
         panic!("the complete decoded page was retained");
     };
     let mut block = [0; 137];

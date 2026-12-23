@@ -7,7 +7,7 @@ pub(super) struct Data<'a> {
     pub resources: Option<&'a Object>,
     pub group: Option<&'a Object>,
     pub contents: Option<&'a Object>,
-    pub(super) streams: Vec<&'a Stream>,
+    pub(super) streams: Vec<(ObjectId, &'a Stream)>,
 }
 fn get<'a>(dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
     dict.get(key).ok().filter(|x| !x.is_null())
@@ -77,7 +77,7 @@ impl<'a> Data<'a> {
         let contents = get(page, b"Contents");
         let mut streams = Vec::new();
         if let Some(o) = contents {
-            let append = |v: &'a Object| -> Result<&'a Stream> {
+            let append = |v: &'a Object| -> Result<(ObjectId, &'a Stream)> {
                 let id = v.as_reference().map_err(malformed)?;
                 let stream = pdf
                     .get_object(id)
@@ -86,7 +86,7 @@ impl<'a> Data<'a> {
                 if stream.dict.has(b"F") {
                     return Err(invalid("external PDF stream"));
                 }
-                Ok(stream)
+                Ok((id, stream))
             };
             match resolve(pdf, o)? {
                 Object::Array(items) => {
@@ -109,7 +109,7 @@ impl<'a> Data<'a> {
     }
     pub fn single(&self) -> Option<&'a Stream> {
         match self.streams.as_slice() {
-            [s] => Some(*s),
+            [(_, s)] => Some(*s),
             _ => None,
         }
     }

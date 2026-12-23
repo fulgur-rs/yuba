@@ -15,7 +15,7 @@ pub(super) struct Graph<'a> {
     pub ids: &'a mut HashMap<ObjectId, Ref>,
     pub limits: Limits,
     #[cfg(feature = "flpdf")]
-    pub reader: Option<&'a mut dyn reader::ReadSource>,
+    pub reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
 
 impl Graph<'_> {
@@ -64,8 +64,8 @@ impl Graph<'_> {
             #[cfg(feature = "flpdf")]
             let loaded;
             #[cfg(feature = "flpdf")]
-            let obj = if let Some(reader) = &mut self.reader {
-                loaded = reader.resource(old)?;
+            let obj = if let Some(reader) = self.reader {
+                loaded = reader.borrow_mut().resource(old)?;
                 Some(&loaded)
             } else {
                 obj

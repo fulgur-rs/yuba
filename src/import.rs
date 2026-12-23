@@ -25,13 +25,13 @@ mod reader;
 enum Input<'a> {
     Parsed(&'a lopdf::Document),
     #[cfg(feature = "flpdf")]
-    File(Box<dyn reader::ReadSource>),
+    File(Box<std::cell::RefCell<dyn reader::ReadSource>>),
 }
 
 struct Loaded<'a> {
     page: std::borrow::Cow<'a, lopdf::Document>,
     #[cfg(feature = "flpdf")]
-    reader: Option<&'a mut dyn reader::ReadSource>,
+    reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
 
 impl Input<'_> {
@@ -45,8 +45,8 @@ impl Input<'_> {
             }),
             #[cfg(feature = "flpdf")]
             Self::File(pdf) => Ok(Loaded {
-                page: Cow::Owned(pdf.page(_id, _form)?),
-                reader: Some(pdf.as_mut()),
+                page: Cow::Owned(pdf.get_mut().page(_id, _form)?),
+                reader: Some(pdf),
             }),
         }
     }
@@ -167,8 +167,7 @@ impl<W: Write> Document<W> {
         let data = Data::get(&input.page, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
-        let contents =
-            data.form_data(&input.page, source.limits, self.writer.ascii && !compress)?;
+        let contents = data.form_data(&input, source.limits, self.writer.ascii && !compress)?;
         let single = data.single();
         // Only an existing filter chain needs its references collected.
         let ascii = self.writer.ascii && single.is_some_and(|s| !s.content.is_ascii());

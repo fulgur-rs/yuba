@@ -1,4 +1,4 @@
-use super::{FieldGroup, Handle, widget_bounds};
+use super::{FieldGroup, Handle, State, widget_bounds};
 use crate::{Document, Page, PageSettings, StandardFont, TagId, invalid};
 use pdf_writer::{
     Content, Name, Rect, Ref, Str, TextStr,
@@ -139,7 +139,9 @@ impl<W: Write> Page<'_, W> {
         let parent = node.id;
         let spec = &field.1;
         let dims = [area.x2 - area.x1, area.y2 - area.y1];
-        let appearance = if let Some((_, id)) = node.last.filter(|(size, _)| *size == dims) {
+        let appearance = if let State::Text(size, id) = node.state
+            && size == dims
+        {
             id
         } else {
             let (id, resource) = self.text_appearance(dims, spec)?;
@@ -147,7 +149,7 @@ impl<W: Write> Page<'_, W> {
             if !fields.fonts.contains_key(&spec.key) {
                 fields.fonts.insert(spec.key.clone(), resource);
             }
-            fields.nodes[index].last = Some((dims, id));
+            fields.nodes[index].state = State::Text(dims, id);
             id
         };
         let id = self.annotation(tag, |a| {

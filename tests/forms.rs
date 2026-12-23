@@ -91,7 +91,7 @@ fn fields_require_unique_names_valid_owners_and_widgets() -> std::io::Result<()>
 #[cfg(feature = "verapdf")]
 #[test]
 #[ignore = "requires veraPDF and qpdf"]
-fn tagged_checkbox() -> Result<(), Box<dyn std::error::Error>> {
+fn tagged_checkbox_and_radio_buttons() -> Result<(), Box<dyn std::error::Error>> {
     use yuba::{Role, Tag, validation::*};
     let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
     let mut doc = Document::new_checked(
@@ -103,12 +103,43 @@ fn tagged_checkbox() -> Result<(), Box<dyn std::error::Error>> {
         verifier,
     )?;
     let field = doc.checkbox(None, "accepted", "Accepted", true)?;
+    let choice = doc.radio_group(
+        None,
+        "priority",
+        "Priority",
+        yuba::RadioOptions {
+            value: Some("High"),
+            default_value: Some("Low"),
+            no_toggle_off: true,
+            required: true,
+            mapping_name: Some("PriorityCode"),
+            ..Default::default()
+        },
+    )?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let mut tag = Tag::new(Role::Form);
     tag.alt = Some("Accepted".into());
     let tag = doc.tag(Some(&root), tag)?;
+    let mut tags = Vec::new();
+    for label in ["High", "Low"] {
+        let mut item = Tag::new(Role::Form);
+        item.alt = Some(label.into());
+        tags.push(doc.tag(Some(&root), item)?);
+    }
     let mut page = doc.start_page(100., 100.)?;
     page.checkbox(&field, area(), Some(&tag))?;
+    page.radio_button(
+        &choice,
+        "High",
+        PageBox::new(40., 10., 60., 30.),
+        Some(&tags[0]),
+    )?;
+    page.radio_button(
+        &choice,
+        "Low",
+        PageBox::new(70., 10., 90., 30.),
+        Some(&tags[1]),
+    )?;
     page.finish()?;
     let (pdf, errors) = doc.finish_checked(
         &yuba::Metadata {
@@ -124,7 +155,7 @@ fn tagged_checkbox() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(file.path(), pdf)?;
     assert!(
         std::process::Command::new("qpdf")
-            .arg("--check")
+            .args(["--suppress-recovery", "--check"])
             .arg(file.path())
             .status()?
             .success()
@@ -264,7 +295,7 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(file.path(), pdf)?;
     assert!(
         std::process::Command::new("qpdf")
-            .arg("--check")
+            .args(["--suppress-recovery", "--check"])
             .arg(file.path())
             .status()?
             .success()
@@ -369,4 +400,156 @@ fn reject_overflowing_widget_extent() -> std::io::Result<()> {
     page.finish()?;
     doc.finish()?;
     Ok(())
+}
+
+#[test]
+fn radio_widgets_match_field_values_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+    for in_unison in [false, true] {
+        let mut doc = Document::new_ascii(Vec::new(), (1, 7))?;
+        let parent = doc.field_group(None, "review")?;
+        let field = doc.radio_group(
+            Some(&parent),
+            "status",
+            "Status",
+            yuba::RadioOptions {
+                value: Some("accepted"),
+                default_value: Some("in progress"),
+                in_unison,
+                ..Default::default()
+            },
+        )?;
+        let label = "優先度".repeat(20);
+        for choice in ["accepted", "in progress", "accepted"] {
+            let mut page = doc.start_page(100., 100.)?;
+            page.radio_button_with_label(&field, choice, &label, area(), None)?;
+            page.finish()?;
+        }
+        assert_eq!(doc.stats().widgets, 3);
+        let bytes = doc.finish()?;
+        assert!(bytes.is_ascii());
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/V /accepted") && raw.contains("/DV /in#20progress"));
+        assert_eq!(
+            raw.matches("/AS /accepted").count(),
+            if in_unison { 2 } else { 1 }
+        );
+        assert_eq!(raw.matches("/Subtype /Form").count(), 2);
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut form = flpdf::AcroFormDocumentHelper::new(&mut pdf)?;
+        let id = *form
+            .get_fields_with_qualified_name("review.status")?
+            .first()
+            .unwrap();
+        let field = pdf.get_object_handle(id);
+        let flags = field.try_get_key(b"/Ff")?.try_get_int_value()?;
+        assert_eq!(flags, (1 << 15) | if in_unison { 1 << 25 } else { 0 });
+        let kids = field.try_get_key(b"/Kids")?;
+        assert_eq!(kids.try_get_array_n_items()?, 3);
+        for i in 0..3 {
+            let widget = kids.try_get_array_item(i)?;
+            let contents = widget.try_get_key(b"/Contents")?.try_get_string_value()?;
+            assert_eq!(&contents[..2], &[0xfe, 0xff]);
+            assert_eq!(
+                &contents[2..],
+                &label
+                    .encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<_>>()
+            );
+            assert!(widget.try_get_key(b"/Parent")?.is_same_object_as(&field));
+            let selected = widget.try_get_key(b"/AS")?.try_get_name()?
+                == field.try_get_key(b"/V")?.try_get_name()?;
+            assert_eq!(selected, i == 0 || (i == 2 && in_unison));
+        }
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
+fn radio_checks_ownership_versions_names_and_unresolved_states() -> std::io::Result<()> {
+    use yuba::RadioOptions;
+    let mut doc = Document::new_ascii(Vec::new(), (1, 4))?;
+    for invalid in [
+        RadioOptions {
+            value: Some("Off"),
+            ..Default::default()
+        },
+        RadioOptions {
+            default_value: Some(""),
+            ..Default::default()
+        },
+        RadioOptions {
+            in_unison: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(doc.radio_group(None, "status", "Status", invalid).is_err());
+    }
+    let field = doc.radio_group(None, "status", "Status", Default::default())?;
+    let mut other = Document::new(Vec::new())?;
+    let mut page = other.start_page(100., 100.)?;
+    assert!(page.radio_button(&field, "yes", area(), None).is_err());
+    page.finish()?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(page.radio_button(&field, "Off", area(), None).is_err());
+    page.radio_button(&field, "yes", area(), None)?;
+    page.finish()?;
+    assert!(String::from_utf8_lossy(&doc.finish()?).contains("/AS /Off"));
+    for (value, default_value) in [(Some("unknown"), None), (None, Some("unknown"))] {
+        let mut doc = Document::new(Vec::new())?;
+        let field = doc.radio_group(
+            None,
+            "status",
+            "Status",
+            RadioOptions {
+                value,
+                default_value,
+                ..Default::default()
+            },
+        )?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.radio_button(&field, "yes", area(), None)?;
+        page.finish()?;
+        drop(field);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn radio_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let field = doc.radio_group(
+        None,
+        "answer",
+        "回答",
+        yuba::RadioOptions {
+            value: Some("はい"),
+            ..Default::default()
+        },
+    )?;
+    let mut page = doc.start_page(120., 100.)?;
+    page.radio_button(&field, "はい", PageBox::new(10., 10., 50., 50.), None)?;
+    page.radio_button(&field, "いいえ", PageBox::new(70., 10., 110., 50.), None)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        100,
+        &[
+            (30, 70, [0; 3]),
+            (90, 70, [255; 3]),
+            (12, 70, [0; 3]),
+            (72, 70, [0; 3]),
+        ],
+        30,
+    )
 }

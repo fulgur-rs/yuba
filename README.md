@@ -251,6 +251,35 @@ fn review(out: impl std::io::Write) -> std::io::Result<()> {
 
 この例の 2 ページは同じ `review.approved` の値を共有します。各ページに独立した値が必要なら項目を分けます。Tagged PDF では各ウィジェットに `Role::Form` のタグを渡します。ウィジェットはページごとに出力し、項目の親子関係と参照を文書の終端まで保持します。空のグループや未配置の項目が残ると文書の確定に失敗します。
 
+### ラジオボタン
+
+`Document::radio_group` で現在値とリセット時の値を指定し、各ページで `Page::radio_button` を呼びます。選択肢には日本語も使えます。未選択は `None` で表し、予約名の `Off` は使えません。古い PDF ビューアーとの互換性を重視する場合は、値を UTF-8 で 127 バイト以内に収め、長い説明を `Page::radio_button_with_label` の `label` に指定してください。選択肢のラベルは本文にも描いてください。
+
+```rust
+fn priority(out: impl std::io::Write) -> std::io::Result<()> {
+    use yuba::{Document, PageBox, RadioOptions, StandardFont};
+    let mut doc = Document::new(out)?;
+    let priority = doc.radio_group(None, "priority", "Priority", RadioOptions {
+        value: Some("High"),
+        default_value: Some("Low"),
+        no_toggle_off: true,
+        ..Default::default()
+    })?;
+    let mut page = doc.start_page(180., 100.)?;
+    for (value, y) in [("High", 60.), ("Low", 20.)] {
+        page.radio_button(&priority, value, PageBox::new(20., y, 40., y + 20.), None)?;
+        page.draw_standard_text(StandardFont::Helvetica, 12., [48., y + 6.], value)?;
+    }
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+```
+
+同じ項目を複数ページに配置できます。現在値と一致するボタンが複数ある場合、Yuba は最初の一つに選択済みの外観を指定します。PDF 1.5 以降は `in_unison: true` で同じ値のボタンを連動させられます。指定した現在値とリセット時の値に対応するボタンがない場合、文書の確定に失敗します。Tagged PDF ではボタンごとに `Role::Form` を割り当てます。
+
+Poppler GLib 26.08.0 のフォーム操作 API では、`in_unison: false` でも同じ値のボタンが連動します。独立した選択肢には異なる値を使ってください。`radio_button_with_label` で値を `High` と `High2` に分け、同じラベルを指定した場合は、初期選択、切り替え、リセットの各段階で一つだけが選択されることを確認しました。
+
 ### 単一行のテキスト欄
 
 ```rust

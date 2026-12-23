@@ -1,10 +1,12 @@
 //! Emit widgets with each page. Complete the field hierarchy at document end.
+mod radio;
 mod text;
 use crate::{Document, Page, TagId, Writer, invalid};
 use pdf_writer::{
     Name, Rect, Ref, TextStr,
     types::{AnnotationFlags, AnnotationType, CheckBoxState, FieldType},
 };
+pub use radio::{RadioGroup, RadioOptions};
 use std::{
     collections::BTreeMap,
     io::{Result, Write},
@@ -41,13 +43,23 @@ pub(crate) struct Fields {
     nodes: Vec<Node>,
     widgets: usize,
     appearances: Option<[Ref; 2]>,
+    radio_appearances: Option<[Ref; 2]>,
     fonts: BTreeMap<String, Ref>,
 }
 struct Node {
     id: Ref,
     kids: Vec<Ref>,
     array: Ref,
-    last: Option<([f32; 2], Ref)>,
+    state: State,
+}
+#[derive(Clone, Copy)]
+enum State {
+    Empty,
+    Text([f32; 2], Ref),
+    Radio {
+        pending_value: bool,
+        pending_default: bool,
+    },
 }
 
 impl<W: Write> Document<W> {
@@ -87,7 +99,7 @@ impl<W: Write> Document<W> {
             id,
             array,
             kids: Vec::new(),
-            last: None,
+            state: State::Empty,
         });
         Ok(Handle {
             owner: self.owner.clone(),
@@ -149,29 +161,48 @@ impl<W: Write> Page<'_, W> {
     pub fn checkbox(&mut self, field: &Checkbox, area: Rect, tag: Option<&TagId>) -> Result<Ref> {
         let index = field.0.index(&self.doc.owner)?;
         widget_bounds(area)?;
+        self.button(index, area, tag, "Yes", field.1, None)
+    }
+
+    fn button(
+        &mut self,
+        index: usize,
+        area: Rect,
+        tag: Option<&TagId>,
+        value: &str,
+        checked: bool,
+        radio_label: Option<&str>,
+    ) -> Result<Ref> {
         let fields = self.doc.fields.as_mut().unwrap();
-        let node = &fields.nodes[index];
-        let parent = node.id;
-        let checked = field.1;
-        let [off, on] = match fields.appearances {
-            Some(pair) => pair,
+        let parent = fields.nodes[index].id;
+        let pair = if radio_label.is_some() {
+            &mut fields.radio_appearances
+        } else {
+            &mut fields.appearances
+        };
+        let [off, on] = match *pair {
+            Some(ids) => ids,
             None => {
-                let pair = [self.doc.writer.reserve()?, self.doc.writer.reserve()?];
-                fields.appearances = Some(pair);
-                pair
+                let ids = [self.doc.writer.reserve()?, self.doc.writer.reserve()?];
+                *pair = Some(ids);
+                ids
             }
         };
+        let name = Name(value.as_bytes());
         let id = self.annotation(tag, |a| {
             a.subtype(AnnotationType::Widget)
                 .rect(area)
                 .parent(parent)
                 .flags(AnnotationFlags::PRINT)
-                .appearance_state(if checked { Name(b"Yes") } else { Name(b"Off") });
+                .appearance_state(if checked { name } else { Name(b"Off") });
+            if let Some(label) = radio_label {
+                a.contents(TextStr(label));
+            }
             a.appearance()
                 .normal()
                 .streams()
                 .pair(Name(b"Off"), off)
-                .pair(Name(b"Yes"), on);
+                .pair(name, on);
         })?;
         self.doc.fields.as_mut().unwrap().add_widget(index, id);
         Ok(id)
@@ -197,19 +228,36 @@ impl Fields {
         if self.nodes.iter().any(|node| node.kids.is_empty()) {
             return Err(invalid("empty field group or missing widget"));
         }
+        if self.nodes.iter().any(|node| {
+            matches!(
+                node.state,
+                State::Radio {
+                    pending_value: true,
+                    ..
+                } | State::Radio {
+                    pending_default: true,
+                    ..
+                }
+            )
+        }) {
+            return Err(invalid("radio value has no matching widget"));
+        }
         if let Some([off, on]) = self.appearances {
             for (id, ops) in [
                 (off, "0 G 1 1 18 18 re S"),
                 (on, "0 G 1 1 18 18 re S 2 w 4 10 m 8 5 l 16 15 l S"),
             ] {
-                let data = w.stream_data(ops.as_bytes())?;
-                w.object(id, |c| {
-                    let mut form = c.form_xobject(id, data.bytes());
-                    form.bbox(Rect::new(0., 0., 20., 20.));
-                    colors.resources(&mut form.resources(), Default::default());
-                    data.filters(&mut form, None);
-                })?;
+                appearance(w, colors, id, ops.as_bytes())?;
             }
+        }
+        if let Some([off, on]) = self.radio_appearances {
+            appearance(w, colors, off, radio::RING.as_bytes())?;
+            appearance(
+                w,
+                colors,
+                on,
+                format!("{} {}", radio::RING, radio::DOT).as_bytes(),
+            )?;
         }
         for node in self.nodes {
             w.object(node.array, |c| {
@@ -240,4 +288,20 @@ impl FormResources {
             }
         }
     }
+}
+
+fn appearance(
+    w: &mut Writer<impl Write>,
+    colors: crate::color::Defaults,
+    id: Ref,
+    ops: &[u8],
+) -> Result<()> {
+    let data = w.stream_data(ops)?;
+    w.object(id, |c| {
+        let mut form = c.form_xobject(id, data.bytes());
+        form.bbox(Rect::new(0., 0., 20., 20.));
+        colors.resources(&mut form.resources(), Default::default());
+        data.filters(&mut form, None);
+    })?;
+    Ok(())
 }

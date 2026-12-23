@@ -236,3 +236,36 @@ impl<W: Write> Page<'_, W> {
         Ok(())
     }
 }
+
+// Share the image and CharProc. Its resource name must match the one
+// referenced by the original CharProc, even in this single-code font.
+pub(super) fn alias(
+    banks: &[Bank],
+    cid: u16,
+    w: &mut Writer<impl Write>,
+    id: Ref,
+    unicode: Ref,
+) -> Result<u8> {
+    let index = usize::from(cid);
+    let code = (index % CAPACITY + 1) as u8;
+    let entry = &banks[index / CAPACITY].entries[index % CAPACITY];
+    let key = format!("G{code}");
+    let name = Name(key.as_bytes());
+    w.object(id, |c| {
+        let mut f = c.type3_font(id);
+        let [x, y, r, t] = entry.bounds;
+        f.bbox(Rect::new(x, y, r, t))
+            .matrix([0.001, 0., 0., 0.001, 0., 0.])
+            .first_char(code)
+            .last_char(code)
+            .widths([entry.width])
+            .to_unicode(unicode);
+        f.encoding_custom().differences().consecutive(code, [name]);
+        f.char_procs().pair(name, entry.proc);
+        let mut resources = f.resources();
+        if let Some(image) = entry.image {
+            resources.x_objects().pair(name, image);
+        }
+    })?;
+    Ok(code)
+}

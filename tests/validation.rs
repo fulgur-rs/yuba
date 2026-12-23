@@ -1371,7 +1371,7 @@ fn checked_font_rules_follow_profile_and_final_mappings() {
             targets,
             &[
                 (0, "?", None),
-                (1, "", Some("山")),
+                (1, "", None),
                 (2, "ab\u{fffe}", None),
                 (3, "\0", None),
             ],
@@ -1402,6 +1402,22 @@ fn checked_font_rules_follow_profile_and_final_mappings() {
                 "{profile:?}"
             );
         }
+    }
+    // PDF/A-1 writes the replacement directly into ToUnicode. In newer
+    // versions a marked-content replacement leaves the glyph unmapped.
+    for archive in [A1a, A2a] {
+        let issues = check(
+            Targets {
+                archive: Some(archive),
+                ua1: false,
+            },
+            &[(1, "", Some("山"))],
+        );
+        assert_eq!(
+            issues.iter().any(|d| d.rule == "yuba.missing-unicode"),
+            archive == A2a,
+            "{issues:?}"
+        );
     }
     let valid = check(
         Targets::UA1,

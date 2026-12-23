@@ -127,6 +127,8 @@ With the default `text` feature, call `page.draw_text(font, 18., [40., 530.], "æ
 
 Pass shaped glyphs to `draw_glyphs` or `draw_glyphs_iter`. For consecutive glyphs with the same key, `draw_clustered_glyphs` assigns the first extraction string once. Use `draw_glyphs_with_actual_text` to provide text for a whole range. When a line spans pages, use `draw_glyph_outlines` on all but the page responsible for extraction to avoid duplicates. These APIs work with `default-features = false`.
 
+PDF 1.4 (including PDF/A-1) uses `ToUnicode` for replacement text. When the same glyph needs a different mapping, Yuba shares its embedded program across font dictionaries. Each glyph in a cluster or replacement run needs at least one Unicode scalar, with variation selectors kept alongside the preceding scalar. For shorter replacements, select PDF 1.5 or later to use marked-content `ActualText`.
+
 Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Yuba uses `TJ` to adjust spacing within a batch. Changes of baseline and `ActualText` boundaries start a new batch. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
 
 `stroke_clustered_glyphs` strokes extractable text. Pass `true` as the last argument to fill with the current color before stroking. To stroke first, call `stroke_glyph_outlines` followed by `draw_clustered_glyphs`. Only the fill contributes text for extraction.

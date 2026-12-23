@@ -54,12 +54,15 @@ pub struct ColrLimits {
     /// Nested masks or blends, excluding simple ordered layers.
     /// Deeply nested PDF forms can lose content in some viewers.
     pub max_composite_depth: usize,
+    /// Sum of region counts times axis counts for variable paints per glyph.
+    pub max_variation_work: usize,
 }
 impl Default for ColrLimits {
     fn default() -> Self {
         Self {
             layers: None,
             max_composite_depth: 32,
+            max_variation_work: 1 << 22,
         }
     }
 }
@@ -102,13 +105,7 @@ impl<W: Write> Page<'_, W> {
         let bytes = data.as_ref().as_ref();
         let raw =
             FontRef::from_index(bytes, font.index).map_err(|_| invalid("invalid color font"))?;
-        let mut face = Face::parse(bytes, font.index).map_err(|_| invalid("invalid color face"))?;
-        if face.is_variable() {
-            for (tag, v) in &font.axes {
-                face.set_variation(Tag::from_bytes(tag), *v)
-                    .ok_or_else(|| invalid("unsupported variation coordinates"))?;
-            }
-        }
+        let face = face_instance(bytes, font.index, &font.axes)?;
         let art = if color.colr {
             self.colr_glyph(id, &raw, &face, gid, palette)?
         } else {

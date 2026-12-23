@@ -2,9 +2,12 @@
 //! large branch factor cannot multiply the size of the pending stack.
 mod brush;
 mod composite;
+mod instance;
 use super::*;
 use composite::Composite;
+use instance::Instance;
 use read_fonts::tables::colr::{ClipBox, Colr, CompositeMode, Paint};
+use read_fonts::tables::variations::FloatItemDeltaTarget;
 use std::collections::HashSet;
 use tiny_skia_path::Transform;
 
@@ -44,13 +47,15 @@ impl<W: Write> Page<'_, W> {
             b.x_max.into(),
             b.y_max.into(),
         );
+        let colr = &mut Instance::new(colr.clone(), face)?;
+        colr.remaining = self.doc.colr_limits.max_variation_work;
         let clip = clip_box(colr, gid)?;
         let explicit = clip.is_some();
         let mut bounds = clip.unwrap_or(outlines);
         self.begin_group(bounds)?;
-        // Mask forms use local glyph coordinates. Drop the lookup table
+        // Masks and sweep forms use local glyph coordinates. Drop the lookup table
         // once the complete color glyph has been emitted.
-        let mut masks = HashMap::new();
+        let mut forms = brush::Forms::default();
         let mut backdrops = Vec::new();
         walk(
             colr,
@@ -94,7 +99,7 @@ impl<W: Write> Page<'_, W> {
                             self.content()
                                 .save_state()
                                 .transform(crate::paint::matrix(t));
-                            brush.draw(self, &group, outlines, &mut masks)?;
+                            brush.draw(self, &group, outlines, &mut forms)?;
                             self.content().restore_state();
                         }
                     }
@@ -107,26 +112,32 @@ impl<W: Write> Page<'_, W> {
     }
 }
 
-fn clip_box(colr: &Colr<'_>, gid: u16) -> Result<Option<Rect>> {
+fn clip_box(colr: &mut Instance<'_>, gid: u16) -> Result<Option<Rect>> {
     if colr.clip_list().is_none() {
         return Ok(None);
     }
-    match colr.v1_clip_box(gid.into()).map_err(bad)? {
-        Some(ClipBox::Format1(c)) => {
-            let rect = Rect::new(
-                c.x_min().to_i16().into(),
-                c.y_min().to_i16().into(),
-                c.x_max().to_i16().into(),
-                c.y_max().to_i16().into(),
-            );
-            if rect.x1 >= rect.x2 || rect.y1 >= rect.y2 {
-                return Err(invalid("invalid COLR clip"));
-            }
-            Ok(Some(rect))
+    let rect = match colr.v1_clip_box(gid.into()).map_err(bad)? {
+        Some(ClipBox::Format1(c)) => Rect::new(
+            c.x_min().to_i16().into(),
+            c.y_min().to_i16().into(),
+            c.x_max().to_i16().into(),
+            c.y_max().to_i16().into(),
+        ),
+        Some(ClipBox::Format2(c)) => {
+            let [x, y, r, t] = colr.deltas(c.var_index_base())?;
+            Rect::new(
+                c.x_min().apply_float_delta(x).floor(),
+                c.y_min().apply_float_delta(y).floor(),
+                c.x_max().apply_float_delta(r).ceil(),
+                c.y_max().apply_float_delta(t).ceil(),
+            )
         }
-        Some(_) => Err(unsupported("unsupported variable COLR clip")),
-        None => Ok(None),
+        None => return Ok(None),
+    };
+    if rect.x1 >= rect.x2 || rect.y1 >= rect.y2 {
+        return Err(invalid("invalid COLR clip"));
     }
+    Ok(Some(rect))
 }
 
 fn corners(r: Rect, t: Transform) -> Result<[tiny_skia_path::Point; 4]> {
@@ -154,13 +165,13 @@ fn extend_bounds(bounds: &mut Rect, source: Rect, t: Transform) -> Result<()> {
     Ok(())
 }
 
-fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
+fn transform<'a>(p: Paint<'a>, colr: &mut Instance<'_>) -> Result<(Paint<'a>, Transform)> {
     use read_fonts::types::FWord;
     let f = |v: FWord| f32::from(v.to_i16());
-    let around = |t: Transform, x: FWord, y: FWord| {
-        Transform::from_translate(f(x), f(y))
+    let around = |t: Transform, x: f32, y: f32| {
+        Transform::from_translate(x, y)
             .pre_concat(t)
-            .pre_translate(-f(x), -f(y))
+            .pre_translate(-x, -y)
     };
     let skew = |x: f32, y: f32| {
         Transform::from_skew(
@@ -168,6 +179,14 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
             (y * 180.).to_radians().tan(),
         )
     };
+    // Variable fields occur in delta-set order. Each field type determines
+    // its own fixed-point scale, including mixed angle/coordinate records.
+    macro_rules! values {
+        ($record:ident, $($field:ident),+) => {{
+            let [$($field),+] = colr.deltas($record.var_index_base())?;
+            [$($record.$field().apply_float_delta($field)),+]
+        }};
+    }
     let result = match p {
         Paint::Skew(v) => (
             v.paint(),
@@ -177,10 +196,65 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
             v.paint(),
             around(
                 skew(v.x_skew_angle().to_f32(), v.y_skew_angle().to_f32()),
-                v.center_x(),
-                v.center_y(),
+                f(v.center_x()),
+                f(v.center_y()),
             ),
         ),
+        Paint::VarTransform(v) => {
+            let m = v.transform().map_err(bad)?;
+            let [xx, yx, xy, yy, dx, dy] = values!(m, xx, yx, xy, yy, dx, dy);
+            (v.paint(), Transform::from_row(xx, yx, xy, yy, dx, dy))
+        }
+        Paint::VarTranslate(v) => {
+            let [dx, dy] = values!(v, dx, dy);
+            (v.paint(), Transform::from_translate(dx, dy))
+        }
+        Paint::VarScale(v) => {
+            let [scale_x, scale_y] = values!(v, scale_x, scale_y);
+            (v.paint(), Transform::from_scale(scale_x, scale_y))
+        }
+        Paint::VarScaleAroundCenter(v) => {
+            let [scale_x, scale_y, center_x, center_y] =
+                values!(v, scale_x, scale_y, center_x, center_y);
+            (
+                v.paint(),
+                around(Transform::from_scale(scale_x, scale_y), center_x, center_y),
+            )
+        }
+        Paint::VarScaleUniform(v) => {
+            let [scale] = values!(v, scale);
+            (v.paint(), Transform::from_scale(scale, scale))
+        }
+        Paint::VarScaleUniformAroundCenter(v) => {
+            let [scale, center_x, center_y] = values!(v, scale, center_x, center_y);
+            (
+                v.paint(),
+                around(Transform::from_scale(scale, scale), center_x, center_y),
+            )
+        }
+        Paint::VarRotate(v) => {
+            let [angle] = values!(v, angle);
+            (v.paint(), Transform::from_rotate(angle * 180.))
+        }
+        Paint::VarRotateAroundCenter(v) => {
+            let [angle, center_x, center_y] = values!(v, angle, center_x, center_y);
+            (
+                v.paint(),
+                Transform::from_rotate_at(angle * 180., center_x, center_y),
+            )
+        }
+        Paint::VarSkew(v) => {
+            let [x_skew_angle, y_skew_angle] = values!(v, x_skew_angle, y_skew_angle);
+            (v.paint(), skew(x_skew_angle, y_skew_angle))
+        }
+        Paint::VarSkewAroundCenter(v) => {
+            let [x_skew_angle, y_skew_angle, center_x, center_y] =
+                values!(v, x_skew_angle, y_skew_angle, center_x, center_y);
+            (
+                v.paint(),
+                around(skew(x_skew_angle, y_skew_angle), center_x, center_y),
+            )
+        }
         Paint::Translate(v) => (v.paint(), Transform::from_translate(f(v.dx()), f(v.dy()))),
         Paint::Transform(v) => {
             let m = v.transform().map_err(bad)?;
@@ -204,8 +278,8 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
             v.paint(),
             around(
                 Transform::from_scale(v.scale_x().to_f32(), v.scale_y().to_f32()),
-                v.center_x(),
-                v.center_y(),
+                f(v.center_x()),
+                f(v.center_y()),
             ),
         ),
         Paint::ScaleUniform(v) => (
@@ -216,8 +290,8 @@ fn transform(p: Paint<'_>) -> Result<(Paint<'_>, Transform)> {
             v.paint(),
             around(
                 Transform::from_scale(v.scale().to_f32(), v.scale().to_f32()),
-                v.center_x(),
-                v.center_y(),
+                f(v.center_x()),
+                f(v.center_y()),
             ),
         ),
         Paint::Rotate(v) => (v.paint(), Transform::from_rotate(v.angle().to_f32() * 180.)),
@@ -240,7 +314,7 @@ enum Event<'a> {
 }
 
 fn walk<'a>(
-    colr: &Colr<'a>,
+    colr: &mut Instance<'a>,
     palette: &mut Palette<'a>,
     root: Paint<'a>,
     count: u16,
@@ -374,14 +448,15 @@ fn walk<'a>(
                 if key >= count {
                     return Err(invalid("invalid layer glyph"));
                 }
-                let Some(brush) = brush::resolve(g.paint().map_err(bad)?, palette, &mut left)?
+                let Some(brush) =
+                    brush::resolve(g.paint().map_err(bad)?, colr, palette, &mut left)?
                 else {
                     continue;
                 };
                 send(Event::Layer(key, t, brush))?;
             }
             other => {
-                let (child, local) = transform(other)?;
+                let (child, local) = transform(other, colr)?;
                 let combined = t.pre_concat(local);
                 if !combined.is_finite() {
                     return Err(invalid("non-finite COLR transform"));
@@ -438,9 +513,22 @@ impl ColrLimits {
         glyphs: impl IntoIterator<Item = u16>,
         foreground: [u8; 3],
     ) -> Result<bool> {
+        self.check_instance(data, index, palette, &[], glyphs, foreground)
+    }
+
+    /// Check the same user-space variation axes as [Document::register_font].
+    pub fn check_instance(
+        self,
+        data: &[u8],
+        index: u32,
+        palette: u16,
+        axes: &[([u8; 4], f32)],
+        glyphs: impl IntoIterator<Item = u16>,
+        foreground: [u8; 3],
+    ) -> Result<bool> {
         let raw = FontRef::from_index(data, index).map_err(bad)?;
-        let face = Face::parse(data, index).map_err(|_| invalid("invalid color face"))?;
-        let colr = raw.colr().map_err(bad)?;
+        let face = face_instance(data, index, axes)?;
+        let mut colr = Instance::new(raw.colr().map_err(bad)?, &face)?;
         if colr.version() != 1 {
             return Err(invalid("expected COLR v1"));
         }
@@ -464,10 +552,11 @@ impl ColrLimits {
             let Some((root, _)) = colr.v1_base_glyph(gid.into()).map_err(bad)? else {
                 return Ok(());
             };
-            let clip = clip_box(&colr, gid)?;
+            colr.remaining = self.max_variation_work;
+            let clip = clip_box(&mut colr, gid)?;
             let mut bounds = clip.unwrap_or(outlines);
             walk(
-                &colr,
+                &mut colr,
                 &mut palette,
                 root,
                 face.number_of_glyphs(),

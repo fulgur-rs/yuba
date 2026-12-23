@@ -76,14 +76,7 @@ impl<W: Write> Page<'_, W> {
         let layered = font.color.is_some() && stroke.is_none();
         // Borrow the original bytes independently of page flushing.
         let data = font.data.clone();
-        let mut face = Face::parse(data.as_ref().as_ref(), font.index)
-            .map_err(|_| invalid("invalid font face"))?;
-        if face.is_variable() {
-            for (tag, v) in &font.axes {
-                face.set_variation(Tag::from_bytes(tag), *v)
-                    .ok_or_else(|| invalid("unsupported variation coordinates"))?;
-            }
-        }
+        let face = face_instance(data.as_ref().as_ref(), font.index, &font.axes)?;
         let scale = size / f32::from(face.units_per_em());
         let mut outline = Outline::default();
         if let Some(style) = stroke {

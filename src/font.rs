@@ -23,6 +23,22 @@ use ttf_parser::{Face, GlyphId, Tag};
 
 pub(crate) const SEGMENT_GLYPHS: usize = 1024;
 
+// Keep color preflight, glyph outlines and paint coordinates on the same
+// normalized location, including avar remapping performed by ttf-parser.
+fn face_instance<'a>(bytes: &'a [u8], index: u32, axes: &[([u8; 4], f32)]) -> Result<Face<'a>> {
+    let mut face = Face::parse(bytes, index).map_err(|_| invalid("invalid font face"))?;
+    for (tag, value) in axes {
+        if !value.is_finite() {
+            return Err(invalid("invalid variation coordinate"));
+        }
+        if face.is_variable() {
+            face.set_variation(Tag::from_bytes(tag), *value)
+                .ok_or_else(|| invalid("unsupported variation coordinates"))?;
+        }
+    }
+    Ok(face)
+}
+
 /// Stroke paint for glyph outlines.
 #[derive(Clone, Copy, Debug)]
 pub enum GlyphStroke<'a> {

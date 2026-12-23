@@ -614,3 +614,5 @@ fn font_index_preserves_source_palette_and_axis_identity() -> Test {
     assert_eq!(Arc::strong_count(&data), 258);
     Ok(())
 }
+#[path = "color_fonts/variations.rs"]
+mod variations;

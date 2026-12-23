@@ -175,13 +175,11 @@ fn nested_clip_moves_with_reference_and_ends_before_sibling() -> Test {
 }
 
 #[test]
-fn reject_nested_variable_clip_and_out_of_range_base() -> Test {
-    for data in [nested(2, 2), nested(9, 1)] {
-        let mut doc = Document::new(Vec::new())?;
-        let id = doc.register_font(data, 0, &[])?;
-        let mut p = doc.start_page(100., 100.)?;
-        assert!(p.draw_glyphs(id, 100., &[GLYPH]).is_err());
-    }
+fn reject_out_of_range_base() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(nested(9, 1), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    assert!(p.draw_glyphs(id, 100., &[GLYPH]).is_err());
     Ok(())
 }
 
@@ -362,13 +360,16 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
     let bad = layered(&[11, 0, 1]);
     let inspect = |f: &[u8], ids: Vec<u16>| yuba::check_colr_v1(f, 0, 0, ids, None);
     inspect(&good, vec![1, 1, 2])?;
+    inspect(&nested(2, 2), vec![1])?; // No variation store, use static bounds.
     inspect(&bad, vec![2])?;
     use std::io::ErrorKind::{InvalidData, Unsupported};
     assert_eq!(inspect(&bad, vec![1]).unwrap_err().kind(), InvalidData);
     assert!(inspect(&good, vec![9]).is_err());
     inspect(&gradient(6, [550, 500, 200, 550, 500, 0], 2), vec![1])?;
     assert_eq!(
-        inspect(&nested(2, 2), vec![1]).unwrap_err().kind(),
+        inspect(&layered(&composite(12)), vec![1])
+            .unwrap_err()
+            .kind(),
         Unsupported
     );
     assert_eq!(
@@ -382,7 +383,7 @@ fn inspect_only_requested_color_glyphs_before_streaming() -> Test {
 
 #[test]
 fn unsupported_paint_does_not_hide_later_invalid_glyph() {
-    let error = yuba::check_colr_v1(&nested(2, 2), 0, 0, [1, 9], None).unwrap_err();
+    let error = yuba::check_colr_v1(&layered(&composite(12)), 0, 0, [1, 9], None).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 

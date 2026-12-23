@@ -308,3 +308,32 @@ fn scoped_rectangle_ring_and_stroke() -> Result<(), Box<dyn std::error::Error>> 
         1,
     )
 }
+
+#[test]
+fn combined_paint_validates_before_writing_the_path_once() {
+    use yuba::{
+        geom::{PathBuilder, Rect},
+        paint::{Color, Fill, FillRule, Stroke, fill_and_stroke_path},
+    };
+    let path = PathBuilder::from_rect(Rect::from_xywh(5., 2., 10., 15.).unwrap());
+    for (rule, operator) in [(FillRule::NonZero, "B"), (FillRule::EvenOdd, "B*")] {
+        let mut content = pdf_writer::Content::new();
+        let fill = Fill {
+            color: Color::Gray(0),
+            rule,
+        };
+        let mut stroke = Stroke {
+            width: f32::NAN,
+            color: Color::Rgb(255, 0, 0),
+            ..Default::default()
+        };
+        assert!(fill_and_stroke_path(&mut content, &path, fill, &stroke).is_err());
+        stroke.width = 2.;
+        fill_and_stroke_path(&mut content, &path, fill, &stroke).unwrap();
+        assert_eq!(content.state_nesting_depth(), 0);
+        let ops = String::from_utf8(content.finish().into_vec()).unwrap();
+        for token in ["q", "0 g", "1 0 0 RG", "5 2 m", operator, "Q"] {
+            assert_eq!(ops.lines().filter(|s| *s == token).count(), 1, "{ops}");
+        }
+    }
+}

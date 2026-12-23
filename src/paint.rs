@@ -194,9 +194,30 @@ pub fn fill_path(content: &mut Content, path: &Path, fill: Fill) {
 /// Stroke a path in the current coordinates without changing the caller's
 /// graphics state. Invalid stroke parameters leave the stream untouched.
 pub fn stroke_path(content: &mut Content, path: &Path, stroke: &Stroke) -> Result<()> {
+    draw_stroked(content, path, None, stroke)
+}
+
+/// Fill and then stroke a single path using one PDF painting operator.
+/// Invalid stroke parameters leave the stream untouched, including the fill.
+/// Restores the surrounding graphics state.
+pub fn fill_and_stroke_path(
+    content: &mut Content,
+    path: &Path,
+    fill: Fill,
+    stroke: &Stroke,
+) -> Result<()> {
+    draw_stroked(content, path, Some(fill), stroke)
+}
+
+fn draw_stroked(
+    content: &mut Content,
+    path: &Path,
+    fill: Option<Fill>,
+    stroke: &Stroke,
+) -> Result<()> {
     stroke.validate()?;
     content.save_state();
-    draw(content, path, None, Some(stroke));
+    draw(content, path, fill, Some(stroke));
     content.restore_state();
     Ok(())
 }

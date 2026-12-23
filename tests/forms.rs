@@ -272,11 +272,31 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     )?);
     let font = doc.register_font(data, 0, &[])?;
     let field = doc.text_field(None, "city", "都市", "京都", FieldFont::Embedded(font), 16.)?;
+    let items = [
+        yuba::ChoiceItem::new("東京都").export("13"),
+        yuba::ChoiceItem::new("北海道").export("01"),
+    ];
+    let choice = doc.choice_field(
+        None,
+        "prefecture",
+        "都道府県",
+        FieldFont::Embedded(font),
+        14.,
+        yuba::ChoiceOptions {
+            items: &items,
+            value: yuba::ChoiceValue::Index(1),
+            ..Default::default()
+        },
+    )?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let mut tag = Tag::new(Role::Form);
     tag.alt = Some("都市".into());
     let tag = doc.tag(Some(&root), tag)?;
+    let mut region = Tag::new(Role::Form);
+    region.alt = Some("都道府県".into());
+    let region = doc.tag(Some(&root), region)?;
     let mut page = doc.start_page(200., 100.)?;
+    page.choice_field(&choice, PageBox::new(10., 50., 180., 80.), Some(&region))?;
     page.text_field(&field, PageBox::new(10., 10., 180., 40.), Some(&tag))?;
     page.finish()?;
     let (pdf, errors) = doc.finish_checked(
@@ -305,7 +325,11 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
         .arg("-")
         .output()?;
     assert!(result.status.success());
-    assert!(String::from_utf8(result.stdout)?.contains("京都"));
+    let extracted = String::from_utf8(result.stdout)?;
+    assert!(
+        extracted.contains("京都") && extracted.contains("北海道"),
+        "{extracted}"
+    );
     Ok(())
 }
 
@@ -335,22 +359,37 @@ fn form_values_are_delivered_before_widgets() -> std::io::Result<()> {
         12.,
     )?;
     let flag = doc.checkbox(Some(&parent), "ok", "checked-early", true)?;
+    let items = [yuba::ChoiceItem::new("urgent").export("P0")];
+    let choice = doc.choice_field(
+        Some(&parent),
+        "priority",
+        "Priority",
+        FieldFont::Standard(StandardFont::Courier),
+        10.,
+        yuba::ChoiceOptions {
+            items: &items,
+            value: yuba::ChoiceValue::Index(0),
+            ..Default::default()
+        },
+    )?;
     doc.flush()?;
     {
         let buf = sink.0.borrow();
         let prefix = String::from_utf8_lossy(&buf);
         assert!(prefix.contains("(early-value)") && prefix.contains("(checked-early)"));
+        assert!(prefix.contains("(urgent)") && prefix.contains("/V (P0)"));
         assert!(!prefix.contains("/Widget") && !prefix.contains("xref"));
     }
     for _ in 0..2 {
         let mut page = doc.start_page(200., 100.)?;
         page.text_field(&text, PageBox::new(10., 50., 170., 80.), None)?;
+        page.choice_field(&choice, PageBox::new(60., 10., 170., 40.), None)?;
         page.checkbox(&flag, area(), None)?;
         page.finish()?;
     }
     doc.finish()?;
     let buf = sink.0.borrow();
-    assert_eq!(String::from_utf8_lossy(&buf).matches("/Tx BMC").count(), 1);
+    assert_eq!(String::from_utf8_lossy(&buf).matches("/Tx BMC").count(), 2);
     Ok(())
 }
 

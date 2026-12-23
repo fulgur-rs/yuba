@@ -280,6 +280,34 @@ fn priority(out: impl std::io::Write) -> std::io::Result<()> {
 
 Poppler GLib 26.08.0 のフォーム操作 API では、`in_unison: false` でも同じ値のボタンが連動します。独立した選択肢には異なる値を使ってください。`radio_button_with_label` で値を `High` と `High2` に分け、同じラベルを指定した場合は、初期選択、切り替え、リセットの各段階で一つだけが選択されることを確認しました。
 
+### 選択リストとコンボボックス
+
+```rust
+fn choices(out: impl std::io::Write) -> std::io::Result<()> {
+    use yuba::{ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, Document,
+               FieldFont, PageBox, StandardFont};
+    let mut doc = Document::new(out)?;
+    let items = [ChoiceItem::new("Venus").export("v"), ChoiceItem::new("Mars").export("m")];
+    let field = doc.choice_field(None, "planet", "惑星",
+        FieldFont::Standard(StandardFont::Helvetica), 12., ChoiceOptions {
+            items: &items,
+            kind: ChoiceKind::List { multiple: true, top: 0 },
+            value: ChoiceValue::Indices(&[0, 1]),
+            default_value: ChoiceValue::Index(1),
+            ..Default::default()
+        })?;
+    let mut page = doc.start_page(180., 100.)?;
+    page.choice_field(&field, PageBox::new(20., 30., 160., 70.), None)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+```
+
+`top` と選択位置は 0 始まりです。単一選択には一意の送信値を使ってください。複数選択では同じ送信値を使えますが、リセット時にその一部だけを指定するとエラーになります。`ChoiceKind::Combo` は候補から選択します。`ChoiceKind::EditableCombo` は自由入力にも対応し、入力が送信値と一致すると対応するラベルを表示します。
+
+候補一覧は登録時に一つの PDF オブジェクトにまとめるため、一時メモリはその大きさに比例します。ハンドルは候補を借用し、ページには表示範囲の行だけを描きます。日本語の表示には `FieldFont::Embedded` を指定してください。埋め込みフォントでは読み取り専用になり、サブセットに含まれるのは描画した字形だけです。
+
 ### 単一行のテキスト欄
 
 ```rust

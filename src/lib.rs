@@ -26,7 +26,10 @@ pub use tagging::{
     TableHeaderScope, Tag, TagId,
 };
 mod forms;
-pub use forms::{Checkbox, FieldFont, FieldGroup, RadioGroup, RadioOptions, TextField};
+pub use forms::{
+    Checkbox, ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, FieldFont,
+    FieldGroup, RadioGroup, RadioOptions, TextField,
+};
 mod metadata;
 pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
 mod page;

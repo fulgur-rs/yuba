@@ -1,4 +1,6 @@
 //! Emit widgets with each page. Complete the field hierarchy at document end.
+mod choice;
+pub use choice::{ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue};
 mod radio;
 mod text;
 use crate::{Document, Page, TagId, Writer, invalid};

@@ -395,10 +395,9 @@ impl<W: Write> Page<'_, W> {
             return Err(invalid("bitmap fonts require filled text"));
         }
         if !bitmap {
-            if font.reference.is_none() {
-                font.reference = Some(self.doc.writer.reserve()?);
-            }
-            self.drawing.fonts.insert(id, font.reference.unwrap());
+            self.drawing
+                .fonts
+                .insert(id, font.resource(&mut self.doc.writer)?);
         }
         if let Some(text) = actual_text {
             self.drawing
@@ -525,6 +524,15 @@ impl Font {
     pub(crate) fn used_glyphs(&self) -> u64 {
         u64::from(self.map.num_gids().saturating_sub(1))
     }
+    pub(crate) fn resource(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
+        if let Some(id) = self.reference {
+            return Ok(id);
+        }
+        let id = w.reserve()?;
+        self.reference = Some(id);
+        Ok(id)
+    }
+
     pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
         if let Some(banks) = self.bitmap {
             return bitmap::embed(banks, self.text, w);

@@ -35,16 +35,19 @@ struct Spec {
     run: Option<crate::text::ShapedRun>,
 }
 
+pub(super) fn appearance(f: &mut Field<'_>, key: &str, size: f32) {
+    let mut da = Content::new();
+    da.set_font(Name(key.as_bytes()), size).set_fill_gray(0.);
+    f.vartext_default_appearance(Str(&da.finish()));
+}
+
 impl Spec {
     fn write(&self, f: &mut Field<'_>, label: &str) {
-        let mut da = Content::new();
-        da.set_font(Name(self.key.as_bytes()), self.size)
-            .set_fill_gray(0.);
+        appearance(f, &self.key, self.size);
         f.field_type(FieldType::Text)
             .alternate_name(TextStr(label))
             .text_value(TextStr(&self.value))
-            .text_default_value(TextStr(&self.value))
-            .vartext_default_appearance(Str(da.finish().as_slice()));
+            .text_default_value(TextStr(&self.value));
         #[cfg(feature = "text")]
         if matches!(self.font, FieldFont::Embedded(_)) {
             f.field_flags(pdf_writer::types::FieldFlags::READ_ONLY);
@@ -132,22 +135,57 @@ impl<W: Write> Page<'_, W> {
         area: Rect,
         tag: Option<&TagId>,
     ) -> Result<Ref> {
+        let spec = &field.1;
+        self.variable_widget(&field.0, area, tag, &spec.key, |form, [_, h]| {
+            let (size, font, value) = (spec.size, spec.font, spec.value.as_ref());
+            let origin = [2., (h - size * 0.7) * 0.5];
+            let resource = match font {
+                FieldFont::Standard(face) => {
+                    let resource = form.doc.standard_font(face)?;
+                    form.draw_standard_text(face, size, origin, value)?;
+                    resource
+                }
+                #[cfg(feature = "text")]
+                FieldFont::Embedded(id) => {
+                    form.draw_clustered_glyphs(
+                        id,
+                        size,
+                        spec.run.as_ref().unwrap().glyphs(origin, value),
+                    )?;
+                    *form
+                        .drawing
+                        .fonts
+                        .get(&id)
+                        .ok_or_else(|| invalid("field requires an outline font"))?
+                }
+            };
+            Ok(resource)
+        })
+    }
+
+    pub(super) fn variable_widget(
+        &mut self,
+        handle: &Handle,
+        area: Rect,
+        tag: Option<&TagId>,
+        key: &str,
+        draw: impl FnOnce(&mut Page<'_, W>, [f32; 2]) -> Result<Ref>,
+    ) -> Result<Ref> {
         self.check_mark()?;
         widget_bounds(area)?;
-        let index = field.0.index(&self.doc.owner)?;
+        let index = handle.index(&self.doc.owner)?;
         let node = &self.doc.fields.as_ref().unwrap().nodes[index];
         let parent = node.id;
-        let spec = &field.1;
         let dims = [area.x2 - area.x1, area.y2 - area.y1];
         let appearance = if let State::Text(size, id) = node.state
             && size == dims
         {
             id
         } else {
-            let (id, resource) = self.text_appearance(dims, spec)?;
+            let (id, resource) = self.text_appearance(dims, draw)?;
             let fields = self.doc.fields.as_mut().unwrap();
-            if !fields.fonts.contains_key(&spec.key) {
-                fields.fonts.insert(spec.key.clone(), resource);
+            if !fields.fonts.contains_key(key) {
+                fields.fonts.insert(key.to_owned(), resource);
             }
             fields.nodes[index].state = State::Text(dims, id);
             id
@@ -163,8 +201,11 @@ impl<W: Write> Page<'_, W> {
         Ok(id)
     }
 
-    fn text_appearance(&mut self, [w, h]: [f32; 2], spec: &Spec) -> Result<(Ref, Ref)> {
-        let (size, font, value) = (spec.size, spec.font, spec.value.as_ref());
+    fn text_appearance(
+        &mut self,
+        [w, h]: [f32; 2],
+        draw: impl FnOnce(&mut Page<'_, W>, [f32; 2]) -> Result<Ref>,
+    ) -> Result<(Ref, Ref)> {
         let settings =
             PageSettings::from_wh(w, h).ok_or_else(|| invalid("invalid field dimensions"))?;
         settings.validate()?;
@@ -177,27 +218,7 @@ impl<W: Write> Page<'_, W> {
             .clip_nonzero()
             .end_path()
             .set_fill_gray(0.);
-        let origin = [2., (h - size * 0.7) * 0.5];
-        let resource = match font {
-            FieldFont::Standard(face) => {
-                let resource = form.doc.standard_font(face)?;
-                form.draw_standard_text(face, size, origin, value)?;
-                resource
-            }
-            #[cfg(feature = "text")]
-            FieldFont::Embedded(id) => {
-                form.draw_clustered_glyphs(
-                    id,
-                    size,
-                    spec.run.as_ref().unwrap().glyphs(origin, value),
-                )?;
-                *form
-                    .drawing
-                    .fonts
-                    .get(&id)
-                    .ok_or_else(|| invalid("field requires an outline font"))?
-            }
-        };
+        let resource = draw(&mut form, [w, h])?;
         form.content().restore_state().end_marked_content();
         let id = form.doc.reserve()?;
         form.finish_as_form(id)?;

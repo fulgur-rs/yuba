@@ -1,6 +1,7 @@
 use pdf_writer::{Chunk, Ref};
 use std::io::{self, Result, Write};
 
+pub(crate) const MAX_ARRAY_14: usize = 8191;
 const BATCH: usize = 128;
 pub(crate) const BATCH_BYTES: usize = 64 * 1024;
 const MAX_OFFSET: u64 = 9_999_999_999;
@@ -37,7 +38,7 @@ fn check_limits(version: (u8, u8), limits: &pdf_writer::Limits) -> Result<()> {
     }
     let violation = if limits.real() > 32767. {
         LimitError::Real
-    } else if limits.array_len() > 8191 {
+    } else if limits.array_len() > MAX_ARRAY_14 {
         LimitError::Array
     } else if limits.dict_entries() > 4095 {
         LimitError::Dictionary

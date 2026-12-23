@@ -40,6 +40,8 @@ pub use page::{Page, PageSettings};
 pub use pdf_writer::Rect as PageBox;
 pub use writer::LimitError;
 pub mod paint;
+#[cfg(feature = "svg")]
+pub mod svg;
 #[cfg(feature = "text")]
 pub mod text;
 pub mod geom {

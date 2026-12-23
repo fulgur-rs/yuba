@@ -385,3 +385,206 @@ fn archival_binary_masks_preserve_row_padding_and_polarity()
         3,
     )
 }
+
+// libjpeg, quality 100, optimized Huffman tables. Sixteen 16x16 swatches
+// in the order of SAMPLES, with inverted Adobe polarity.
+const INKS: [&[u8]; 2] = [
+    include_bytes!("images/cmyk.jpg"),
+    include_bytes!("images/ycck.jpg"),
+];
+
+#[test]
+fn adobe_four_channel_jpeg_keeps_dct_and_inverts_all_inks() -> Result<(), Box<dyn std::error::Error>>
+{
+    for source in INKS {
+        for large in [false, true] {
+            let mut jpeg = source.to_vec();
+            if large {
+                // A JPEG comment pushes this past the direct-stream threshold.
+                let mut comment = vec![0xff, 0xfe, 0xff, 0xff];
+                comment.resize(65537, 0);
+                jpeg.splice(2..2, comment);
+            }
+            for ascii in [false, true] {
+                let mut doc = if ascii {
+                    Document::new_ascii(Vec::new(), (1, 7))?
+                } else {
+                    Document::new(Vec::new())?
+                };
+                let (id, w, h) =
+                    doc.register_sized_image(&jpeg, Default::default(), Default::default())?;
+                assert_eq!((w, h), (256, 16));
+                assert_eq!(id, doc.register_image(&jpeg, Default::default())?);
+                let mut page = doc.start_page(64., 16.)?;
+                page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+                page.finish()?;
+                let bytes = doc.finish()?;
+                assert!(!ascii || bytes.is_ascii());
+                if !ascii {
+                    assert!(bytes.windows(jpeg.len()).any(|b| b == jpeg));
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                assert_eq!(text.matches("/DCTDecode").count(), 1);
+                assert!(text.contains("/DeviceCMYK"));
+                assert!(text.contains("/Decode [1 0 1 0 1 0 1 0]"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires transicc, Ghostscript CMYK profiles, Poppler and Ghostscript"]
+fn managed_ink_jpegs_match_independent_transforms() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    const SAMPLES: [[u8; 4]; 16] = [
+        [255, 0, 0, 0],
+        [0, 255, 0, 0],
+        [0, 0, 255, 0],
+        [0, 0, 0, 255],
+        [0, 0, 0, 0],
+        [0, 0, 0, 64],
+        [0, 0, 0, 128],
+        [0, 0, 0, 192],
+        [64, 0, 0, 0],
+        [0, 128, 0, 0],
+        [0, 0, 192, 0],
+        [96, 96, 96, 0],
+        [32, 96, 192, 16],
+        [192, 112, 32, 64],
+        [72, 0, 144, 80],
+        [128, 96, 96, 144],
+    ];
+    let mut doc = Document::new(Vec::new())?;
+    let mut expected = [[0u8; 48]; 2];
+    let mut rows = Vec::new();
+    for (index, name) in ["default_cmyk", "ps_cmyk"].iter().enumerate() {
+        let path = format!("/usr/share/ghostscript/iccprofiles/{name}.icc");
+        let icc = std::fs::read(&path)?;
+        // Compute the reference from the original inks and ICC file, outside
+        // PDF. Match the renderers' relative colorimetric intent and black
+        // point compensation. transicc reads percentages and emits RGB8.
+        let mut child = Command::new("transicc")
+            .args(["-n", "-e", "-t1", "-b", "-o*sRGB"])
+            .arg(format!("-i{path}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.as_mut().unwrap();
+        for sample in SAMPLES {
+            let [c, m, y, k] = sample.map(|v| f64::from(v) * 100. / 255.);
+            writeln!(input, "{c} {m} {y} {k}")?;
+        }
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{output:?}");
+        let converted = std::str::from_utf8(&output.stdout)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<Vec<u8>, _>>()?;
+        expected[index].copy_from_slice(&converted);
+        let profile = doc.register_icc_profile(&icc)?;
+        if index == 0 {
+            doc.set_default_profile(profile)?;
+        }
+        let options = yuba::ImageOptions {
+            profile: (index != 0).then_some(profile),
+            ..Default::default()
+        };
+        rows.push(doc.register_pixels_with_options(
+            16,
+            1,
+            PixelFormat::Cmyk,
+            SAMPLES.as_flattened(),
+            options,
+        )?);
+        for jpeg in INKS {
+            rows.push(doc.register_image_with_options(jpeg, Default::default(), options)?);
+        }
+    }
+    assert_ne!(
+        rows[1], rows[4],
+        "profile must distinguish identical JPEG bytes"
+    );
+    assert_ne!(rows[2], rows[5]);
+    let mut page = doc.start_page(256., 96.)?;
+    for (i, id) in rows.into_iter().enumerate() {
+        let y = 80. - 16. * i as f32;
+        page.draw_image(id, PageBox::new(0., y, 256., y + 16.))?;
+    }
+    page.finish()?;
+    let bytes = doc.finish()?;
+    common::check_first_page(bytes, 256, 96, 1, |cmd, px| {
+        for (i, inks) in SAMPLES.iter().enumerate() {
+            let sample = |row: usize| {
+                let offset = 3 * ((16 * row + 8) * 256 + 16 * i + 8);
+                &px[offset..offset + 3]
+            };
+            for (idx, reference) in expected.iter().enumerate() {
+                let target = &reference[3 * i..3 * i + 3];
+                let raw = sample(3 * idx);
+                let cmyk = sample(3 * idx + 1);
+                let ycck = sample(3 * idx + 2);
+                for (kind, actual) in [("raw", raw), ("CMYK", cmyk), ("YCCK", ycck)] {
+                    assert!(
+                        actual.iter().zip(target).all(|(&a, &b)| a.abs_diff(b) <= 4),
+                        "{cmd} {kind} {inks:?} profile {idx}: {actual:?} vs {target:?}"
+                    );
+                }
+                assert_eq!(raw, cmyk);
+                assert!(raw.iter().zip(ycck).all(|(&a, &b)| a.abs_diff(b) <= 3));
+            }
+        }
+    })
+}
+
+#[test]
+fn ambiguous_ink_polarity_and_rgb_profiles_keep_the_rgb_decoder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut comment = INKS[0].to_vec();
+    // The same bytes in a comment are not an Adobe color transform.
+    comment[3] = 0xfe;
+    let mut duplicate = INKS[0].to_vec();
+    duplicate.splice(2..2, INKS[0][2..18].iter().copied());
+    for (data, default_rgb, explicit_rgb) in [
+        (&comment[..], false, false),
+        (&duplicate[..], false, false),
+        (INKS[0], true, false),
+        (INKS[1], false, true),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        if default_rgb {
+            doc.use_srgb()?;
+        }
+        let profile = if explicit_rgb {
+            Some(doc.register_icc_profile(yuba::SRGB)?)
+        } else {
+            None
+        };
+        let id = doc.register_image_with_options(
+            data,
+            Default::default(),
+            yuba::ImageOptions {
+                profile,
+                ..Default::default()
+            },
+        )?;
+        let mut page = doc.start_page(64., 16.)?;
+        page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/DCTDecode"));
+        assert!(!text.contains("/DeviceCMYK"));
+        assert!(text.contains(if default_rgb || explicit_rgb {
+            "/ColorSpace [/ICCBased"
+        } else {
+            "/DeviceRGB"
+        }));
+    }
+    Ok(())
+}

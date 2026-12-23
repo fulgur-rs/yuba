@@ -39,6 +39,35 @@ impl<I: Iterator<Item = u8>> Read for Samples<I> {
     }
 }
 
+// Four components alone do not establish sample polarity. The JPEG
+// decoder also reports CMYK for unmarked data. Check real APP14 segments
+// before the first scan, never marker-like bytes inside another segment.
+fn adobe_transform(data: &[u8]) -> Option<u8> {
+    let mut remaining = data.strip_prefix(&[0xff, 0xd8])?;
+    let mut transform = None;
+    loop {
+        remaining = remaining.strip_prefix(&[0xff])?;
+        while let Some(rest) = remaining.strip_prefix(&[0xff]) {
+            remaining = rest;
+        }
+        let (&marker, tail) = remaining.split_first()?;
+        if marker == 0xda {
+            return transform;
+        }
+        let length = u16::from_be_bytes(tail.get(..2)?.try_into().ok()?) as usize;
+        let body = tail.get(2..length)?;
+        if marker == 0xee {
+            if transform.is_some() || body.len() != 12 || !body.starts_with(b"Adobe") {
+                return None;
+            }
+            transform = Some(body[11]);
+        }
+        remaining = tail.get(length..)?;
+    }
+}
+
+const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
+
 enum PlaneData<'a> {
     Jpeg(&'a [u8]),
     Png(&'a mut dyn Read),
@@ -142,6 +171,7 @@ impl ImagePlane {
         data: PlaneData<'_>,
     ) -> Result<Ref> {
         let ascii = writer.ascii;
+        let inverted = matches!(data, PlaneData::Jpeg(_)) && space.channels == 4;
         let filter = match data {
             PlaneData::Jpeg(_) => Name(b"DCTDecode"),
             _ => Name(b"FlateDecode"),
@@ -163,6 +193,9 @@ impl ImagePlane {
                     .bits_per_component(8);
                 space.write(image.color_space());
                 encoded.filters(&mut image, Some(filter));
+                if inverted {
+                    image.decode(INVERT_INKS);
+                }
                 if self.interpolate {
                     image.interpolate(true);
                 }
@@ -203,6 +236,9 @@ impl ImagePlane {
                     None => {}
                 }
                 crate::stream_data::filters(dict, ascii, Some(filter));
+                if inverted {
+                    dict.insert(Name(b"Decode")).array().items(INVERT_INKS);
+                }
                 if let Some(channels) = predictor {
                     let params = |mut d: pdf_writer::Dict<'_>| {
                         d.pair(Name(b"Predictor"), 15)
@@ -444,6 +480,9 @@ impl<W: Write> Document<W> {
     /// Register an encoded image with an explicit profile for the decoded
     /// channels. Supported JPEGs and static non-interlaced 8-bit RGB and
     /// grayscale PNGs without transparency retain their compressed payloads.
+    /// Adobe CMYK and YCCK JPEGs retain four channels unless RGB output
+    /// is requested through an RGB profile or RGB-only document defaults.
+    /// Unmarked four-component JPEGs use the RGB decoder.
     /// PNGs are validated and hashed by row before any image object is written.
     pub fn register_image_with_options(
         &mut self,
@@ -482,12 +521,24 @@ impl<W: Write> Document<W> {
                 let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
                 let (w, h) = (u32::from(info.width), u32::from(info.height));
                 limits.check_dimensions(w, h).map_err(error)?;
-                if matches!(
-                    jpeg.input_colorspace(),
-                    Some(ColorSpace::Luma | ColorSpace::YCbCr)
-                ) && info.pixel_density == 8
-                    && matches!(info.components, 1 | 3)
-                {
+                let direct = match (info.components, jpeg.input_colorspace()) {
+                    (1, Some(ColorSpace::Luma)) | (3, Some(ColorSpace::YCbCr)) => true,
+                    (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
+                        let keep_inks = match options.profile {
+                            Some(profile) => profile.channels() == 4,
+                            None => {
+                                self.colors.profile(4).is_some() || self.colors.profile(3).is_none()
+                            }
+                        };
+                        keep_inks
+                            && matches!(
+                                (color, adobe_transform(data)),
+                                (ColorSpace::CMYK, Some(0)) | (ColorSpace::YCCK, Some(2))
+                            )
+                    }
+                    _ => false,
+                };
+                if info.pixel_density == 8 && direct {
                     i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
                     let mut hash = blake3::Hasher::new();
                     let space = self.image_space(info.components as usize, options, &mut hash)?;

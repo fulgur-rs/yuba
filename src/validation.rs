@@ -139,6 +139,7 @@ impl Targets {
         self,
         tagged: bool,
         display_title: bool,
+        files: crate::attachment::Associations,
         metadata: &Metadata<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
@@ -152,6 +153,28 @@ impl Targets {
             };
             if !tagged && profile.requires_tagging() {
                 report("yuba.structure", "missing document structure tree");
+            }
+            use crate::attachment::Associations;
+            use PdfA::*;
+            match profile {
+                Profile::Archive(A1a | A1b) if files != Associations::Empty => {
+                    report("yuba.no-attachments", "PDF/A-1 prohibits embedded files");
+                }
+                Profile::Archive(A4f) if files == Associations::Empty => {
+                    report(
+                        "yuba.embedded-files",
+                        "PDF/A-4f requires an EmbeddedFiles name tree",
+                    );
+                }
+                Profile::Archive(A3a | A3b | A3u | A4 | A4e | A4f)
+                    if files == Associations::Missing =>
+                {
+                    report(
+                        "yuba.relationship",
+                        "missing AFRelationship on an embedded file",
+                    );
+                }
+                _ => {}
             }
             if profile == Profile::Ua1 {
                 if metadata.title.is_none_or(|title| title.trim().is_empty()) {
@@ -269,6 +292,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Validate the exact candidate. Validator I/O errors abort both modes.
     /// Diagnostics from the verifier come first. Yuba also checks its structure
     /// tree for tagged profiles and the XMP title and viewer preference for UA-1.
+    /// It checks embedded file presence for PDF/A-1 and 4f and file associations
+    /// for parts 3 and 4. The verifier must check embedded file contents.
     /// These checks cover only part of each profile and still require a verifier.
     pub fn finish_checked(
         mut self,
@@ -287,6 +312,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let root = self.catalog;
         let version = self.version();
         let pages = self.pages;
+        let files = self.files.associations();
         let tagged = self.tags.is_some();
         let display_title = self.view.display_title;
         let writer = self.prepare_catalog(|catalog| {
@@ -316,7 +342,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
         let mut diagnostics = verifier.verify(targets)?;
-        targets.check_document(tagged, display_title, metadata, &mut diagnostics);
+        targets.check_document(tagged, display_title, files, metadata, &mut diagnostics);
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;
         } else if mode == Mode::Report {

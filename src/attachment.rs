@@ -217,7 +217,24 @@ impl Index {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Associations {
+    Empty,
+    Complete,
+    Missing,
+}
+
 impl Files {
+    pub(crate) fn associations(&self) -> Associations {
+        if self.entries.is_empty() {
+            Associations::Empty
+        } else if self.entries.len() == self.associated.len() {
+            Associations::Complete
+        } else {
+            Associations::Missing
+        }
+    }
+
     pub fn finish(self, w: &mut Writer<impl Write>) -> Result<Index> {
         Ok(Index {
             root: crate::name_tree::write(w, self.entries)?,

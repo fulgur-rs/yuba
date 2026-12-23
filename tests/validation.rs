@@ -428,22 +428,23 @@ fn local_checks_gate_claims_even_if_verifier_misses_defects() {
     }
 }
 
+struct Accept(io::Sink);
+impl Write for Accept {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+impl Verifier for Accept {
+    fn verify(self, _: Targets) -> io::Result<Vec<Diagnostic>> {
+        Ok(vec![])
+    }
+}
+
 #[test]
 fn local_structure_diagnostics_are_profile_specific() {
-    struct Accept(io::Sink);
-    impl Write for Accept {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.flush()
-        }
-    }
-    impl Verifier for Accept {
-        fn verify(self, _: Targets) -> io::Result<Vec<Diagnostic>> {
-            Ok(vec![])
-        }
-    }
     use PdfA::*;
     for archive in [A1a, A1b, A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
         for ua1 in [true, false] {
@@ -455,6 +456,11 @@ fn local_structure_diagnostics_are_profile_specific() {
                 continue;
             }
             let mut doc = Document::new_checked(Vec::new(), targets, Accept(io::sink())).unwrap();
+            if archive == A4f {
+                let mut file = yuba::Attachment::new("report.txt");
+                file.relationship = Some(yuba::AssociationKind::Data);
+                doc.attach(file, b"report").unwrap();
+            }
             doc.start_page(50., 50.).unwrap().finish().unwrap();
             let meta = Metadata {
                 title: Some("Review"),
@@ -478,5 +484,80 @@ fn local_structure_diagnostics_are_profile_specific() {
             assert_eq!(pdf.contains("pdfaid:part"), expected.is_empty());
             assert!(!pdf.contains("pdfuaid:part"));
         }
+    }
+}
+
+fn attachment_case(archive: PdfA, verifier: impl Verifier, mixed: bool) -> Vec<Diagnostic> {
+    let targets = Targets {
+        archive: Some(archive),
+        ua1: false,
+    };
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier).unwrap();
+    doc.start_page(100., 100.).unwrap().finish().unwrap();
+    if targets.requires_tagging() {
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document)).unwrap();
+    }
+    if mixed {
+        let mut file = yuba::Attachment::new("data.txt");
+        file.mime_type = Some("text/plain");
+        file.modified = Some("2026-02-01".parse().unwrap());
+        doc.attach_reader(file, &b"first"[..]).unwrap();
+        if !matches!(archive, PdfA::A1a | PdfA::A1b) {
+            file.name = "associated.txt";
+            file.relationship = Some(yuba::AssociationKind::Data);
+            doc.attach(file, b"second").unwrap();
+        }
+    }
+    let (bytes, diagnostics) = doc
+        .finish_checked(&Metadata::default(), Mode::Report, |_| {})
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfaid:part"),
+        diagnostics.is_empty()
+    );
+    diagnostics
+}
+
+#[test]
+fn attachment_requirements_use_all_file_specs() {
+    use PdfA::*;
+    for archive in [A1a, A1b, A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
+        for mixed in [false, true] {
+            let diagnostics = attachment_case(archive, Accept(io::sink()), mixed);
+            let rule = match (archive, mixed) {
+                (A4f, false) => "yuba.embedded-files",
+                (A1a | A1b, true) => "yuba.no-attachments",
+                (A3a | A3b | A3u | A4 | A4e | A4f, true) => "yuba.relationship",
+                _ => {
+                    assert!(diagnostics.is_empty());
+                    continue;
+                }
+            };
+            assert_eq!(diagnostics.len(), 1, "{archive}, mixed={mixed}");
+            assert_eq!(diagnostics[0].profile, Profile::Archive(archive));
+            assert_eq!(diagnostics[0].rule, rule);
+        }
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_attachment_diagnostics() {
+    use PdfA::*;
+    for (archive, mixed, external, local) in [
+        (A1b, true, "6.1.11-2", "yuba.no-attachments"),
+        (A3b, true, "6.8-3", "yuba.relationship"),
+        (A4f, false, "6.9-5", "yuba.embedded-files"),
+        (A4f, true, "6.9-4", "yuba.relationship"),
+    ] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let diagnostics = attachment_case(archive, verifier, mixed);
+        assert!(
+            diagnostics.iter().any(|d| d.rule == external),
+            "{diagnostics:?}"
+        );
+        assert_eq!(diagnostics.last().unwrap().rule, local);
     }
 }

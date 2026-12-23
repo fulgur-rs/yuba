@@ -387,3 +387,169 @@ fn unsupported_paint_does_not_hide_later_invalid_glyph() {
     let error = yuba::check_colr_v1(&nested(2, 2), 0, 0, [1, 9], None).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
+
+fn fade(stops: &[[u16; 3]], shift: u16) -> Arc<Vec<u8>> {
+    let mut paint = vec![14, 0, 0, 8];
+    paint.extend(words(&[shift, 0]));
+    paint.extend([10, 0, 0, 6, 0, 3, 4, 0, 0, 16]);
+    paint.extend(words(&[400, 0, 700, 0, 400, 1000]));
+    paint.push(0);
+    paint.extend(words(&[stops.len() as u16]));
+    for stop in stops {
+        paint.extend(words(stop));
+    }
+    layered(&paint)
+}
+
+#[test]
+fn inspect_alpha_gradient_and_skip_invisible_stops() -> Test {
+    let data = fade(&[[0, 0, 0], [0x4000, 1, 0x4000]], 100);
+    yuba::check_colr_v1(&data, 0, 0, [1], None)?;
+    let data = fade(&[[0, 0, 0], [0x4000, 1, 0]], 100);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("/ShadingType"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn translated_transparent_stop_does_not_tint_visible_ink() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(fade(&[[0, 0, 0], [0x4000, 1, 0x4000]], 100), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (45, 50, [255; 3]),
+            (55, 50, [213, 213, 255]),
+            (65, 50, [128, 128, 255]),
+            (75, 50, [43, 43, 255]),
+            (85, 50, [255; 3]),
+        ],
+        9,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn premultiply_linear_light_before_interpolating_alpha() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(fade(&[[0, 0, 0x4000], [0x4000, 1, 0x1000]], 0), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    // Halfway, alpha=.625, linear RGB=(.8,0,.2), encoded RGB=(231,0,124).
+    common::check_pixels(doc.finish()?, 100, 100, &[(55, 50, [240, 96, 173])], 8)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn transparent_middle_stop_keeps_the_two_sides_separate() -> Test {
+    let data = fade(&[[0, 0, 0x4000], [0x2000, 0, 0], [0x4000, 1, 0x4000]], 0);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (45, 50, [255, 85, 85]),
+            (55, 50, [255; 3]),
+            (65, 50, [85, 85, 255]),
+        ],
+        13,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn colr_alpha_multiplies_palette_alpha() -> Test {
+    let mut data = fade(&[[0, 0, 0x2000], [0x4000, 1, 0x4000]], 0);
+    let first = ttf_parser::Face::parse(&data, 0)
+        .unwrap()
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"CPAL"))
+        .unwrap()
+        .as_ptr() as usize
+        - data.as_ptr() as usize;
+    Arc::make_mut(&mut data)[first + 19] = 128;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(doc.finish()?, 100, 100, &[(55, 50, [173, 96, 240])], 9)
+}
+
+#[test]
+fn thousands_of_shared_opacity_layers_need_only_one_mask() -> Test {
+    // Each layer list has two references to the same next paint.
+    const DEPTH: u16 = 12;
+    let mut colr = words(&[
+        1, 0, 0, 0, 0, 0, 0, 0, 34, 0, 50, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 10,
+    ]);
+    colr.extend([1, 2, 0, 0, 0, 0]);
+    colr.extend(words(&[0, 2 * DEPTH]));
+    for n in 0..DEPTH {
+        let offset = 4 + 8 * DEPTH + 6 * n;
+        colr.extend(words(&[0, offset, 0, offset]));
+    }
+    for n in 1..DEPTH {
+        colr.extend(words(&[0x0102, 0, 2 * n]));
+    }
+    colr.extend([10, 0, 0, 6, 0, 3, 4, 0, 0, 16]);
+    colr.extend(words(&[400, 0, 700, 0, 400, 1000]));
+    colr.push(0);
+    colr.extend(words(&[2, 0, 0, 0, 0x4000, 0, 0x4000]));
+    let mut cpal = words(&[0, 1, 1, 1, 0, 14, 0]);
+    cpal.extend([0, 0, 255, 255]);
+    let data = fixture(vec![(b"COLR", colr), (b"CPAL", cpal)]);
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+    let id = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    let output = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&output);
+    assert_eq!(pdf.matches("/Subtype /Form").count(), 3);
+    assert_eq!(pdf.matches("/S /Luminosity").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn reflected_sweep_opacity_follows_color_geometry() -> Test {
+    let mut paint = vec![10, 0, 0, 6, 0, 3, 8, 0, 0, 12];
+    paint.extend(words(&[550, 500, 0xc000, 0]));
+    paint.push(2);
+    paint.extend(words(&[2, 0, 0, 0, 0x4000, 1, 0x4000]));
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(layered(&paint), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (55, 20, [128, 128, 255]),
+            (55, 80, [128, 128, 255]),
+            (65, 60, [191, 191, 255]),
+            (45, 60, [64, 64, 255]),
+        ],
+        10,
+    )
+}

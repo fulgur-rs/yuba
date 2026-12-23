@@ -42,6 +42,9 @@ impl<W: Write> Page<'_, W> {
         let explicit = clip.is_some();
         let mut bounds = clip.unwrap_or(outlines);
         self.begin_group(bounds)?;
+        // Mask forms use local glyph coordinates. Drop the lookup table
+        // once the complete color glyph has been emitted.
+        let mut masks = HashMap::new();
         walk(
             colr,
             &palette,
@@ -72,7 +75,7 @@ impl<W: Write> Page<'_, W> {
                             self.content()
                                 .save_state()
                                 .transform(crate::paint::matrix(t));
-                            brush.draw(self, &group, outlines)?;
+                            brush.draw(self, &group, outlines, &mut masks)?;
                             self.content().restore_state();
                         }
                     }

@@ -4,7 +4,7 @@ use crate::geom::{PathBuilder, Transform};
 use ttf_parser::OutlineBuilder;
 
 #[derive(Default)]
-struct Outline(PathBuilder);
+pub(super) struct Outline(pub(super) PathBuilder);
 impl OutlineBuilder for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y);
@@ -73,6 +73,7 @@ impl<W: Write> Page<'_, W> {
             }
             return self.bitmap_copy(id, size, glyphs);
         }
+        let layered = font.color.is_some() && stroke.is_none();
         // Borrow the original bytes independently of page flushing.
         let data = font.data.clone();
         let mut face = Face::parse(data.as_ref().as_ref(), font.index)
@@ -90,6 +91,15 @@ impl<W: Write> Page<'_, W> {
         }
         for g in glyphs {
             self.before_glyph(&g, face.number_of_glyphs())?;
+            if layered
+                && let Some(artwork) = self
+                    .color_glyph(id, g.id)
+                    .inspect_err(|_| self.doc.writer.invalidate())?
+            {
+                self.paint_color_glyph(id, &artwork, size, g)
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                continue;
+            }
             if face.outline_glyph(GlyphId(g.id), &mut outline).is_none() {
                 outline.0.clear();
                 continue;

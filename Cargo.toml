@@ -20,6 +20,7 @@ roxmltree = { version = "0.21", optional = true }
 tempfile = { version = "3", optional = true }
 rustybuzz = { version = "0.20", optional = true }
 pdf-writer = "0.14.0"
+read-fonts = "0.39.2"
 xmp-writer = "0.3.4"
 flate2 = "1"
 blake3 = "1.8"

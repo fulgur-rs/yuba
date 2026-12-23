@@ -1293,6 +1293,7 @@ dependencies = [
  "image",
  "lopdf",
  "pdf-writer",
+ "read-fonts",
  "resvg",
  "roxmltree 0.21.3",
  "rustybuzz",

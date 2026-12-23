@@ -1,5 +1,6 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
 mod bitmap;
+mod colr;
 mod outline;
 use crate::{
     Document, Page,
@@ -109,6 +110,7 @@ pub(crate) struct Font {
     pub key: String,
     reference: Option<Ref>,
     bitmap: Option<Vec<bitmap::Bank>>,
+    color: Option<Box<colr::Glyphs>>,
     map: GlyphRemapper,
     text: BTreeMap<u16, String>,
 }
@@ -119,11 +121,23 @@ impl<W: Write> Document<W> {
         index: u32,
         axes: &[([u8; 4], f32)],
     ) -> Result<FontId> {
-        if let Some(font) = self
-            .fonts
-            .iter()
-            .find(|f| Arc::ptr_eq(&f.data, &data) && f.index == index && f.axes == axes)
-        {
+        self.register_font_with_palette(data, index, axes, 0)
+    }
+    /// Select a zero-based CPAL palette for layered COLR v0 glyphs.
+    /// Palette zero is the default, including for monochrome fonts.
+    pub fn register_font_with_palette(
+        &mut self,
+        data: FontData,
+        index: u32,
+        axes: &[([u8; 4], f32)],
+        palette: u16,
+    ) -> Result<FontId> {
+        if let Some(font) = self.fonts.iter().find(|f| {
+            Arc::ptr_eq(&f.data, &data)
+                && f.index == index
+                && f.axes == axes
+                && f.color.as_ref().map_or(0, |c| c.palette) == palette
+        }) {
             return Ok(font.id);
         }
         let face =
@@ -141,7 +155,9 @@ impl<W: Write> Document<W> {
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         let bitmap = bitmap::supported(&face).then(Vec::new);
+        let color = colr::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
+            color,
             bitmap,
             id,
             data,
@@ -303,6 +319,7 @@ impl<W: Write> Page<'_, W> {
             return Ok(());
         }
         let bitmap = font.bitmap.is_some();
+        let layered = !bitmap && font.color.is_some() && mode.is_none();
         if bitmap && mode.is_some() {
             return Err(invalid("bitmap fonts require filled text"));
         }
@@ -319,14 +336,17 @@ impl<W: Write> Page<'_, W> {
                 .properties()
                 .actual_text(pdf_writer::TextStr(text));
         }
-        if mode.is_some() {
+        if mode.is_some() || layered {
             self.drawing.content.save_state();
             if let Some(RunMode::Stroke(style, _)) = mode {
                 style.apply(&mut self.drawing.content);
             }
         }
-        self.drawing.content.begin_text();
-        if !bitmap {
+        let mut in_text = !layered;
+        if in_text {
+            self.drawing.content.begin_text();
+        }
+        if !bitmap && !layered {
             self.drawing
                 .content
                 .set_font(Name(font.key.as_bytes()), size);
@@ -361,6 +381,12 @@ impl<W: Write> Page<'_, W> {
                     active_bank = Some(bank);
                 }
             }
+            let artwork = if layered {
+                self.color_glyph(id, g.id)
+                    .inspect_err(|_| self.doc.writer.invalidate())?
+            } else {
+                None
+            };
             let font = &mut self.doc.fonts[id.slot];
             let content = &mut self.drawing.content;
             // A single glyph can stand for several Unicode sequences. Keep
@@ -370,22 +396,52 @@ impl<W: Write> Page<'_, W> {
                 && !g.text.is_empty()
                 && font.text.entry(cid).or_insert_with(|| g.text.into()) != g.text
                 && actual_text.is_none();
-            if alternate || (continues && !in_cluster) {
+            // A cluster may include both text and Form XObjects. Keep
+            // its BDC/EMC pair outside all the constituent text objects.
+            let open_mark = alternate || (continues && !in_cluster);
+            let close_mark = alternate || (in_cluster && !continues);
+            if open_mark {
+                if layered && in_text {
+                    content.end_text();
+                    in_text = false;
+                }
                 content
                     .begin_marked_content_with_properties(Name(b"Span"))
                     .properties()
                     .actual_text(pdf_writer::TextStr(g.text));
             }
+            if !in_text {
+                content
+                    .begin_text()
+                    .set_font(Name(font.key.as_bytes()), size);
+                in_text = true;
+            }
+            if artwork.is_some() {
+                content.set_text_rendering_mode(pdf_writer::types::TextRenderingMode::Invisible);
+            }
             content
                 .set_text_matrix([1., 0., 0., 1., g.x, g.y])
                 .show(Str(&code[usize::from(bitmap)..]));
-            if alternate || (in_cluster && !continues) {
-                content.end_marked_content();
+            if artwork.is_some() {
+                content.set_text_rendering_mode(pdf_writer::types::TextRenderingMode::Fill);
+            }
+            if artwork.is_some() || (layered && close_mark) {
+                content.end_text();
+                in_text = false;
+            }
+            if let Some(artwork) = artwork {
+                self.paint_color_glyph(id, &artwork, size, g)
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+            }
+            if close_mark {
+                self.content().end_marked_content();
             }
             in_cluster = continues;
         }
-        self.drawing.content.end_text();
-        if mode.is_some() {
+        if in_text {
+            self.drawing.content.end_text();
+        }
+        if mode.is_some() || layered {
             self.drawing.content.restore_state();
         }
         if actual_text.is_some() {

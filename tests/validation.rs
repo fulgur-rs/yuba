@@ -264,3 +264,32 @@ fn custom_xmp_limit_applies_before_candidate_and_fallback() {
     assert_eq!(candidate, out);
     assert!(!String::from_utf8_lossy(&out).contains("startxref"));
 }
+
+#[test]
+fn archive_profile_names_round_trip() {
+    use PdfA::*;
+    for (name, archive) in [
+        ("1a", A1a),
+        ("1b", A1b),
+        ("2a", A2a),
+        ("2b", A2b),
+        ("2u", A2u),
+        ("3a", A3a),
+        ("3b", A3b),
+        ("3u", A3u),
+        ("4", A4),
+        ("4e", A4e),
+        ("4f", A4f),
+    ] {
+        assert_eq!(name.parse::<PdfA>().unwrap(), archive);
+        assert_eq!(archive.to_string(), name);
+        assert_eq!(
+            Profile::Archive(archive).to_string(),
+            format!("PDF/A-{name}")
+        );
+    }
+    assert_eq!(Profile::Ua1.to_string(), "PDF/UA-1");
+    for name in ["", "1", "1u", "3f", "4a", "4u", "ua1", "2a ", "2a\0"] {
+        assert!(name.parse::<PdfA>().is_err());
+    }
+}

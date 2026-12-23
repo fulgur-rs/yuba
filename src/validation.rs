@@ -9,6 +9,7 @@ use pdf_writer::{TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
 
+/// PDF/A profile. Parse or display the short identifier, e.g. `2u` or `4f`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfA {
     A1a,
@@ -41,10 +42,54 @@ impl PdfA {
         }
     }
 }
+impl std::str::FromStr for PdfA {
+    type Err = io::Error;
+    fn from_str(name: &str) -> io::Result<Self> {
+        use PdfA::*;
+        Ok(match name {
+            "1a" => A1a,
+            "1b" => A1b,
+            "2a" => A2a,
+            "2b" => A2b,
+            "2u" => A2u,
+            "3a" => A3a,
+            "3b" => A3b,
+            "3u" => A3u,
+            "4" => A4,
+            "4e" => A4e,
+            "4f" => A4f,
+            _ => {
+                return Err(invalid(
+                    "expected PDF/A profile 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e or 4f",
+                ));
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for PdfA {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (part, level) = self.identification();
+        write!(f, "{part}")?;
+        if let Some(c) = level.chars().next() {
+            write!(f, "{}", c.to_ascii_lowercase())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Archive(PdfA),
     Ua1,
+}
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Archive(a) => write!(f, "PDF/A-{a}"),
+            Self::Ua1 => f.write_str("PDF/UA-1"),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {

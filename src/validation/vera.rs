@@ -50,14 +50,10 @@ impl Verifier for VeraPdf {
         targets.version()?;
         let mut errors = Vec::new();
         for profile in targets.profiles() {
-            let (flavor, label) = match profile {
-                Profile::Ua1 => ("ua1".to_owned(), "PDF/UA-1".to_owned()),
-                Profile::Archive(a) => {
-                    let (part, level) = a.identification();
-                    let flavor = format!("{part}{}", level.to_ascii_lowercase());
-                    let label = format!("PDF/A-{flavor}");
-                    (flavor, label)
-                }
+            let label = profile.to_string();
+            let flavor = match profile {
+                Profile::Ua1 => "ua1".to_owned(),
+                Profile::Archive(a) => a.to_string(),
             };
             self.file.rewind()?;
             let result = Command::new(&self.executable)

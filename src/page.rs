@@ -386,11 +386,9 @@ impl<'a, W: Write> Page<'a, W> {
             return Ok(());
         }
         if let Some(checks) = &mut self.doc.ua_checks {
-            checks
-                .content
-                .inspect(&bytes, self.doc.pages, false, |name| {
-                    is_image(name, &self.drawing.xobjects)
-                });
+            checks.content.page(&bytes, self.doc.pages, false, |name| {
+                lookup_object(name, &self.drawing.xobjects, &self.doc.writer)
+            });
         }
         // PDF readers may concatenate streams without inserting whitespace.
         bytes.push(b'\n');
@@ -435,12 +433,14 @@ impl<'a, W: Write> Page<'a, W> {
             return Err(invalid("forms and patterns require one stream"));
         }
         let bytes = w.finish_content(self.drawing.content)?;
-        if matches!(target, Target::Page)
-            && let Some(checks) = &mut doc.ua_checks
-        {
-            checks.content.inspect(&bytes, doc.pages, true, |name| {
-                is_image(name, &self.drawing.xobjects)
-            });
+        let mut coverage = None;
+        if let Some(checks) = &mut doc.ua_checks {
+            let lookup = |name: &[u8]| lookup_object(name, &self.drawing.xobjects, w);
+            match target {
+                Target::Page => checks.content.page(&bytes, doc.pages, true, lookup),
+                Target::Form(id, _) => coverage = Some(checks.content.form(id, &bytes, lookup)),
+                Target::Tile { .. } => {}
+            }
         }
         let resources = |mut resources: pdf_writer::writers::Resources<'_>| {
             doc.colors
@@ -531,6 +531,9 @@ impl<'a, W: Write> Page<'a, W> {
                     data.filters(&mut f, doc.compress.then_some(Name(b"FlateDecode")));
                     resources(f.resources());
                 })?;
+                if let Some(bits) = coverage {
+                    w.set_form_coverage(id, bits);
+                }
                 if group.is_some() {
                     doc.transparency_checks.group.get_or_insert(id);
                 }
@@ -662,9 +665,35 @@ fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> R
     Ok(id)
 }
 
-fn is_image(name: &[u8], objects: &std::collections::BTreeMap<String, XObject>) -> bool {
-    std::str::from_utf8(name)
-        .ok()
-        .and_then(|key| objects.get(key))
-        .is_some_and(|object| object.image)
+fn lookup_object(
+    name: &[u8],
+    objects: &std::collections::BTreeMap<String, XObject>,
+    writer: &Writer<impl Write>,
+) -> Option<crate::validation::ContentObject> {
+    use crate::validation::ContentObject;
+    // pdf-writer escapes delimiters and non-ASCII name bytes as #XX.
+    let mut decoded;
+    let key = if name.contains(&b'#') {
+        decoded = Vec::with_capacity(name.len());
+        let mut rest = name;
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'#' {
+                decoded
+                    .push(u8::from_str_radix(std::str::from_utf8(tail.get(..2)?).ok()?, 16).ok()?);
+                rest = &tail[2..];
+            } else {
+                decoded.push(byte);
+                rest = tail;
+            }
+        }
+        decoded.as_slice()
+    } else {
+        name
+    };
+    let object = objects.get(std::str::from_utf8(key).ok()?)?;
+    Some(if object.image {
+        ContentObject::Image
+    } else {
+        ContentObject::Form(object.id, writer.form_coverage(object.id))
+    })
 }

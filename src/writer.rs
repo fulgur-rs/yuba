@@ -5,10 +5,12 @@ pub(crate) const MAX_ARRAY_14: usize = 8191;
 const BATCH: usize = 128;
 pub(crate) const BATCH_BYTES: usize = 64 * 1024;
 const MAX_OFFSET: u64 = 9_999_999_999;
-// Classic xref offsets use at most 34 bits. Keeping the page marker here
-// avoids allocating a second index for navigation.
+// Classic xref offsets use at most 34 bits. Reuse spare bits for navigation
+// and PDF/UA form coverage without allocating a second per-object index.
 const PAGE: u64 = 1 << 63;
-const _: () = assert!(MAX_OFFSET < PAGE);
+const FORM_SHIFT: u32 = 56;
+const OFFSET_MASK: u64 = (1 << FORM_SHIFT) - 1;
+const _: () = assert!(MAX_OFFSET <= OFFSET_MASK);
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -118,6 +120,17 @@ impl<W: Write> Writer<W> {
         self.offsets
             .get(id.get() as usize)
             .is_some_and(|v| v & PAGE != 0)
+    }
+    // Only called after object() has accepted this form's reservation.
+    pub(crate) fn set_form_coverage(&mut self, id: Ref, coverage: u8) {
+        debug_assert!(coverage < 16);
+        let slot = &mut self.offsets[id.get() as usize];
+        debug_assert_ne!(*slot, 0);
+        *slot |= u64::from(coverage & 15) << FORM_SHIFT;
+    }
+    pub(crate) fn form_coverage(&self, id: Ref) -> Option<u8> {
+        let offset = *self.offsets.get(id.get() as usize)?;
+        (offset != 0).then_some(((offset >> FORM_SHIFT) & 15) as u8)
     }
     pub fn object(&mut self, id: Ref, write: impl FnOnce(&mut Chunk)) -> Result<()> {
         if self.failed {
@@ -342,7 +355,7 @@ fn write_index(
     let result = (|| {
         write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
         for offset in &offsets[1..] {
-            let offset = offset & !PAGE;
+            let offset = offset & OFFSET_MASK;
             write!(out, "{offset:010} 00000 n\r\n")?;
         }
         let info = info

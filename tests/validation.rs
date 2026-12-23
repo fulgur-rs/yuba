@@ -2119,3 +2119,225 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug)]
+enum FormUse {
+    Tagged,
+    Artifact,
+    Bare,
+    Reused,
+    NestedArtifact,
+    InnerArtifact,
+    Unused,
+    Nested,
+    TaggedGroup,
+    MixedGroup,
+}
+
+fn ua_form_paint(
+    verifier: impl Verifier,
+    usage: FormUse,
+) -> io::Result<(Vec<u8>, Vec<Diagnostic>)> {
+    use yuba::{ArtifactType, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let form = doc.reserve_form()?;
+    for n in 1..=2 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.begin_tag(&para)?;
+        page.content().rect(1., 1., 5., 5.).fill_nonzero();
+        if matches!(usage, FormUse::Tagged | FormUse::NestedArtifact)
+            || (n == 1 && matches!(usage, FormUse::Reused))
+        {
+            page.draw_deferred_form("先 #1", &form)?;
+        }
+        page.end_mark()?;
+        if n == 2 {
+            match usage {
+                FormUse::Tagged | FormUse::NestedArtifact | FormUse::Unused => {}
+                FormUse::Artifact => {
+                    page.begin_artifact(ArtifactType::Layout)?;
+                    page.draw_deferred_form("先 #1", &form)?;
+                    page.end_mark()?;
+                }
+                FormUse::Bare | FormUse::Reused | FormUse::InnerArtifact => {
+                    page.draw_deferred_form("先 #1", &form)?
+                }
+                FormUse::Nested | FormUse::TaggedGroup | FormUse::MixedGroup => {
+                    page.begin_group(pdf_writer::Rect::new(0., 0., 90., 90.))?;
+                    if !matches!(usage, FormUse::Nested) {
+                        page.begin_tag(&para)?;
+                        page.content().rect(10., 10., 5., 5.).fill_nonzero();
+                        page.end_mark()?;
+                    }
+                    if !matches!(usage, FormUse::TaggedGroup) {
+                        page.draw_deferred_form("先 #1", &form)?;
+                    }
+                    let group = page.end_group(Default::default())?;
+                    page.draw_group(&group)?;
+                }
+            }
+            page.flush_content()?;
+        }
+        page.finish()?;
+    }
+    let mut drawing = doc.start_page(100., 100.)?;
+    if matches!(usage, FormUse::InnerArtifact | FormUse::NestedArtifact) {
+        drawing.begin_artifact(ArtifactType::Layout)?;
+    }
+    drawing.content().rect(20., 20., 20., 20.).fill_nonzero();
+    if matches!(usage, FormUse::InnerArtifact | FormUse::NestedArtifact) {
+        drawing.end_mark()?;
+    }
+    drawing.finish_deferred_form(form)?;
+    let (bytes, issues) = doc.finish_checked(
+        &Metadata {
+            title: Some("Forms"),
+            language: Some("en"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    Ok((bytes, issues))
+}
+
+fn check_form_index(bytes: Vec<u8>) -> io::Result<()> {
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )
+    .map_err(io::Error::other)?;
+    assert_eq!(
+        flpdf::pages::page_refs(&mut pdf)
+            .map_err(io::Error::other)?
+            .len(),
+        2
+    );
+    for (id, entry) in pdf.get_xref_table() {
+        if let flpdf::XrefEntry::Uncompressed { .. } = entry {
+            pdf.get_object_handle(id)
+                .type_name()
+                .map_err(io::Error::other)?;
+        }
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+fn form_cases() -> [(FormUse, Option<(&'static str, u32)>); 10] {
+    use FormUse::*;
+    let bare = Some(("yuba.unmarked-content", 2));
+    [
+        (Tagged, None),
+        (Artifact, None),
+        (Bare, bare),
+        (Reused, bare),
+        (NestedArtifact, Some(("yuba.nested-artifact", 1))),
+        (InnerArtifact, None),
+        (Unused, None),
+        (Nested, bare),
+        (TaggedGroup, None),
+        (MixedGroup, bare),
+    ]
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF and qpdf"]
+fn external_ua_form_paint() -> io::Result<()> {
+    use FormUse::*;
+    for (usage, expected) in form_cases() {
+        let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+        let (bytes, issues) = ua_form_paint(v, usage)?;
+        let mut pdf = tempfile::NamedTempFile::new()?;
+        pdf.write_all(&bytes)?;
+        let check = std::process::Command::new("qpdf")
+            .args(["--suppress-recovery", "--check"])
+            .arg(pdf.path())
+            .output()?;
+        assert!(check.status.success(), "{usage:?}: {check:?}");
+        let has = |rule: &str| issues.iter().any(|issue| issue.rule == rule);
+        if let Some((rule, _)) = expected {
+            assert!(has(rule), "{usage:?}: {issues:?}");
+            match usage {
+                NestedArtifact => assert!(has("7.1-1") || has("7.1-2"), "{issues:?}"),
+                // Some verifier versions inspect only the first placement.
+                Reused => {}
+                _ => assert!(has("7.1-3"), "{usage:?}: {issues:?}"),
+            }
+        } else {
+            assert!(issues.is_empty(), "{usage:?}: {issues:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ua_unmarked_form_paint() -> io::Result<()> {
+    for (usage, expected) in form_cases() {
+        let (bytes, issues) = ua_form_paint(Accept(io::sink()), usage)?;
+        check_form_index(bytes)?;
+        assert_eq!(
+            issues.len(),
+            usize::from(expected.is_some()),
+            "{usage:?}: {issues:?}"
+        );
+        if let Some((rule, page)) = expected {
+            assert_eq!(issues[0].rule, rule);
+            assert!(
+                issues[0].message.contains(&format!("page {page}")),
+                "{usage:?}: {issues:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_ua_rejects_reused_forms_without_publishing_the_tail() -> io::Result<()> {
+    use yuba::{Role, Tag};
+    let mut output = Vec::new();
+    let mut doc = Document::new_checked(&mut output, Targets::UA1, Accept(io::sink()))?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let id = doc.reserve()?;
+    let mut form = doc.start_page(30., 30.)?;
+    form.content().rect(5., 5., 10., 10.).fill_nonzero();
+    form.finish_as_form(id)?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_tag(&para)?;
+    page.draw_form("A", id)?;
+    page.end_mark()?;
+    page.flush_content()?;
+    page.draw_form("A", id)?;
+    page.finish()?;
+    let error = doc
+        .finish_checked(
+            &Metadata {
+                title: Some("Forms"),
+                language: Some("en"),
+                ..Default::default()
+            },
+            Mode::Strict,
+            |_| {},
+        )
+        .unwrap_err();
+    let rejected = error.get_ref().unwrap().downcast_ref::<Rejected>().unwrap();
+    assert_eq!(rejected.0.len(), 1);
+    assert_eq!(rejected.0[0].rule, "yuba.unmarked-content");
+    let partial = String::from_utf8_lossy(&output);
+    assert!(partial.contains("endstream"));
+    for forbidden in ["pdfuaid:part", "startxref", "%%EOF"] {
+        assert!(!partial.contains(forbidden));
+    }
+    Ok(())
+}

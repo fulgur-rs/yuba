@@ -218,6 +218,27 @@ pdfinfo -struct-text target/tagged.pdf
 
 `page.link(rect, yuba::LinkTarget::Named("第2章"), Some("第2章へ"), None)?` で前方リンクを作れます。後続ページで `page.destination("第2章", yuba::Destination::Fit)?` を呼んでください。宛先の重複は登録時、未解決の宛先は文書の終了時にエラーになります。外部リンクは `LinkTarget::Uri` で HTTP・HTTPS・mailto に対応します。最後の引数にリンクの構造要素を渡すと注釈を関連付けます。添付ファイルと名前付き宛先には共通の `Names` 辞書を使用します。
 
+## フォームのチェックボックス
+
+`Document::field_group` で項目を階層化し、`Document::checkbox` で項目名、読み上げ用のラベル、初期値を指定します。名前は同じ親の中で一意にし、区切りのピリオドを含めないでください。表示用のラベルはページ本文にも描画してください。
+
+```rust
+fn review(out: impl std::io::Write) -> std::io::Result<()> {
+    let mut doc = yuba::Document::new(out)?;
+    let group = doc.field_group(None, "review")?;
+    let approved = doc.checkbox(Some(&group), "approved", "承認", false)?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(300., 400.)?;
+        page.checkbox(&approved, yuba::PageBox::new(20., 30., 40., 50.), None)?;
+        page.finish()?;
+    }
+    doc.finish()?;
+    Ok(())
+}
+```
+
+この例の 2 ページは同じ `review.approved` の値を共有します。各ページに独立した値が必要なら項目を分けます。Tagged PDF では各ウィジェットに `Role::Form` のタグを渡します。ウィジェットはページごとに出力し、項目の親子関係と参照を文書の終端まで保持します。空のグループや未配置の項目が残ると文書の確定に失敗します。
+
 ## しおり
 
 `let id = page.finish_with(|_| {})?;` で確定したページを参照し、`doc.bookmark(1, "第1章", false, id, yuba::Destination::Fit)?;` のようにしおりを読み順で追加します。先行するしおりのうち、レベルの値が小さい最後のものが親になります。第3引数を `true` にすると子を折りたたみます。未確定の枝だけを保持し、確定した項目から書き出します。ページ参照は同じ文書のものを使ってください。しおりを使う場合、カタログの `Outlines` は Yuba が管理します。

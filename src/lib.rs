@@ -23,6 +23,8 @@ pub use tagging::{
     ArtifactSubtype, ArtifactType, ContentId, DeferredAnnotations, ListNumbering, Role,
     TableHeaderScope, Tag, TagId,
 };
+mod forms;
+pub use forms::{Checkbox, FieldGroup};
 mod metadata;
 pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
 mod page;
@@ -88,6 +90,7 @@ pub struct Document<W: Write> {
     spots: std::collections::HashMap<String, (paint::Color, Ref)>,
     view: ViewerPreferences,
     labels: labels::Labels,
+    fields: Option<Box<forms::Fields>>,
     files: attachment::Files,
     destinations: navigation::Destinations,
     outline: outline::Outline,
@@ -135,6 +138,7 @@ impl<W: Write> Document<W> {
             spots: Default::default(),
             view: Default::default(),
             labels: Default::default(),
+            fields: None,
             files: Default::default(),
             destinations: Default::default(),
             outline: Default::default(),
@@ -243,12 +247,19 @@ impl<W: Write> Document<W> {
         let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;
         let outline = self.outline.finish(&mut self.writer)?;
+        let fields = self
+            .fields
+            .map(|fields| fields.finish(&mut self.writer, self.colors))
+            .transpose()?;
         let files = self.files.finish(&mut self.writer)?;
         let dests = self.destinations.finish(&mut self.writer)?;
         self.writer.object(self.catalog, |c| {
             let mut catalog = c.indirect(self.catalog).start::<Catalog>();
             catalog.pages(root);
             files.write(&mut catalog, dests);
+            if let Some(roots) = fields {
+                catalog.form().fields(roots);
+            }
             if let Some(id) = outline {
                 catalog.outlines(id);
             }

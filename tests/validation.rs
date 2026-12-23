@@ -149,6 +149,15 @@ mod external {
             }
             let meta = Metadata {
                 title: Some("観察記録"),
+                xmp_schemas: &[yuba::XmpSchema {
+                    prefix: "obs",
+                    uri: "https://example.org/observations/",
+                    properties: &[yuba::XmpProperty {
+                        name: "species",
+                        description: "Species name",
+                        value: "鶴 & Crane",
+                    }],
+                }],
                 created: Some("2026-02-01".parse()?),
                 language: Some("ja"),
                 ..Default::default()
@@ -162,6 +171,11 @@ mod external {
                 doc.attach(file, b"crane")?;
             }
             let (bytes, errors) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
+            let xml = String::from_utf8_lossy(&bytes);
+            assert!(xml.contains("<obs:species>鶴 &amp; Crane</obs:species>"));
+            if targets.version()? != (2, 0) && errors.is_empty() {
+                assert!(xml.contains("<pdfaProperty:name>species</pdfaProperty:name>"));
+            }
             failures.extend(errors);
             let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("validated.pdf");
             std::fs::write(&path, &bytes)?;

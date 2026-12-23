@@ -1,14 +1,16 @@
 //! Write the information dictionary and XMP packet from the same values.
+mod schema;
 use crate::{Document, writer::invalid};
 use pdf_writer::{
     Date, TextStr,
     writers::{Catalog, DocumentInfo},
 };
+pub use schema::{XmpProperty, XmpSchema};
 use std::{
     io::{self, Write},
     str::FromStr,
 };
-use xmp_writer::{DateTime, LangId, RenditionClass, Timezone, XmpWriter};
+use xmp_writer::{DateTime, Namespace, RenditionClass, Timezone, XmpWriter};
 
 /// UTC timestamp. Missing month/day default to January/first, time to midnight.
 /// Accepts YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDThh:mm:ss with optional Z.
@@ -81,6 +83,8 @@ pub struct Metadata<'a> {
     pub created: Option<Timestamp>,
     pub document_id: Option<&'a str>,
     pub instance_id: Option<&'a str>,
+    /// Private XMP schemas. Requires XMP output.
+    pub xmp_schemas: &'a [XmpSchema<'a>],
 }
 
 impl<W: Write> Document<W> {
@@ -101,6 +105,10 @@ impl<W: Write> Document<W> {
         include_xmp: bool,
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<W> {
+        if !include_xmp && !metadata.xmp_schemas.is_empty() {
+            return Err(invalid("custom properties require XMP"));
+        }
+        metadata.validate_schemas()?;
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
         let xmp = include_xmp.then(|| metadata.xmp(self.version(), self.pages));
@@ -190,8 +198,12 @@ impl<W: Write> Document<W> {
     }
 }
 
-impl Metadata<'_> {
-    pub(crate) fn xmp(&self, version: (u8, u8), pages: u32) -> XmpWriter<'static> {
+impl<'a> Metadata<'a> {
+    pub(crate) fn validate_schemas(&self) -> io::Result<()> {
+        schema::validate(self.xmp_schemas)
+    }
+
+    pub(crate) fn xmp(&self, version: (u8, u8), pages: u32) -> XmpWriter<'a> {
         let mut x = XmpWriter::new();
         let authors = (!self.authors.is_empty() && version.0 == 1).then(|| self.authors.join(", "));
         let keywords = (!self.keywords.is_empty()).then(|| self.keywords.join(", "));
@@ -211,7 +223,9 @@ impl Metadata<'_> {
             x.creator(self.authors.iter().map(String::as_str));
         }
         if let Some(v) = self.language {
-            x.language([LangId(v)]);
+            // LangId writes its input verbatim. Treat caller data as text.
+            x.element("language", Namespace::DublinCore)
+                .unordered_array([v]);
         }
         if let Some(v) = self.creator {
             x.creator_tool(v);
@@ -228,6 +242,9 @@ impl Metadata<'_> {
         }
         if let Some(v) = self.document_id.or(self.instance_id) {
             x.document_id(v);
+        }
+        for schema in self.xmp_schemas {
+            schema.write(&mut x);
         }
         x.num_pages(pages)
             .format("application/pdf")

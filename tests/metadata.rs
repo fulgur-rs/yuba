@@ -171,3 +171,63 @@ fn content_ids_cover_late_objects_and_metadata_independent_of_flush() -> std::io
     assert!(doc.enable_content_ids().is_err());
     Ok(())
 }
+
+#[test]
+fn application_xmp_is_escaped_and_cannot_override_claims() {
+    use yuba::{XmpProperty, XmpSchema};
+    let render = |prefix: &str, uri: &str, name: &str, value: &str, count: usize, enabled: bool| {
+        let mut doc = Document::new(Vec::new())?;
+        doc.start_page(100., 100.)?.finish()?;
+        let property = XmpProperty {
+            name,
+            description: "Record number",
+            value,
+        };
+        let properties = [property, property];
+        doc.finish_with_metadata(
+            &Metadata {
+                xmp_schemas: &[XmpSchema {
+                    prefix,
+                    uri,
+                    properties: &properties[..count],
+                }],
+                ..Default::default()
+            },
+            enabled,
+            |_| {},
+        )
+    };
+    let uri = "https://example.org/records/";
+    let out = render("rec", uri, "number", "甲 & <乙>", 1, true).unwrap();
+    let xml = String::from_utf8_lossy(&out);
+    assert!(xml.contains("xmlns:rec=\"https://example.org/records/\""));
+    assert!(xml.contains("<rec:number>甲 &amp; &lt;乙&gt;</rec:number>"));
+    for (prefix, url, name, value) in [
+        ("pdfaid", uri, "part", "1"),
+        ("claim", "http://www.aiim.org/pdfua/ns/id/", "part", "1"),
+        ("xmlFoo", uri, "key", ""),
+        ("r", "urn:a\" xmlns:x=\"bad", "key", ""),
+        ("r", uri, "a:b", ""),
+        ("r", uri, "a", "\0"),
+    ] {
+        assert!(render(prefix, url, name, value, 1, true).is_err());
+    }
+    assert!(render("rec", uri, "number", "2", 2, true).is_err());
+    assert!(render("rec", uri, "number", "2", 1, false).is_err());
+}
+
+#[test]
+fn language_is_written_as_xml_text() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.start_page(100., 100.)?.finish()?;
+    let pdf = doc.finish_with_metadata(
+        &Metadata {
+            language: Some("en & <fr>"),
+            ..Default::default()
+        },
+        true,
+        |_| {},
+    )?;
+    assert!(String::from_utf8_lossy(&pdf).contains("<rdf:li>en &amp; &lt;fr&gt;</rdf:li>"));
+    Ok(())
+}

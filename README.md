@@ -212,6 +212,8 @@ pdfinfo -struct-text target/tagged.pdf
 
 `finish_with_metadata` は確定ページ数を使い、文書情報辞書と任意の XMP を末尾に直接書き込みます。PDF 2.0 のタイトルや著者は XMP にのみ出力します。文書作成直後に `doc.enable_content_ids()?` を呼ぶと、指定のない XMP 識別子を出力オブジェクトとメタデータから逐次計算します。日時の省略部分は年初・月初・午前 0 時で補い、UTC として扱います。
 
+独自のテキスト項目は `Metadata::xmp_schemas` に渡します。`XmpSchema` ごとに一意の接頭辞と名前空間 URI を指定し、各 `XmpProperty` に項目名、説明、値を設定します。接頭辞と項目名は ASCII の XML 名に対応し、説明と値には日本語を使えます。標準の名前空間は予約済みです。PDF/A-1〜3 の検証候補には項目の説明と型を拡張スキーマとして記録します。
+
 ## 名前付き宛先とリンク
 
 `page.link(rect, yuba::LinkTarget::Named("第2章"), Some("第2章へ"), None)?` で前方リンクを作れます。後続ページで `page.destination("第2章", yuba::Destination::Fit)?` を呼んでください。宛先の重複は登録時、未解決の宛先は文書の終了時にエラーになります。外部リンクは `LinkTarget::Uri` で HTTP・HTTPS・mailto に対応します。最後の引数にリンクの構造要素を渡すと注釈を関連付けます。添付ファイルと名前付き宛先には共通の `Names` 辞書を使用します。

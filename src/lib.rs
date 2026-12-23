@@ -24,7 +24,7 @@ pub use tagging::{
     TableHeaderScope, Tag, TagId,
 };
 mod metadata;
-pub use metadata::{Metadata, Timestamp};
+pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
 mod page;
 mod pattern;
 pub use pattern::Pattern;

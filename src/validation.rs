@@ -70,7 +70,7 @@ impl Targets {
             _ => Err(invalid("empty or incompatible validation targets")),
         }
     }
-    fn declare(self, x: &mut XmpWriter<'_>) {
+    fn declare<'a>(self, x: &mut XmpWriter<'a>, custom: &[crate::XmpSchema<'a>]) {
         if let Some(a) = self.archive {
             let (part, level) = a.identification();
             x.pdfa_part(part);
@@ -87,6 +87,9 @@ impl Targets {
                     .properties()
                     .describe_instance_id();
                 schemas.pdf().properties().describe_all();
+                for schema in custom {
+                    schema.describe(&mut schemas);
+                }
                 if self.ua1 {
                     schemas.pdfua_id().properties().describe_part();
                 }
@@ -173,6 +176,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         mode: Mode,
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<(W, Vec<Diagnostic>)> {
+        metadata.validate_schemas()?;
         // PDF/A-4 keeps dates in XMP and omits Info without PieceInfo.
         let info = if self.version() == (2, 0) {
             None
@@ -200,7 +204,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             tail,
         ) = writer.split_tail(id, root, info)?;
         let mut xmp = metadata.xmp(version, pages);
-        targets.declare(&mut xmp);
+        targets.declare(&mut xmp, metadata.xmp_schemas);
         let candidate = xmp.finish(None);
         let digest = hash
             .clone()

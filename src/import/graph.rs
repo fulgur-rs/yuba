@@ -5,8 +5,8 @@ use pdf_writer::{Dict, Null, Obj, Str};
 
 const FILTERS: [&[u8]; 2] = [b"Filter", b"DecodeParms"];
 
-pub(super) enum Target {
-    Page,
+pub(super) enum Target<'a> {
+    Page(Option<&'a append::Layer<'a>>),
     Form { ascii: bool },
 }
 
@@ -15,21 +15,38 @@ impl Source<'_> {
         &mut self,
         doc: &mut Document<impl Write>,
         data: &Data<'_>,
-        target: Target,
+        target: Target<'_>,
     ) -> Result<()> {
         let mut queue = Vec::new();
-        for v in [data.resources, data.group].into_iter().flatten() {
-            self.collect(doc, v, &mut queue, 0)?;
+        if let Some(group) = data.group {
+            self.collect(doc, group, &mut queue, 0)?;
         }
-        match target {
-            Target::Page => {
-                if let Some(v) = data.contents {
-                    self.collect(doc, v, &mut queue, 0)?;
-                }
+        // A page with an underlay gets new direct containers. Follow
+        // their entries only, without copying the old containers too.
+        if let Target::Page(Some(layer)) = target {
+            if let Some(resources) = layer.resources {
+                self.collect_dict(doc, resources, &mut queue, 0, |key| key == b"XObject")?;
             }
-            Target::Form { ascii } => {
-                if let Some(stream) = data.single() {
-                    self.collect_filters(doc, stream, &mut queue, ascii)?;
+            if let Some(objects) = layer.objects {
+                self.collect_dict(doc, objects, &mut queue, 1, |_| false)?;
+            }
+            for stream in layer.contents {
+                self.collect(doc, stream, &mut queue, 1)?;
+            }
+        } else {
+            if let Some(resources) = data.resources {
+                self.collect(doc, resources, &mut queue, 0)?;
+            }
+            match target {
+                Target::Page(_) => {
+                    if let Some(v) = data.contents {
+                        self.collect(doc, v, &mut queue, 0)?;
+                    }
+                }
+                Target::Form { ascii } => {
+                    if let Some(stream) = data.single() {
+                        self.collect_filters(doc, stream, &mut queue, ascii)?;
+                    }
                 }
             }
         }
@@ -45,7 +62,9 @@ impl Source<'_> {
                     if stream.dict.has(b"F") {
                         return Err(invalid("external PDF stream"));
                     }
-                    self.collect_dict(doc, &stream.dict, &mut queue, 0, true)?;
+                    self.collect_dict(doc, &stream.dict, &mut queue, 0, |key| {
+                        key == b"Length" || FILTERS.contains(&key)
+                    })?;
                     let encoded = doc.writer.stream_data(&stream.content)?;
                     let ascii = encoded.ascii_encoded();
                     self.collect_filters(doc, stream, &mut queue, ascii)?;
@@ -76,7 +95,7 @@ impl Source<'_> {
         dict: &Dictionary,
         queue: &mut Vec<ObjectId>,
         depth: usize,
-        stream: bool,
+        skip: impl Fn(&[u8]) -> bool,
     ) -> Result<()> {
         if matches!(
             dict.get(b"Type").and_then(Object::as_name),
@@ -85,7 +104,7 @@ impl Source<'_> {
             return Err(invalid("non-drawing PDF resource"));
         }
         for (k, v) in dict.iter() {
-            if stream && (k == b"Length" || FILTERS.contains(&k.as_slice())) {
+            if skip(k) {
                 continue;
             }
             self.collect(doc, v, queue, depth + 1)?;
@@ -121,7 +140,7 @@ impl Source<'_> {
                     self.collect(doc, v, queue, depth + 1)?;
                 }
             }
-            Object::Dictionary(d) => self.collect_dict(doc, d, queue, depth, false)?,
+            Object::Dictionary(d) => self.collect_dict(doc, d, queue, depth, |_| false)?,
             Object::Integer(i) => {
                 i32::try_from(*i).map_err(malformed)?;
             }

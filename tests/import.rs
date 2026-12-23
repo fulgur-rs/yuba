@@ -323,3 +323,224 @@ fn invalid_inherited_rotation_fails_before_copying_resources() -> Test {
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+fn append_with_forward_artwork_and_annotations() -> Test {
+    use yuba::import::AppendOptions;
+    let mut input = source();
+    // The page inherits an indirect resource dictionary. Also make the
+    // XObject dictionary and the array of content streams indirect.
+    let page = input.get_pages()[&1];
+    let parent = input.get_dictionary(page)?.get(b"Parent")?.as_reference()?;
+    let res = input
+        .get_dictionary(parent)?
+        .get(b"Resources")?
+        .as_reference()?;
+    for (id, key) in [(res, "XObject"), (page, "Contents")] {
+        let v = input
+            .get_dictionary_mut(id)?
+            .remove(key.as_bytes())
+            .unwrap();
+        let indirect = input.add_object(v);
+        input.get_dictionary_mut(id)?.set(key, indirect);
+    }
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        let underlay = doc.reserve_form()?;
+        let mut src = doc.pdf_source(
+            &input,
+            Limits {
+                max_decoded_bytes: Some(0),
+                ..Default::default()
+            },
+        )?;
+        let options = AppendOptions {
+            rotation: Some(180),
+            underlay: Some(("Background", &underlay)),
+            defer_annotations: true,
+        };
+        let (_, list) = doc.append_pdf_page_with(&mut src, 0, options)?;
+        assert_eq!(doc.pending_bytes(), 0);
+        doc.append_pdf_page(&mut src, 1)?;
+        drop(src);
+        let mut form = doc.start_page(100., 100.)?;
+        form.content().rect(0., 0., 40., 40.).fill_nonzero();
+        let underlay = form.finish_deferred_form(underlay)?;
+        doc.finish_annotations(list.unwrap())?;
+        let bytes = doc.finish()?;
+        assert!(!ascii || bytes.is_ascii());
+        let pdf = lopdf::Document::load_mem(&bytes)?;
+        let page = pdf.get_dictionary(pdf.get_pages()[&1])?;
+        assert_eq!(page.get(b"Rotate")?.as_i64()?, 180);
+        let streams = page.get(b"Contents")?.as_array()?;
+        assert_eq!(streams.len(), 3);
+        let objects = page
+            .get(b"Resources")?
+            .as_dict()?
+            .get(b"XObject")?
+            .as_dict()?;
+        assert!(objects.has(b"Im"));
+        assert_eq!(
+            objects.get(b"Background")?.as_reference()?.0,
+            underlay.get() as u32
+        );
+        assert!(
+            pdf.dereference(page.get(b"Annots")?)?
+                .1
+                .as_array()?
+                .is_empty()
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches("/Subtype /Image")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn append_rejects_collisions_and_bad_references_before_copying() -> Test {
+    use yuba::import::AppendOptions;
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let id = doc.reserve_form()?;
+    let before = doc.stats().objects;
+    let mut other = Document::new(Vec::new())?;
+    let foreign = other.reserve_form()?;
+    for (name, reference, angle) in [
+        ("Im", &id, 90),
+        ("", &id, 90),
+        ("A\0B", &id, 90),
+        ("X", &foreign, 90),
+        ("X", &id, 91),
+    ] {
+        let opts = AppendOptions {
+            rotation: Some(angle),
+            underlay: Some((name, reference)),
+            ..Default::default()
+        };
+        assert!(doc.append_pdf_page_with(&mut src, 0, opts).is_err());
+        assert_eq!(doc.stats().objects, before);
+    }
+    doc.start_page(10., 10.)?.finish_deferred_form(id)?;
+    doc.append_pdf_page(&mut src, 0)?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn underlay_copies_only_live_resources_and_paints_behind_streams() -> Test {
+    use yuba::import::AppendOptions;
+    let mut input = source();
+    let page = input.get_pages()[&1];
+    let parent = input.get_dictionary(page)?.get(b"Parent")?.as_reference()?;
+    input.get_dictionary_mut(parent)?.remove(b"CropBox");
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.reserve_form()?;
+    let mut src = doc.pdf_source(
+        &input,
+        Limits {
+            // One image and two streams. The resource dictionary is rewritten inline.
+            max_objects: Some(3),
+            max_decoded_bytes: Some(0),
+        },
+    )?;
+    doc.append_pdf_page_with(
+        &mut src,
+        0,
+        AppendOptions {
+            underlay: Some(("Bottom", &id)),
+            rotation: Some(0),
+            defer_annotations: false,
+        },
+    )?;
+    let mut form = doc.start_page(100., 100.)?;
+    form.content()
+        .set_fill_rgb(0., 1., 0.)
+        .rect(0., 0., 100., 100.)
+        .fill_nonzero();
+    form.finish_deferred_form(id)?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (4, 4, [0, 255, 0]),
+            (30, 60, [255, 0, 0]),
+            (70, 60, [0, 0, 255]),
+        ],
+        1,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn finish_reserved_form_from_import_without_an_extra_wrapper() -> Test {
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let form = doc.reserve_form()?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_deferred_form("Later", &form)?;
+    page.finish()?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    doc.finish_imported_form(&mut src, 0, form)?;
+    let n = doc.stats().objects;
+    assert_eq!(doc.import_page(&mut src, 0)?.size(), [40., 80.]);
+    assert_eq!(n, doc.stats().objects);
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/Subtype /Form")
+            .count(),
+        1
+    );
+    common::check_pixels(
+        bytes,
+        100,
+        100,
+        &[
+            (20, 30, [255, 0, 0]),
+            (20, 85, [0, 0, 255]),
+            (70, 50, [255; 3]),
+        ],
+        1,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn reserved_form_reuses_a_rotated_import() -> Test {
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let original = doc.import_page(&mut src, 0)?;
+    let form = doc.reserve_form()?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_pdf_page(&original, yuba::PageBox::new(0., 0., 40., 80.))?;
+    page.content().transform([1., 0., 0., 1., 60., 0.]);
+    page.draw_deferred_form("Later", &form)?;
+    page.finish()?;
+    let n = doc.stats().objects;
+    doc.finish_imported_form(&mut src, 0, form)?;
+    assert_eq!(doc.stats().objects, n);
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (20, 30, [255, 0, 0]),
+            (20, 85, [0, 0, 255]),
+            (80, 30, [255, 0, 0]),
+            (80, 85, [0, 0, 255]),
+        ],
+        1,
+    )
+}

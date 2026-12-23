@@ -198,6 +198,12 @@ cargo run --features pdf --example import -- input.pdf > output.pdf
 `Document::pdf_source` に解析済みの `yuba::import::lopdf::Document` を渡します。
 ページ番号は 0 始まりです。同じ `Source` を使い回すと、間接参照されたフォントや画像を共有できます。
 `append_pdf_page` は用紙や回転を保ってページを追加します。
+`append_pdf_page_with` では `import::AppendOptions` で回転の上書き、背景フォームの追加、注釈の後付けを指定できます。
+背景を後で描く場合は `Document::reserve_form` でフォームを予約し、既存の XObject と重複しない名前と組にして `underlay` に渡します。
+元の本文ストリームを展開せずにページを出力し、後から `Page::finish_deferred_form` で背景を確定できます。
+別の PDF のページを背景に使う場合は、予約を `Document::finish_imported_form` に渡します。同じ `Source` から取り込み済みのページは、既存のフォームを参照して再利用します。
+フォーム同士の参照が循環しないようにしてください。
+`defer_annotations` が有効なら、返されたリストを `Document::finish_annotations` で確定してください。
 `import_page` は表示範囲と回転を反映した再利用可能なフォームを返します。
 `Page::draw_pdf_page` は指定した矩形に合わせて縦横を独立に拡縮します。
 取り込み後は元の PDF を解放してもフォームを描画できます。

@@ -13,6 +13,8 @@ use std::{
     io::{self, Result, Write},
     sync::Arc,
 };
+mod append;
+pub use append::AppendOptions;
 mod graph;
 mod page;
 use page::Data;
@@ -94,6 +96,36 @@ impl<W: Write> Document<W> {
         if let Some(form) = source.forms.get(&old) {
             return Ok(form.clone());
         }
+        self.copy_form(source, old, None)
+    }
+
+    /// Supply a reserved form from the visible area of a source page.
+    /// The artwork starts at the origin and includes source rotation.
+    /// If already imported, reference the cached form without copying its streams.
+    pub fn finish_imported_form(
+        &mut self,
+        source: &mut Source<'_>,
+        index: usize,
+        form: crate::DeferredForm,
+    ) -> Result<Ref> {
+        let id = form.reference(self)?;
+        let old = source.page_id(self, index)?;
+        if let Some(existing) = source.forms.get(&old) {
+            let [w, h] = existing.size();
+            let mut page = self.start_page(w, h)?;
+            page.draw_pdf_page(existing, PageBox::new(0., 0., w, h))?;
+            return page.finish_deferred_form(form);
+        }
+        self.copy_form(source, old, Some(id))?;
+        Ok(id)
+    }
+
+    fn copy_form(
+        &mut self,
+        source: &mut Source<'_>,
+        old: ObjectId,
+        reserved: Option<Ref>,
+    ) -> Result<ImportedPage> {
         let data = Data::get(source.input, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
@@ -107,7 +139,10 @@ impl<W: Write> Document<W> {
         let encoded = self.writer.stream_data(&contents)?;
         let single = data.single();
         let ascii = encoded.ascii_encoded();
-        let id = self.reserve()?;
+        let id = match reserved {
+            Some(id) => id,
+            None => self.reserve()?,
+        };
         let result = (|| {
             source.copy(self, &data, graph::Target::Form { ascii })?;
             self.object(id, |c| {
@@ -135,27 +170,8 @@ impl<W: Write> Document<W> {
     /// Append a page with the original content streams. Annotations are omitted.
     /// Preserves page boxes, rotation, page group and user units.
     pub fn append_pdf_page(&mut self, source: &mut Source<'_>, index: usize) -> Result<Ref> {
-        let old = source.page_id(self, index)?;
-        let data = Data::get(source.input, old)?;
-        if self.open {
-            return Err(invalid("unfinished page"));
-        }
-        if data.unit != 1. && self.version() < (1, 6) {
-            return Err(invalid("UserUnit requires PDF 1.6"));
-        }
-        source
-            .copy(self, &data, graph::Target::Page)
-            .inspect_err(|_| self.writer.invalidate())?;
-        self.write_page(|p| {
-            data.settings.write(p);
-            if data.unit != 1. {
-                p.user_unit(data.unit);
-            }
-            source.resources(p, &data);
-            if let Some(o) = data.contents {
-                source.value(p.insert(Name(b"Contents")), o);
-            }
-        })
+        self.append_pdf_page_with(source, index, AppendOptions::default())
+            .map(|(id, _)| id)
     }
 }
 impl<W: Write> Page<'_, W> {

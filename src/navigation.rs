@@ -19,8 +19,20 @@ pub enum Destination {
     Fit,
     Position { x: f32, y: f32, zoom: Option<f32> },
 }
+
+/// A destination array shared by links and bookmarks in a single document.
+/// Clones refer to the same reservation and remain usable after resolution.
+#[derive(Debug, Clone)]
+#[must_use = "resolve this destination before finishing the document"]
+pub struct DestinationId {
+    owner: std::sync::Arc<()>,
+    id: Ref,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum LinkTarget<'a> {
+    /// Jump to an explicit destination without registering a name.
+    Direct(&'a DestinationId),
     Named(&'a str),
     /// ASCII web or mail URI. Percent-encode non-ASCII characters first.
     Uri(&'a str),
@@ -42,6 +54,65 @@ impl Destinations {
 }
 
 impl<W: Write> crate::Document<W> {
+    /// Reserve an unnamed destination before or after writing the source page.
+    /// Resolve it once with [Page::resolve_destination] or [Self::resolve_destination].
+    /// The cross-reference index tracks the reservation without an extra map.
+    ///
+    /// ```
+    /// use yuba::{Destination, Document, LinkTarget, PageBox};
+    /// let mut doc = Document::new(Vec::new())?;
+    /// let chapter = doc.reserve_destination()?;
+    /// doc.bookmark_to(1, "Chapter", false, &chapter)?;
+    /// let mut page = doc.start_page(300., 400.)?;
+    /// let rect = PageBox::new(10., 20., 100., 40.);
+    /// page.link(rect, LinkTarget::Direct(&chapter), Some("Chapter"), None)?;
+    /// page.finish()?;
+    /// doc.flush()?;
+    /// let mut page = doc.start_page(300., 400.)?;
+    /// page.resolve_destination(&chapter, Destination::Fit)?;
+    /// page.finish()?;
+    /// let pdf = doc.finish()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn reserve_destination(&mut self) -> Result<DestinationId> {
+        Ok(DestinationId {
+            owner: self.owner.clone(),
+            id: self.writer.reserve()?,
+        })
+    }
+
+    pub(crate) fn destination_id(&self, dest: &DestinationId) -> Result<Ref> {
+        if !std::sync::Arc::ptr_eq(&self.owner, &dest.owner) {
+            return Err(invalid("destination belongs to another document"));
+        }
+        Ok(dest.id)
+    }
+
+    fn pending_destination(&self, dest: &DestinationId, view: Destination) -> Result<Ref> {
+        let id = self.destination_id(dest)?;
+        if !self.writer.is_reserved(id) {
+            return Err(invalid("destination already resolved"));
+        }
+        view.check()?;
+        Ok(id)
+    }
+
+    /// Resolve an unnamed destination to a previously emitted page.
+    /// Use the reference returned by [Page::finish_with] in this document.
+    pub fn resolve_destination(
+        &mut self,
+        dest: &DestinationId,
+        page: Ref,
+        view: Destination,
+    ) -> Result<()> {
+        if !self.writer.is_page(page) {
+            return Err(invalid("destination requires an emitted page"));
+        }
+        let id = self.pending_destination(dest, view)?;
+        view.write(&mut self.writer, page, Some(id))?;
+        Ok(())
+    }
+
     /// Get the shared destination array for a document-wide name. This may
     /// reserve a forward reference. Only [Page::destination] may define it,
     /// and must do so before document completion. Repeated calls with the
@@ -67,6 +138,20 @@ fn key(name: &str) -> Result<Vec<u8>> {
     Ok(name_tree::key(name))
 }
 impl<W: Write> Page<'_, W> {
+    /// Reserve a destination when a link is first encountered during drawing.
+    pub fn reserve_destination(&mut self) -> Result<DestinationId> {
+        self.doc.reserve_destination()
+    }
+
+    /// Resolve an unnamed destination to this page in PDF page coordinates.
+    pub fn resolve_destination(&mut self, dest: &DestinationId, view: Destination) -> Result<()> {
+        self.check_mark()?;
+        let id = self.doc.pending_destination(dest, view)?;
+        let page = self.drawing.marks.page(&mut self.doc.writer)?;
+        view.write(&mut self.doc.writer, page, Some(id))?;
+        Ok(())
+    }
+
     /// Define a document-wide name on this page. Yuba owns the catalog Names dictionary.
     pub fn destination(&mut self, name: &str, view: Destination) -> Result<Ref> {
         self.check_mark()?;
@@ -144,6 +229,10 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<Ref> {
         let named = match target {
             LinkTarget::Named(name) => Some(key(name)?),
+            LinkTarget::Direct(dest) => {
+                self.doc.destination_id(dest)?;
+                None
+            }
             LinkTarget::Uri(uri) => {
                 if !uri.bytes().all(|c| c.is_ascii_graphic())
                     || !uri.split_once(':').is_some_and(|(scheme, rest)| {
@@ -165,6 +254,9 @@ impl<W: Write> Page<'_, W> {
                 a.quad_points(quads.iter().flatten().flatten().copied());
             }
             match target {
+                LinkTarget::Direct(dest) => {
+                    a.pair(Name(b"Dest"), dest.id);
+                }
                 LinkTarget::Named(name) => {
                     a.pair(Name(b"Dest"), TextStr(name));
                 }

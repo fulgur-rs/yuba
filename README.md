@@ -485,6 +485,8 @@ Yuba writes initial values and labels at definition time. Drop `TextField` and i
 
 Get a completed page reference with `let id = page.finish_with(|_| {})?;` and add bookmarks in reading order with `doc.bookmark(1, "Chapter 1", false, id, yuba::Destination::Fit)?;`. The parent is the most recent preceding bookmark with a smaller level. Pass `true` as the third argument to collapse children. Yuba retains only unfinished branches and emits completed items incrementally. Use references from the same document. Yuba manages the catalog's `Outlines` entry when bookmarks are present.
 
+For internal jumps that need no public name, reserve a destination with `let target = doc.reserve_destination()?;` or `page.reserve_destination()?`. Share it across links with `LinkTarget::Direct(&target)` and bookmarks with `doc.bookmark_to(1, "Chapter 2", false, &target)?;`. Call `page.resolve_destination(&target, yuba::Destination::Fit)?;` exactly once. You can drop the handle after its last use. No name tree entry is retained.
+
 Add a bookmark before writing its target with `doc.bookmark_named(1, "Chapter 2", false, "chapter-2")?;`. Call `page.destination("chapter-2", yuba::Destination::Fit)?;` on a later page. Bookmarks targeting the same name share a destination array. Use `doc.named_destination_ref("chapter-2")?` to reference that array through the low-level API.
 
 ## Attachments

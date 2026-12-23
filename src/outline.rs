@@ -52,6 +52,19 @@ impl<W: Write> Document<W> {
         self.push_bookmark(level, title, closed, dest)
     }
 
+    /// Bookmark a shared unnamed destination, even before its page is written.
+    /// Nesting and initial visibility follow [Self::bookmark].
+    pub fn bookmark_to(
+        &mut self,
+        level: i32,
+        title: impl Into<String>,
+        closed: bool,
+        destination: &crate::DestinationId,
+    ) -> Result<()> {
+        let dest = self.destination_id(destination)?;
+        self.push_bookmark(level, title, closed, dest)
+    }
+
     /// Add a bookmark to a named destination, even before its page is written.
     /// Define the name with [crate::Page::destination] before finishing the
     /// document. All bookmarks for one name share the same destination array.

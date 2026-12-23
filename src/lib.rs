@@ -5,7 +5,7 @@ mod name_tree;
 mod navigation;
 mod outline;
 pub use attachment::{AssociationKind, Attachment};
-pub use navigation::{Destination, LinkTarget};
+pub use navigation::{Destination, DestinationId, LinkTarget};
 mod color;
 pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;

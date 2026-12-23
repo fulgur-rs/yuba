@@ -116,6 +116,9 @@ impl<W: Write> Writer<W> {
         self.offsets[id.get() as usize] |= PAGE;
         Ok(())
     }
+    pub(crate) fn is_reserved(&self, id: Ref) -> bool {
+        self.offsets.get(id.get() as usize) == Some(&0)
+    }
     pub fn is_page(&self, id: Ref) -> bool {
         self.offsets
             .get(id.get() as usize)

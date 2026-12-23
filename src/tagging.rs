@@ -5,7 +5,8 @@ use crate::{
     writer::{Writer, invalid},
 };
 pub use pdf_writer::types::{
-    ArtifactSubtype, ArtifactType, ListNumbering, StructRole as Role, TableHeaderScope,
+    ArtifactSubtype, ArtifactType, FieldRole, FieldState, ListNumbering, StructRole as Role,
+    TableHeaderScope,
 };
 use pdf_writer::{
     Name, Ref, Str, TextStr,
@@ -205,6 +206,27 @@ impl TableHeaders {
     }
 }
 
+/// Structural attributes for a form control drawn on the page (PDF 1.6+).
+/// This describes the drawing and does not create an interactive field.
+#[derive(Debug, Clone)]
+pub struct PrintField {
+    /// List boxes require PDF 2.0.
+    pub role: FieldRole,
+    /// Only applicable to checkboxes and radio buttons.
+    pub checked: Option<FieldState>,
+    pub description: Option<String>,
+}
+
+impl From<FieldRole> for PrintField {
+    fn from(role: FieldRole) -> Self {
+        Self {
+            role,
+            checked: None,
+            description: None,
+        }
+    }
+}
+
 /// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
 #[derive(Debug, Clone)]
 pub struct Tag {
@@ -217,6 +239,8 @@ pub struct Tag {
     pub actual_text: Option<String>,
     /// Numbering style for an L element.
     pub numbering: Option<ListNumbering>,
+    /// Optional PrintField attributes for a Form element.
+    pub print_field: Option<Box<PrintField>>,
     /// Association of a TH cell with its row, column or both.
     pub scope: Option<TableHeaderScope>,
     /// Explicit associations for a TH or TD, in addition to scope and spans.
@@ -236,13 +260,37 @@ impl Tag {
             alt: None,
             actual_text: None,
             numbering: None,
+            print_field: None,
             scope: None,
             table_headers: None,
             row_span: 1,
             col_span: 1,
         }
     }
+    /// Describe a noninteractive control. Pass a [FieldRole] for the role alone
+    /// or a [PrintField] for a check state or description.
+    pub fn print_field(field: impl Into<PrintField>) -> Self {
+        let mut tag = Self::new(Role::Form);
+        tag.print_field = Some(Box::new(field.into()));
+        tag
+    }
+
     fn validate(&self, version: (u8, u8)) -> Result<()> {
+        if let Some(field) = &self.print_field {
+            if self.role != Role::Form || version < (1, 6) {
+                return Err(invalid(
+                    "PrintField requires a Form element and PDF 1.6 or later",
+                ));
+            }
+            if field.role == FieldRole::ListBox && version < (2, 0) {
+                return Err(invalid("PrintField list boxes require PDF 2.0"));
+            }
+            if field.checked.is_some()
+                && !matches!(field.role, FieldRole::CheckBox | FieldRole::RadioButton)
+            {
+                return Err(invalid("checked state requires a checkbox or radio button"));
+            }
+        }
         if let Some(numbering) = self.numbering {
             if self.role != Role::L {
                 return Err(invalid("list numbering requires a list"));
@@ -304,9 +352,10 @@ struct Element {
     trailing_annotations: usize,
 }
 impl Element {
-    // Yuba does not emit a PrintField Role attribute for noninteractive forms.
     fn invalid_form(&self) -> bool {
-        self.tag.role == Role::Form && !matches!(self.children.as_slice(), [Child::Object { .. }])
+        self.tag.role == Role::Form
+            && self.tag.print_field.is_none()
+            && !matches!(self.children.as_slice(), [Child::Object { .. }])
     }
 
     fn write(mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
@@ -314,6 +363,7 @@ impl Element {
         if self.trailing_annotations != 0 {
             self.children.rotate_left(self.trailing_annotations);
         }
+        let pdf2 = w.version >= (2, 0);
         w.object(id, |c| {
             let mut node = c.struct_element(id);
             node.parent(self.parent).custom_kind(self.tag.name());
@@ -331,6 +381,17 @@ impl Element {
             }
             if let Some(numbering) = self.tag.numbering {
                 node.attributes().push().list().list_numbering(numbering);
+            }
+            if let Some(field) = &self.tag.print_field {
+                let mut attrs = node.attributes();
+                let mut control = attrs.push().field();
+                control.role(field.role);
+                if let Some(state) = field.checked {
+                    control.checked(state, pdf2);
+                }
+                if let Some(description) = &field.description {
+                    control.description(TextStr(description));
+                }
             }
             let headers = self.tag.table_headers.as_deref();
             if let Some(name) = headers.and_then(|h| h.id.as_ref()) {

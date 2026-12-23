@@ -1057,3 +1057,90 @@ fn immediate_links_can_wait_for_their_reading_order() -> std::io::Result<()> {
     assert_eq!(s.matches("/Subtype /Link").count(), 2);
     Ok(())
 }
+
+#[test]
+fn print_field_attributes_follow_pdf_version() -> std::io::Result<()> {
+    use yuba::{FieldRole, FieldState, PrintField};
+    for version in [(1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let check = Tag::print_field(PrintField {
+            role: FieldRole::CheckBox,
+            checked: Some(FieldState::Checked),
+            description: Some("Consent".into()),
+        });
+        let mut bad = check.clone();
+        bad.role = Role::P;
+        assert!(doc.tag(Some(&root), bad).is_err());
+        let mut bad = check.clone();
+        bad.print_field.as_mut().unwrap().role = FieldRole::TextField;
+        assert!(doc.tag(Some(&root), bad).is_err());
+        let list = Tag::print_field(FieldRole::ListBox);
+        assert_eq!(doc.tag(Some(&root), list).is_ok(), version >= (2, 0));
+        if version < (1, 6) {
+            assert!(doc.tag(Some(&root), check).is_err());
+            continue;
+        }
+        let id = doc.tag(Some(&root), check)?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.begin_tag(&id)?;
+        page.content().rect(10., 10., 8., 8.).stroke();
+        page.end_mark()?;
+        page.close_tag(&id)?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/O /PrintField"));
+        assert!(pdf.contains("/Role /cb"));
+        assert!(pdf.contains("/Desc (Consent)"));
+        assert_eq!(pdf.contains("/Role /lb"), version >= (2, 0));
+        assert_eq!(pdf.contains("/checked /on"), version < (2, 0));
+        assert_eq!(pdf.contains("/Checked /on"), version >= (2, 0));
+        assert!(!pdf.contains("/AcroForm"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldRole, FieldState, validation::*};
+    let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, v)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    for (i, role) in [
+        FieldRole::CheckBox,
+        FieldRole::RadioButton,
+        FieldRole::TextField,
+        FieldRole::Button,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = Tag::print_field(yuba::PrintField {
+            role,
+            description: Some("Choice".into()),
+            checked: (i < 2).then_some(FieldState::Unchecked),
+        });
+        let id = page.tag(&root, tag)?;
+        page.begin_tag(&id)?;
+        page.content()
+            .rect(10., 10. + i as f32 * 20., 8., 8.)
+            .stroke();
+        page.end_mark()?;
+        if i % 2 == 0 {
+            page.close_tag(&id)?;
+        }
+    }
+    page.finish()?;
+    let meta = yuba::Metadata {
+        title: Some("Survey"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (_, issues) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}

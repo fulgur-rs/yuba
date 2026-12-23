@@ -473,7 +473,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// styles and multiple H headings under the same parent.
     /// Visible links created by the link APIs on managed pages require
     /// a Link parent and nonempty Contents. Visible field widgets require
-    /// a Form parent, and a Form must contain exactly one object reference.
+    /// a Form parent. A Form without a PrintField role must contain exactly one
+    /// object reference.
     /// Annotation subtypes in raw callbacks and
     /// external page dictionaries still require independent verification.
     /// For positioned text, report the first .notdef use, missing Unicode

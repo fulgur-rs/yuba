@@ -331,6 +331,33 @@ fn review(out: impl std::io::Write) -> std::io::Result<()> {
 
 この例の 2 ページは同じ `review.approved` の値を共有します。各ページに独立した値が必要なら項目を分けます。Tagged PDF では各ウィジェットに `Role::Form` のタグを渡します。ウィジェットはページごとに出力し、項目の親子関係と参照を文書の終端まで保持します。空のグループや未配置の項目が残ると文書の確定に失敗します。
 
+### 印刷用の記入欄
+
+印刷して手書きする記入欄には PDF 1.6 以降の `PrintField` 属性を使えます。例えば `Tag::print_field(FieldRole::TextField)` で記入欄の種類を指定します。チェックボックスやラジオボタンには状態も指定できます。次の例は空のチェックボックスを描き、構造ツリーに説明を記録します。操作用のウィジェットは作成しません。
+
+```rust
+fn survey(out: impl std::io::Write) -> std::io::Result<()> {
+    use yuba::{Document, FieldRole, FieldState, PrintField, Role, Tag};
+    let mut doc = Document::new(out)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(300., 200.)?;
+    let id = page.tag(&root, Tag::print_field(PrintField {
+        role: FieldRole::CheckBox,
+        checked: Some(FieldState::Unchecked),
+        description: Some("参加を希望する".into()),
+    }))?;
+    page.begin_tag(&id)?;
+    page.content().rect(20., 160., 12., 12.).stroke();
+    page.end_mark()?;
+    page.close_tag(&id)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+```
+
+`FieldRole::ListBox` は PDF 2.0 で使えます。チェック状態の属性名は PDF の版に応じて Yuba が選びます。
+
 ### ラジオボタン
 
 `Document::radio_group` で現在値とリセット時の値を指定し、各ページで `Page::radio_button` を呼びます。選択肢には日本語も使えます。未選択は `None` で表し、予約名の `Off` は使えません。古い PDF ビューアーとの互換性を重視する場合は、値を UTF-8 で 127 バイト以内に収め、長い説明を `Page::radio_button_with_label` の `label` に指定してください。選択肢のラベルは本文にも描いてください。
@@ -433,7 +460,7 @@ Yuba 側の診断は検証器の診断の後に続きます。
 - タグ必須のプロファイルでは構造ツリーの有無を確認します。
 - PDF/UA-1 では XMP タイトル、既定の XMP テキストに必要な文書言語、文書タイトルの表示設定を確認します。図と数式に `Alt` も `ActualText` もない場合は、種類ごとに最初のオブジェクト番号を報告します。空の `Alt` は代替テキストとして扱いません。
 - 文書と構造要素の言語指定は PDF/UA-1 で RFC 3066 の構文を確認します。例えば `ja-JP` は有効で、`ja_JP` はエラーになります。構造要素の違反は最初の1件を報告します。言語コードの登録状況や本文との一致は確認しません。
-- PDF/UA-1 では表示範囲にかかる入力欄やボタンを `Form` タグに関連付けます。同じ項目を複数ページに配置する場合も、配置ごとに別のタグを作ります。Yuba は親タグと、各 `Form` の子がオブジェクト参照1つであることを検査します。低水準のコールバックで作成した注釈の種類は外部検証器で確認してください。
+- PDF/UA-1 では表示範囲にかかる入力欄やボタンを `Form` タグに関連付けます。同じ項目を複数ページに配置する場合も、配置ごとに別のタグを作ります。Yuba は親タグを検査します。`PrintField` の種類を指定していない `Form` については、子がオブジェクト参照1つであることも確認します。低水準のコールバックで作成した注釈の種類は外部検証器で確認してください。
 - PDF/UA-1 のリスト、表、目次では、標準ロールに基づいて親子関係を確認します。`Div`、`Part`、`NonStruct` を挟んでも論理上の親を参照します。リストと目次のキャプションは先頭、表のキャプションは先頭か末尾に一つまでです。表の `THead` と `TFoot` はそれぞれ一つまでで、どちらかがあれば `TBody` が必要です。セルの重なり、結合を含めた行幅の不一致、最終行を越える行結合も検査します。
 - PDF/UA-1 では表ごとに `Scope` と `Headers` を検査します。`Scope` のない見出しセルがあれば、左上隅を除く各データセルに同じ表の見出しを指す `Headers` が必要です。すべての見出しに `Scope` がある場合も、行・列の指定が内容に合うか、必要な見出しが揃っているかは作成者が確認してください。
 - 行を論理順に作成し、子の追加が終わった行やセクションを `close_tag` で閉じると、表の検査では進行中の行結合と集計値だけを保持します。先行する行やセクションが開いている間は、後続の行とセルの検査情報を論理順が確定するまで保持します。

@@ -31,6 +31,7 @@ fn check_japanese(release: bool) {
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
     assert!(std::ptr::eq(doc.font_bytes(font).unwrap(), raw.as_slice()));
     doc.compress_content(true);
+    doc.compress_fonts(release);
     for s in ["日本", "語末", "日"] {
         if release && s == "語末" {
             doc.finish_fonts().unwrap();
@@ -852,6 +853,81 @@ fn vertical_columns_keep_reading_order_across_paint_modes() -> std::io::Result<(
             visible,
             "x={x}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_font_streams_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let mut baseline = None;
+    for (ascii, compress, early) in [
+        (false, false, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        doc.compress_fonts(compress);
+        let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+        let mut page = doc.start_page(200., 200.)?;
+        page.draw_glyphs(
+            id,
+            12.,
+            &[Glyph {
+                id: 1,
+                x: 10.,
+                y: 40.,
+                text: "日本",
+            }],
+        )?;
+        page.finish()?;
+        if early {
+            doc.finish_fonts()?;
+        }
+        let bytes = doc.finish()?;
+        if ascii {
+            assert!(bytes.is_ascii());
+        }
+        assert_eq!(
+            bytes.windows(12).filter(|w| *w == b"/FlateDecode").count(),
+            if compress { 2 } else { 0 }
+        );
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut streams = Vec::new();
+        let mut programs = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream" {
+                continue;
+            }
+            let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+            if let Some(n) = obj
+                .try_get_stream_dict()?
+                .try_get_key(b"/Length1")?
+                .as_integer()
+            {
+                assert_eq!(n as usize, data.len());
+                ttf_parser::Face::parse(&data, 0)?;
+                programs += 1;
+            }
+            streams.push(data);
+        }
+        assert!(!pdf.any_warnings());
+        assert_eq!(programs, 1);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(baseline.get_or_insert_with(|| streams.clone()), &streams);
     }
     Ok(())
 }

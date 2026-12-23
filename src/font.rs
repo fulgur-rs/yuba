@@ -604,7 +604,7 @@ impl<W: Write> Document<W> {
             }
         }
         for font in self.fonts.drain(start..) {
-            font.embed(&mut self.writer)
+            font.embed(&mut self.writer, self.compress_fonts)
                 .inspect_err(|_| self.writer.invalidate())?;
         }
         if compact {
@@ -1133,7 +1133,7 @@ impl Font {
         Ok(id)
     }
 
-    pub fn embed(self, w: &mut Writer<impl Write>) -> Result<()> {
+    pub fn embed(self, w: &mut Writer<impl Write>, compress: bool) -> Result<()> {
         let map = match self.encoding {
             Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
             Encoding::Outline(map) => map,
@@ -1286,13 +1286,8 @@ impl Font {
                 cmap.pair_with_multiple(id, text.value.chars());
             }
         }
-        w.object(unicode, |c| {
-            c.stream(unicode, &cmap.finish());
-        })?;
-        let encoded = w.stream_data(bytes)?;
-        w.object(data, |c| {
-            let mut stream = c.stream(data, encoded.bytes());
-            encoded.filters(&mut stream, None);
+        write_font_stream(w, unicode, &cmap.finish(), compress, |_| {})?;
+        write_font_stream(w, data, bytes, compress, |stream| {
             if cff.is_some() {
                 stream.pair(Name(b"Subtype"), Name(b"CIDFontType0C"));
             } else {
@@ -1300,6 +1295,32 @@ impl Font {
             }
         })
     }
+}
+
+fn write_font_stream(
+    w: &mut Writer<impl Write>,
+    id: Ref,
+    mut bytes: &[u8],
+    compress: bool,
+    dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
+) -> Result<()> {
+    if compress {
+        let ascii = w.ascii;
+        return w.stream_at(
+            id,
+            |d| {
+                dict(d);
+                crate::stream_data::filters(d, ascii, Some(Name(b"FlateDecode")));
+            },
+            |out| crate::stream_data::copy(&mut bytes, out, ascii, true),
+        );
+    }
+    let encoded = w.stream_data(bytes)?;
+    w.object(id, |c| {
+        let mut stream = c.stream(id, encoded.bytes());
+        encoded.filters(&mut stream, None);
+        dict(&mut stream);
+    })
 }
 
 impl Font {

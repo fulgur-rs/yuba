@@ -168,10 +168,26 @@ impl<W: Write> Writer<W> {
         dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
         body: impl FnOnce(&mut dyn Write) -> Result<T>,
     ) -> Result<(Ref, T)> {
-        self.drain()?;
         let id = self.reserve()?;
-        let length = self.reserve()?;
+        self.stream_at(id, dict, body).map(|result| (id, result))
+    }
+
+    /// Write a stream at a previously reserved object number.
+    pub(crate) fn stream_at<T>(
+        &mut self,
+        id: Ref,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
+        body: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<T> {
+        self.drain()?;
         self.failed = true;
+        let slot = self
+            .offsets
+            .get_mut(id.get() as usize)
+            .filter(|v| **v == 0)
+            .ok_or_else(|| invalid("invalid or duplicate stream object"))?;
+        *slot = self.pos;
+        let length = self.reserve()?;
         let mut header = Chunk::new();
         {
             let mut d = header.indirect(id).dict();
@@ -185,7 +201,6 @@ impl<W: Write> Writer<W> {
             .as_bytes()
             .strip_suffix(b"\nendobj\n\n")
             .ok_or_else(|| invalid("unexpected stream dictionary framing"))?;
-        self.offsets[id.get() as usize] = self.pos;
         let mut out = StreamOutput {
             writer: self,
             limit: MAX_OFFSET,
@@ -200,7 +215,7 @@ impl<W: Write> Writer<W> {
         out.write_all(b"\nendstream\nendobj\n\n")?;
         self.failed = false;
         self.object(length, |c| c.indirect(length).primitive(len))?;
-        Ok((id, result))
+        Ok(result)
     }
 
     pub fn enable_content_ids(&mut self) -> Result<()> {
@@ -424,4 +439,19 @@ fn index_failure_never_retries_buffered_bytes_on_drop() {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(out.accepted.len(), 5, "index entries: {count}");
     }
+}
+
+#[test]
+fn reserved_stream_rejects_duplicate_and_unknown_references() -> Result<()> {
+    for duplicate in [false, true] {
+        let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+        let id = if duplicate {
+            w.stream(|_| {}, |_| Ok(()))?.0
+        } else {
+            Ref::new(w.offsets.len() as i32)
+        };
+        assert!(w.stream_at(id, |_| panic!(), |_| Ok(())).is_err());
+        assert!(w.drain().is_err());
+    }
+    Ok(())
 }

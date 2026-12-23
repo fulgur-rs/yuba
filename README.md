@@ -48,6 +48,8 @@ With the low-level API, assign the return value of `doc.write_content_stream(con
 
 Call `Document::register_font` with an `Arc` containing the original OpenType font, a face index and variation axes. You can also call `page.register_font(data, index, axes)?` after writing part of a page. Both methods share a document-wide registry. Yuba reuses fonts across pages and subsets them to the glyphs used when finalizing the document.
 
+Call `doc.compress_fonts(true)` to compress embedded outline font subsets and ToUnicode maps as they are written. This setting defaults to off and takes effect when the font is finalized. Use `doc.compress_content(true)` separately for page content.
+
 ### Releasing fonts between sections
 
 By default, later pages can introduce new glyphs until the document ends. To release font buffers earlier, register shared faces first, then register faces specific to a section. Once its pages and widgets are complete, call `doc.finish_fonts_from(first_section_font)?`. This embeds and releases every face starting at that handle in **original registration order**. Registering an existing face again returns its original handle. To release every active embedded font, call `doc.finish_fonts()?`. Call `doc.flush()?` to send buffered objects to the output.

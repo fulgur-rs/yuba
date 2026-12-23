@@ -90,28 +90,9 @@ pub struct FontId {
 }
 impl FontId {
     fn new(slot: usize) -> Result<Self> {
-        // Keep handles Copy even after their source document has been
-        // dropped. Allocate once per new font, never per run or glyph.
-        #[cfg(target_has_atomic = "64")]
-        #[allow(deprecated)] // try_update is unavailable on Rust 1.89.
-        let serial = {
-            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
-                .ok()
-        };
-        #[cfg(not(target_has_atomic = "64"))]
-        let serial = {
-            static NEXT: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-            let mut n = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-            n.checked_add(1).map(|next| {
-                *n = next;
-                next
-            })
-        };
         Ok(Self {
             slot,
-            serial: serial.ok_or_else(|| invalid("font handle space exhausted"))?,
+            serial: crate::handle_serial()?,
         })
     }
 }

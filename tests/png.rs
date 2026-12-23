@@ -50,6 +50,7 @@ fn render(ascii: bool, channels: u8) -> std::io::Result<Vec<u8>> {
     let bytes = png(channels, &compressed);
     let image = doc.register_image(&bytes, ImageLimits::default())?;
     assert_eq!(image, doc.register_pixels(4, 2, format, &row.repeat(2))?);
+    doc.clear_image_cache();
     let mut page = doc.start_page(80., 40.)?;
     page.draw_image(image, PageBox::new(0., 0., 80., 40.))?;
     page.finish()?;
@@ -269,5 +270,30 @@ fn broken_or_oversized_iccp_is_not_treated_as_untagged() -> std::io::Result<()> 
         assert!(doc.register_image(&data, limits).is_err());
         assert_eq!(doc.stats().objects, count);
     }
+    Ok(())
+}
+
+#[test]
+fn direct_png_cache_respects_eviction_and_still_validates_without_deduplication()
+-> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let bytes = png(1, &zip(&[0; 10]));
+    let first = doc.register_image(&bytes, Default::default())?;
+    doc.clear_image_cache();
+    let second = doc.register_image(&bytes, Default::default())?;
+    assert_ne!(first, second);
+    doc.set_image_cache_limit(Some(0));
+    let third = doc.register_image(&bytes, Default::default())?;
+    assert_ne!(second, third);
+    assert_ne!(third, doc.register_image(&bytes, Default::default())?);
+    assert_eq!(doc.stats().image_index_bytes, 0);
+    assert!(
+        doc.register_image(&png(1, &zip(&[5; 10])), Default::default())
+            .is_err()
+    );
+    let mut page = doc.start_page(40., 20.)?;
+    page.draw_image(first, PageBox::new(0., 0., 40., 20.))?;
+    page.finish()?;
+    doc.finish()?;
     Ok(())
 }

@@ -101,20 +101,20 @@ impl<W: Write> Document<W> {
                 return Err(invalid("invalid or oversized PNG ICC profile"));
             }
         }
-        let mut hash = blake3::Hasher::new();
-        let space = self.image_space(channels, options, &mut hash)?;
-        hash.update(&[format as u8, options.interpolate as u8])
-            .update(&width.to_le_bytes())
-            .update(&height.to_le_bytes());
-        // A single recent encoded identity avoids decompressing repeated
-        // images without retaining source bytes or growing another index.
-        let encoded = hash
-            .clone()
-            .update(&budget.to_le_bytes())
-            .update(data)
-            .finalize();
-        if let Some((known, id)) = self.last_png
-            && known == encoded
+        let mut hash = self.images.hasher();
+        let space = self.image_space(channels, options, hash.as_mut())?;
+        // Keep only the last encoded identity to avoid re-decoding consecutive duplicates.
+        let encoded = hash.as_mut().map(|h| {
+            h.update(&[format as u8, options.interpolate as u8])
+                .update(&width.to_le_bytes())
+                .update(&height.to_le_bytes());
+            h.clone()
+                .update(&budget.to_le_bytes())
+                .update(data)
+                .finalize()
+        });
+        if let Some((known, id)) = self.images.last_png
+            && Some(known) == encoded
         {
             return Ok(Some((id, width, height)));
         }
@@ -132,12 +132,16 @@ impl<W: Write> Document<W> {
                 .next_row()
                 .map_err(err)?
                 .ok_or_else(|| invalid("missing PNG row"))?;
-            hash.update(line.data());
+            if let Some(h) = &mut hash {
+                h.update(line.data());
+            }
         }
         reader.finish().map_err(err)?;
         drop(reader);
-        let key = ImageId(hash.finalize().into());
-        if !self.images.contains_key(&key) {
+        let key = hash.as_ref().map(blake3::Hasher::finalize);
+        let image = if let Some(id) = self.images.lookup(key) {
+            id
+        } else {
             let plane = ImagePlane {
                 width,
                 height,
@@ -149,10 +153,10 @@ impl<W: Write> Document<W> {
                 None,
                 PlaneData::Png(&mut source.take(length)),
             )?;
-            self.images.insert(key, id);
-        }
-        self.last_png = Some((encoded, key));
-        Ok(Some((key, width, height)))
+            self.images.record(key, id)
+        };
+        self.images.last_png = encoded.map(|digest| (digest, image));
+        Ok(Some((image, width, height)))
     }
 }
 

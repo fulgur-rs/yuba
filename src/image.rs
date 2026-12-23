@@ -24,9 +24,54 @@ pub struct ImageOptions {
     pub profile: Option<crate::IccProfileId>,
 }
 
-/// Content identifier. Register the same image separately in each document.
+/// Document-local image reference. Remains valid after cache eviction.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct ImageId([u8; 32]);
+pub struct ImageId {
+    owner: u64,
+    pub(crate) reference: Ref,
+}
+
+pub(crate) struct Images {
+    owner: u64,
+    pub count: usize,
+    pub index: hashbrown::HashMap<blake3::Hash, Ref, std::hash::RandomState>,
+    last_png: Option<(blake3::Hash, ImageId)>,
+    limit: Option<usize>,
+}
+impl Images {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            owner: crate::handle_serial()?,
+            count: 0,
+            index: Default::default(),
+            last_png: None,
+            limit: None,
+        })
+    }
+    fn hasher(&self) -> Option<blake3::Hasher> {
+        (self.limit != Some(0)).then(blake3::Hasher::new)
+    }
+    fn lookup(&self, key: Option<blake3::Hash>) -> Option<ImageId> {
+        Some(ImageId {
+            owner: self.owner,
+            reference: *self.index.get(&key?)?,
+        })
+    }
+    fn record(&mut self, key: Option<blake3::Hash>, reference: Ref) -> ImageId {
+        if let Some(key) = key {
+            if self.limit == Some(self.index.len()) {
+                self.index.clear();
+                self.last_png = None;
+            }
+            self.index.insert(key, reference);
+        }
+        self.count += 1;
+        ImageId {
+            owner: self.owner,
+            reference,
+        }
+    }
+}
 
 /// Pull one color or opacity plane into the compressor's input buffer.
 struct Samples<I>(I);
@@ -402,11 +447,30 @@ impl ImagePlane {
 }
 
 impl<W: Write> Document<W> {
+    /// Release the image deduplication index. Existing [ImageId]s still
+    /// draw their original objects, but re-registering data creates a new one.
+    pub fn clear_image_cache(&mut self) {
+        self.images.index = Default::default();
+        self.images.last_png = None;
+    }
+
+    /// Bound the number of image identities kept for deduplication.
+    /// The default `None` shares images throughout the document. When full,
+    /// the next distinct image starts a fresh batch. `Some(0)` skips content
+    /// hashing and indexing. Existing handles remain usable in all modes.
+    /// Lowering the limit below the current entry count releases the table.
+    pub fn set_image_cache_limit(&mut self, limit: Option<usize>) {
+        if limit.is_some_and(|n| n < self.images.index.len()) {
+            self.clear_image_cache();
+        }
+        self.images.limit = limit;
+    }
+
     fn image_space(
         &self,
         channels: usize,
         options: ImageOptions,
-        hash: &mut blake3::Hasher,
+        hash: Option<&mut blake3::Hasher>,
     ) -> Result<Space> {
         let mut profile = self.colors.profile(channels);
         if let Some(id) = options.profile {
@@ -415,7 +479,9 @@ impl<W: Write> Document<W> {
             }
             let reference = self.icc_profile_ref(id)?;
             if profile != Some(reference) {
-                hash.update(b"ICC").update(&id.digest);
+                if let Some(hash) = hash {
+                    hash.update(b"ICC").update(&id.digest);
+                }
                 profile = Some(reference);
             }
         }
@@ -482,15 +548,17 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("invalid image dimensions or sample count"));
         }
-        let mut hash = blake3::Hasher::new();
-        let space = self.image_space(colors, options, &mut hash)?;
-        hash.update(&[format as u8, interpolate as u8])
-            .update(&width.to_le_bytes())
-            .update(&height.to_le_bytes())
-            .update(data);
-        let key = ImageId(hash.finalize().into());
-        if self.images.contains_key(&key) {
-            return Ok(key);
+        let mut hash = self.images.hasher();
+        let space = self.image_space(colors, options, hash.as_mut())?;
+        let key = hash.as_mut().map(|hash| {
+            hash.update(&[format as u8, interpolate as u8])
+                .update(&width.to_le_bytes())
+                .update(&height.to_le_bytes())
+                .update(data)
+                .finalize()
+        });
+        if let Some(image) = self.images.lookup(key) {
+            return Ok(image);
         }
         let plane = ImagePlane {
             width,
@@ -525,8 +593,7 @@ impl<W: Write> Document<W> {
                 GrayAlpha => emit(&mut Samples(data.as_chunks::<2>().0.iter().map(|p| p[0])))?,
                 _ => emit(&mut &data[..])?,
             };
-            self.images.insert(key, id);
-            return Ok(key);
+            return Ok(self.images.record(key, id));
         }
         // Separate the planes in fixed blocks, without allocating a second raster.
         let mut pixels = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -548,8 +615,7 @@ impl<W: Write> Document<W> {
             mask,
             PlaneData::Deflated(&pixels.finish()?),
         )?;
-        self.images.insert(key, id);
-        Ok(key)
+        Ok(self.images.record(key, id))
     }
 }
 impl<W: Write> Page<'_, W> {
@@ -603,11 +669,10 @@ impl<W: Write> Page<'_, W> {
         orientation: crate::ImageOrientation,
     ) -> Result<()> {
         use crate::ImageOrientation::*;
-        let id = *self
-            .doc
-            .images
-            .get(&image)
-            .ok_or_else(|| invalid("unregistered image"))?;
+        if self.doc.images.owner != image.owner {
+            return Err(invalid("unregistered image"));
+        }
+        let id = image.reference;
         let w = bounds.x2 - bounds.x1;
         let h = bounds.y2 - bounds.y1;
         if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
@@ -653,7 +718,7 @@ impl<W: Write> Document<W> {
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.
     /// Unmarked four-component JPEGs use the RGB decoder.
-    /// PNGs are validated and hashed by row before any image object is written.
+    /// PNGs are validated by row and hashed when deduplication is enabled.
     pub fn register_image_with_options(
         &mut self,
         data: &[u8],
@@ -728,22 +793,26 @@ impl<W: Write> Document<W> {
                 options.profile = Some(self.register_profile(&icc, Some(channels))?);
             }
             drop(jpeg);
-            let mut hash = blake3::Hasher::new();
-            let space = self.image_space(channels as usize, options, &mut hash)?;
-            hash.update(b"JPEG")
-                .update(&[options.interpolate as u8])
-                .update(data);
-            let key = ImageId(hash.finalize().into());
-            if !self.images.contains_key(&key) {
+            let mut hash = self.images.hasher();
+            let space = self.image_space(channels as usize, options, hash.as_mut())?;
+            let key = hash.as_mut().map(|hash| {
+                hash.update(b"JPEG")
+                    .update(&[options.interpolate as u8])
+                    .update(data)
+                    .finalize()
+            });
+            let image = if let Some(id) = self.images.lookup(key) {
+                id
+            } else {
                 let plane = ImagePlane {
                     width: w,
                     height: h,
                     interpolate: options.interpolate,
                 };
                 let id = plane.write(&mut self.writer, space, None, PlaneData::Jpeg(data))?;
-                self.images.insert(key, id);
-            }
-            return Ok(Some((key, w, h)));
+                self.images.record(key, id)
+            };
+            return Ok(Some((image, w, h)));
         }
         Ok(None)
     }

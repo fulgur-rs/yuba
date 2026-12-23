@@ -1296,3 +1296,102 @@ fn gif_icc_scan_respects_extension_boundaries() {
     bytes.insert(offset, b',');
     assert_eq!(yuba::gif_icc_bytes(&bytes).unwrap(), 0);
 }
+
+#[test]
+fn bounded_image_cache_keeps_live_handles_without_unlocking_color_defaults() -> std::io::Result<()>
+{
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_image_cache_limit(Some(2));
+    let red = [255, 0, 0];
+    let a = doc.register_pixels(1, 1, PixelFormat::Rgb, &red)?;
+    let b = doc.register_pixels(1, 1, PixelFormat::Rgb, &[0, 255, 0])?;
+    assert_eq!(a, doc.register_pixels(1, 1, PixelFormat::Rgb, &red)?);
+    assert_eq!(doc.stats().cached_images, 2);
+    assert!(doc.stats().image_index_bytes > 0);
+    let c = doc.register_pixels(1, 1, PixelFormat::Rgb, &[0, 0, 255])?;
+    assert_eq!(doc.stats().cached_images, 1);
+    assert_ne!(a, doc.register_pixels(1, 1, PixelFormat::Rgb, &red)?);
+    doc.clear_image_cache();
+    assert_eq!(doc.stats().image_index_bytes, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+    assert!(doc.use_srgb().is_err());
+    let mut other = Document::new(Vec::new())?;
+    let foreign = other.register_pixels(1, 1, PixelFormat::Rgb, &red)?;
+    assert_ne!(foreign, a);
+    let mut p = doc.start_page(30., 10.)?;
+    assert!(
+        p.draw_image(foreign, PageBox::new(0., 0., 10., 10.))
+            .is_err()
+    );
+    for (i, id) in [a, b, c].into_iter().enumerate() {
+        let x = 10. * i as f32;
+        p.draw_image(id, PageBox::new(x, 0., x + 10., 10.))?;
+    }
+    p.finish()?;
+    assert_eq!(doc.stats().images, 4);
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches("/Subtype /Image").count(), 4);
+    assert_eq!(s.matches(" Do").count(), 3);
+    Ok(())
+}
+
+#[test]
+fn one_off_jpegs_and_masks_skip_the_index() -> std::io::Result<()> {
+    let mut doc = Document::new(std::io::sink())?;
+    let jpeg = INKS[0];
+    let cached = doc.register_image(jpeg, Default::default())?;
+    doc.set_image_cache_limit(Some(0));
+    let mut previous = cached;
+    for _ in 0..100 {
+        let jpeg = doc.register_image(jpeg, Default::default())?;
+        assert_ne!(previous, jpeg);
+        previous = jpeg;
+        let mask = doc.register_pixels(1, 1, PixelFormat::Rgba, &[20, 30, 40, 128])?;
+        let mut p = doc.start_page(20., 20.)?;
+        for id in [cached, jpeg, mask] {
+            p.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+        }
+        p.finish()?;
+        assert_eq!(doc.stats().image_index_bytes, 0);
+        assert_eq!(doc.stats().cached_images, 0);
+    }
+    assert_eq!(doc.stats().images, 201);
+    doc.set_image_cache_limit(None);
+    let fresh = doc.register_image(jpeg, Default::default())?;
+    assert_ne!(fresh, previous);
+    assert_eq!(fresh, doc.register_image(jpeg, Default::default())?);
+    doc.finish().map(|_| ())
+}
+
+#[test]
+fn unique_image_output_does_not_depend_on_cache_size() -> std::io::Result<()> {
+    fn render(limit: Option<usize>) -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_cache_limit(limit);
+        let logo = doc.register_pixels(1, 1, PixelFormat::Gray, &[128])?;
+        for i in 0..64 {
+            let mut p = doc.start_page(100., 100.)?;
+            let photo = p.register_pixels_with_options(
+                1,
+                1,
+                PixelFormat::Rgb,
+                &[i, 40, 60],
+                Default::default(),
+            )?;
+            p.draw_image(photo, PageBox::new(0., 0., 100., 100.))?;
+            p.draw_image(logo, PageBox::new(0., 0., 5., 5.))?;
+            p.finish()?;
+            doc.flush()?;
+            assert_eq!(doc.stats().pending_bytes, 0);
+            if let Some(n) = limit {
+                assert!(doc.stats().cached_images <= n);
+            }
+        }
+        doc.finish()
+    }
+    let full = render(None)?;
+    assert_eq!(full, render(Some(0))?);
+    assert_eq!(full, render(Some(5))?);
+    Ok(())
+}

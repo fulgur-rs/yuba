@@ -393,6 +393,7 @@ fn sbix_dupe_reuses_decoded_image_in_both_orders() -> Test {
             page.draw_glyphs(id, 100., &[Glyph { id: gid, ..GLYPH }])?;
             page.finish()?;
             // Subsequent aliases must not invoke the decoder again.
+            doc.clear_image_cache();
             let mut limits = yuba::ImageLimits::default();
             limits.max_alloc = Some(0);
             doc.set_glyph_image_limits(limits);

@@ -89,7 +89,7 @@ impl<W: Write> Document<W> {
             content
                 .transform([w, 0., 0., h, x, y])
                 .x_object(Name(format!("G{code}").as_bytes()));
-            Some(self.images[&key])
+            Some(key.reference)
         } else if gid == 0 || face.glyph_index(' ') == Some(glyph) || width == 0. {
             None
         } else {

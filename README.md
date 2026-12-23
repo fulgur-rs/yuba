@@ -223,7 +223,11 @@ For PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque images omit
 
 PDF/A-1 diagnostics also cover fill or stroke opacity below 1, non-normal blend modes, transparency groups and graphics state soft masks. Yuba retains only the first emitted object number per category. External validator diagnostics are returned separately.
 
-For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately during compression. Smaller images temporarily hold compressed data in memory. `register_pixels_with_interpolation` applies interpolation to both the image and mask. PDF/A disables interpolation and shares images differing only in that setting. Identical dimensions, format, pixels, profile and interpolation return the same reference. `doc.stats().images` excludes auxiliary masks.
+For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately during compression. Smaller images temporarily hold compressed data in memory. `register_pixels_with_interpolation` applies interpolation to both the image and mask. PDF/A disables interpolation and shares images differing only in that setting. By default, identical dimensions, format, pixels, profile and interpolation return the same reference. `ImageId` identifies an object in a single document. Handles from different documents are distinct, even when the content is identical.
+
+For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to skip hashing and storing image identities. To deduplicate in batches, pass a positive entry count. After the batch fills, the next distinct image starts a new batch. Use `None` for document-wide deduplication. Call `doc.clear_image_cache()` to release the index between sections. Existing handles remain valid in every mode. Keep handles for recurring images such as logos. Re-registering an evicted image writes another copy.
+
+`doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
 `Document::register_image` accepts JPEG, PNG, GIF and WebP. Decoding supports 8-bit samples and only the first animation frame.
 

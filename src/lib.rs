@@ -118,6 +118,29 @@ use pdf_writer::{Ref, writers::Catalog};
 use std::io::{Result, Write};
 use writer::{Writer, invalid};
 
+// Copyable handles must remain unambiguous after dropping a document or
+// recycling a font slot. Allocate once per document or registered font.
+fn handle_serial() -> Result<u64> {
+    #[cfg(target_has_atomic = "64")]
+    #[allow(deprecated)] // try_update is unavailable on Rust 1.89.
+    let serial = {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+            .ok()
+    };
+    #[cfg(not(target_has_atomic = "64"))]
+    let serial = {
+        static NEXT: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        let mut n = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        n.checked_add(1).map(|next| {
+            *n = next;
+            next
+        })
+    };
+    serial.ok_or_else(|| invalid("resource handle space exhausted"))
+}
+
 /// Current document state, excluding caller buffers and unfinished page operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -140,8 +163,12 @@ pub struct DocumentStats {
     pub form_fields: usize,
     /// Widget references kept for deferred field child arrays.
     pub widgets: usize,
-    /// Distinct registered images, excluding auxiliary masks.
+    /// Image objects written, including re-registrations after cache eviction but excluding masks.
     pub images: usize,
+    /// Image identities currently available for content deduplication.
+    pub cached_images: usize,
+    /// Heap storage for the image deduplication table.
+    pub image_index_bytes: usize,
     /// Distinct glyphs per active face, excluding the implicit .notdef.
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
@@ -199,8 +226,7 @@ pub struct Document<W: Write> {
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
     gradients: std::collections::HashMap<GradientId, gradient::Shading>,
-    images: std::collections::HashMap<ImageId, Ref>,
-    last_png: Option<(blake3::Hash, ImageId)>,
+    images: image::Images,
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
@@ -224,6 +250,7 @@ impl<W: Write> Document<W> {
     /// Choose the PDF version and whether the header marker must be ASCII.
     /// The caller is responsible for matching imported resources to this version.
     pub fn with_header(out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
+        let images = image::Images::new()?;
         let mut writer = Writer::new(out, version, ascii_marker)?;
         let catalog = writer.reserve()?;
         Ok(Self {
@@ -263,8 +290,7 @@ impl<W: Write> Document<W> {
             owner: Default::default(),
             states: Default::default(),
             gradients: Default::default(),
-            images: Default::default(),
-            last_png: None,
+            images,
         })
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.
@@ -330,7 +356,9 @@ impl<W: Write> Document<W> {
             standard_fonts: self.standard_fonts.len(),
             form_fields: self.fields.as_deref().map_or(0, forms::Fields::len),
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
-            images: self.images.len(),
+            images: self.images.count,
+            cached_images: self.images.index.len(),
+            image_index_bytes: self.images.index.allocation_size(),
             pending_tag_parent_bytes: self.tags.as_ref().map_or(0, |tree| tree.parent_bytes),
             pending_tag_pages: self
                 .tags

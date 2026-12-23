@@ -134,6 +134,18 @@ impl<W: Write> Page<'_, W> {
         Ok(())
     }
 
+    /// Fill a rectangle with a tiling or shading pattern without building
+    /// a path buffer. The current nonstroking paint is restored afterwards.
+    pub fn fill_pattern_rect(&mut self, pattern: &Pattern, rect: crate::geom::Rect) -> Result<()> {
+        self.use_pattern(pattern)?;
+        let c = &mut self.drawing.content;
+        pattern.apply_fill(c.save_state());
+        c.rect(rect.x(), rect.y(), rect.width(), rect.height())
+            .fill_nonzero()
+            .restore_state();
+        Ok(())
+    }
+
     /// Fill a path with a pattern defined earlier in this document.
     pub fn fill_pattern(&mut self, pattern: &Pattern, path: &Path, rule: FillRule) -> Result<()> {
         self.use_pattern(pattern)?;

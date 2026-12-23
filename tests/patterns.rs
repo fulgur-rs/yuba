@@ -14,9 +14,13 @@ fn patterned(pages: usize) -> std::io::Result<Vec<u8>> {
     let pattern = tile.finish_as_pattern(20., 25., Transform::from_translate(3., 2.))?;
     assert_eq!(doc.stats().pages, 0);
     let area = PathBuilder::from_rect(Rect::from_xywh(0., 0., 60., 50.).unwrap());
-    for _ in 0..pages {
+    for i in 0..pages {
         let mut page = doc.start_page(80., 50.)?;
-        page.fill_pattern(&pattern, &area, FillRule::EvenOdd)?;
+        if i % 2 == 0 {
+            page.fill_pattern_rect(&pattern, area.bounds())?;
+        } else {
+            page.fill_pattern(&pattern, &area, FillRule::EvenOdd)?;
+        }
         assert_eq!(page.content().state_nesting_depth(), 0);
         page.content().rect(60., 0., 20., 50.).fill_nonzero();
         page.finish()?;
@@ -200,4 +204,25 @@ fn gradient_stroke_pixels() -> Result<(), Box<dyn std::error::Error>> {
         ],
         4,
     )
+}
+
+#[test]
+fn pattern_rectangle_is_scoped_and_rejects_foreign_resources() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut other = Document::new(Vec::new())?;
+    let pattern = doc
+        .start_page(2., 2.)?
+        .finish_as_pattern(3., 4., Transform::identity())?;
+    let rect = Rect::from_xywh(7., 8., 20., 30.).unwrap();
+    let mut foreign = other.start_page(50., 50.)?;
+    assert!(foreign.fill_pattern_rect(&pattern, rect).is_err());
+    assert_eq!(foreign.content().state_nesting_depth(), 0);
+    foreign.finish()?;
+    assert!(!String::from_utf8_lossy(&other.finish()?).contains("/Pattern"));
+    let mut page = doc.start_page(50., 50.)?;
+    page.fill_pattern_rect(&pattern, rect)?;
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    page.finish()?;
+    assert!(String::from_utf8_lossy(&doc.finish()?).contains("7 8 20 30 re\nf\nQ"));
+    Ok(())
 }

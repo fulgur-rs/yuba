@@ -6,14 +6,16 @@ use read_fonts::tables::colr::CompositeMode as Mode;
 pub(super) enum Composite {
     Mask { swap: bool, invert: bool },
     Blend(BlendMode),
-    Atop(Base),
+    Atop,
+    Empty,
 }
 
-// With a single base color, Atop can reconstruct the unassociated
+// With a single base paint, Atop can reconstruct the unassociated
 // color exactly, even at antialiased edges and fractional palette alpha.
 #[derive(Clone, Copy)]
 pub(super) enum Base {
     Empty,
+    Gradient,
     Solid(Option<[u8; 3]>),
     Mixed,
 }
@@ -21,7 +23,11 @@ pub(super) enum Base {
 impl Base {
     pub(super) fn observe(&mut self, brush: &brush::Brush<'_>) {
         let brush::Brush::Solid(c, _) = brush else {
-            *self = Self::Mixed;
+            *self = if matches!(self, Self::Empty) {
+                Self::Gradient
+            } else {
+                Self::Mixed
+            };
             return;
         };
         let rgb = c.map(|v| [v.red(), v.green(), v.blue()]);
@@ -40,7 +46,7 @@ impl Composite {
                 swap: matches!(mode, Mode::DestIn | Mode::DestOut),
                 invert: matches!(mode, Mode::SrcOut | Mode::DestOut),
             },
-            Mode::SrcAtop | Mode::DestAtop => Self::Atop(Base::Empty),
+            Mode::SrcAtop | Mode::DestAtop => Self::Atop,
             Mode::Screen => Self::Blend(BlendMode::Screen),
             Mode::Overlay => Self::Blend(BlendMode::Overlay),
             Mode::Darken => Self::Blend(BlendMode::Darken),
@@ -69,6 +75,14 @@ impl Composite {
         source: Group,
     ) -> Result<()> {
         match self {
+            Self::Empty => Ok(()),
+            Self::Atop => page.with_transparency(
+                Transparency {
+                    mask: Some((backdrop, MaskType::Alpha)),
+                    ..Default::default()
+                },
+                |p| p.draw_group(&source),
+            ),
             Self::Mask { swap, invert } => {
                 let (mask, art) = if swap {
                     (source, backdrop)
@@ -108,37 +122,6 @@ impl Composite {
                 page.with_transparency(
                     Transparency {
                         mask: Some(mask),
-                        ..Default::default()
-                    },
-                    |p| p.draw_group(&art),
-                )
-            }
-            Self::Atop(Base::Empty) => Ok(()),
-            Self::Atop(Base::Mixed) => Err(unsupported("multicolor COLR Atop base")),
-            Self::Atop(Base::Solid(rgb)) => {
-                // B_alpha * (S_premul + (1 - S_alpha) * B_color).
-                // Using the original translucent backdrop here would
-                // multiply its alpha twice. Paint the opaque color first.
-                page.begin_group(bounds)?;
-                page.content().save_state();
-                if let Some(rgb) = rgb {
-                    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
-                    page.content().set_fill_rgb(r, g, b);
-                }
-                page.content()
-                    .rect(
-                        bounds.x1,
-                        bounds.y1,
-                        bounds.x2 - bounds.x1,
-                        bounds.y2 - bounds.y1,
-                    )
-                    .fill_nonzero()
-                    .restore_state();
-                page.draw_group(&source)?;
-                let art = page.end_group(Default::default())?;
-                page.with_transparency(
-                    Transparency {
-                        mask: Some((backdrop, MaskType::Alpha)),
                         ..Default::default()
                     },
                     |p| p.draw_group(&art),

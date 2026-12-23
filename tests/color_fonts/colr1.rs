@@ -1206,3 +1206,102 @@ fn atop_rejects_multicolor_base_in_preflight_and_output() -> Test {
     assert_eq!(err.to_string(), actual.to_string());
     Ok(())
 }
+
+fn gradient_atop(mode: u8, inner: bool) -> Arc<Vec<u8>> {
+    // Translated red/blue hard stop at x=750. The half-blue source
+    // covers x=400..700, so only x=600..700 overlaps the base.
+    let mut p = vec![32, 0, 0, 8, mode, 0, 0, 19];
+    if mode == 10 {
+        p.swap(3, 7);
+    }
+    p.extend([10, 0, 0, 6, 0, 3, 2, 0, 1, 0x20, 0]);
+    p.extend([14, 0, 0, 8, 0, 200, 0, 0, 10, 0, 0, 6, 0, 3]);
+    if inner {
+        // Shift only the gradient back by 100 units, leaving the outline at 600..900.
+        p.extend([14, 0, 0, 8, 255, 156, 0, 0]);
+    }
+    p.extend([4, 0, 0, 16]);
+    p.extend(words(&[400, 0, 700, 0, 400, 1000]));
+    p.push(0);
+    p.extend(words(&[
+        4, 0, 0, 0x2000, 0x2000, 0, 0x2000, 0x2000, 1, 0x1000, 0x4000, 1, 0x1000,
+    ]));
+    layered(&p)
+}
+
+#[test]
+fn check_gradient_atop() -> Test {
+    for mode in [9, 10] {
+        yuba::check_colr_v1(&gradient_atop(mode, false), 0, 0, [1], None)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn gradient_atop_transforms_color_and_alpha_together() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let ids = [
+        doc.register_font(gradient_atop(9, false), 0, &[])?,
+        doc.register_font(gradient_atop(10, false), 0, &[])?,
+    ];
+    let mut page = doc.start_page(200., 100.)?;
+    let mut probes = vec![];
+    for (x, id) in [0, 100].into_iter().zip(ids) {
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: x as f32,
+                ..GLYPH
+            }],
+        )?;
+        probes.extend([
+            (x + 50, 50, [255; 3]),
+            (x + 65, 50, [191, 127, 191]),
+            (x + 72, 50, [255, 127, 127]),
+            (x + 82, 50, [191, 191, 255]),
+        ]);
+    }
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("/Subtype /Image"));
+    common::check_pixels(bytes, 200, 100, &probes, 5)
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn atop_transforms_the_brush_inside_the_base_outline() -> Test {
+    let font = gradient_atop(9, true);
+    yuba::check_colr_v1(&font, 0, 0, [1], None)?;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (55, 50, [255; 3]),
+            (62, 50, [191, 127, 191]),
+            (68, 50, [191, 191, 255]),
+            (82, 50, [191, 191, 255]),
+        ],
+        5,
+    )
+}
+
+#[test]
+fn atop_empty_base_skips_the_mask() -> Test {
+    let mut paint = composite(9);
+    paint[36] = 0;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(layered(&paint), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    assert!(!String::from_utf8_lossy(&doc.finish()?).contains("/SMask"));
+    Ok(())
+}

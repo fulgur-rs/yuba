@@ -56,6 +56,8 @@ impl<W: Write> Page<'_, W> {
         // once the complete color glyph has been emitted.
         let mut forms = brush::Forms::default();
         let mut backdrops = Vec::new();
+        let mut gradient = None;
+        let mut atop_base = false;
         let mut events = 0usize;
         let mut foreground = None;
         let bounds = walk(
@@ -82,6 +84,10 @@ impl<W: Write> Page<'_, W> {
                                 self.draw_group(&mask)?;
                                 mask = self.end_group(Default::default())?;
                             }
+                            // Atop only needs the product of both alphas. Paint the
+                            // outline through the child alpha so nested soft masks
+                            // cannot replace the outline clip in Ghostscript.
+                            let (mask, art) = if atop_base { (art, mask) } else { (mask, art) };
                             self.with_transparency(
                                 Transparency {
                                     mask: Some((mask, crate::MaskType::Alpha)),
@@ -95,14 +101,60 @@ impl<W: Write> Page<'_, W> {
                         self.content()
                             .save_state()
                             .transform(crate::paint::matrix(t));
-                        brush.fill(self, area, &mut forms)?;
+                        gradient = brush.fill(self, area, &mut forms)?.map(|id| (id, t, area));
                         self.content().restore_state();
                     }
-                    Event::Backdrop(_) => self.begin_group(bounds)?,
-                    Event::Source => {
+                    Event::Backdrop(atop) => {
+                        atop_base = atop;
+                        gradient = None;
+                        self.begin_group(bounds)?;
+                    }
+                    Event::Source(base) => {
+                        atop_base = false;
                         self.set_group_bounds(bounds)?;
                         backdrops.push(self.end_group(Default::default())?);
                         self.begin_group(bounds)?;
+                        // Atop = B_alpha * (S_premul + (1 - S_alpha) * B_color).
+                        // Seed the source group with the unassociated base color.
+                        // The backdrop mask supplies both shape and opacity once.
+                        match base {
+                            Base::Solid(rgb) => {
+                                self.content().save_state();
+                                if let Some(rgb) = rgb {
+                                    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
+                                    self.content().set_fill_rgb(r, g, b);
+                                }
+                                self.content()
+                                    .rect(
+                                        bounds.x1,
+                                        bounds.y1,
+                                        bounds.x2 - bounds.x1,
+                                        bounds.y2 - bounds.y1,
+                                    )
+                                    .fill_nonzero()
+                                    .restore_state();
+                            }
+                            Base::Gradient => {
+                                // A missing outline leaves an empty mask.
+                                if let Some((id, t, area)) = gradient.take() {
+                                    let rect = crate::geom::Rect::from_ltrb(
+                                        area.x1, area.y1, area.x2, area.y2,
+                                    )
+                                    .ok_or_else(|| invalid("invalid COLR bounds"))?;
+                                    self.content()
+                                        .save_state()
+                                        .transform(crate::paint::matrix(t));
+                                    self.fill_gradient(
+                                        id,
+                                        &crate::geom::PathBuilder::from_rect(rect),
+                                        crate::paint::FillRule::NonZero,
+                                    )?;
+                                    self.content().restore_state();
+                                }
+                            }
+                            Base::Empty => {}
+                            Base::Mixed => return Err(unsupported("multicolor COLR Atop base")),
+                        }
                     }
                     Event::Compose(mode) => {
                         self.set_group_bounds(bounds)?;
@@ -137,7 +189,9 @@ impl<W: Write> Page<'_, W> {
                             self.content()
                                 .save_state()
                                 .transform(crate::paint::matrix(t));
-                            brush.draw(self, &group, outlines, &mut forms)?;
+                            gradient = brush
+                                .draw(self, &group, outlines, &mut forms)?
+                                .map(|id| (id, t, outlines));
                             self.content().restore_state();
                         }
                     }
@@ -359,7 +413,7 @@ enum Event<'a> {
     FinishMask(u16, Transform),
     Fill(Transform, Rect, brush::Brush<'a>),
     Backdrop(bool),
-    Source,
+    Source(Base),
     Compose(Composite),
     Clip([tiny_skia_path::Point; 4]),
     Restore,
@@ -467,6 +521,7 @@ fn walk<'a>(
     // sets Mixed, so only the innermost base needs to be tracked.
     let mut base = Base::Mixed;
     while let Some(step) = stack.pop() {
+        let current_base = base;
         let mut send = |event| {
             if discarded != 0 {
                 return Ok(());
@@ -511,19 +566,24 @@ fn walk<'a>(
                 }
                 continue;
             }
-            Step::Source(mut mode, second, t) => {
-                send(Event::Source)?;
+            Step::Source(mode, second, t) => {
                 // The second operand only contributes within the first
                 // one's extent. Use the accumulated glyph bounds as a
                 // conservative rectangle, including transformed outlines.
-                if discarded == 0
-                    && let Composite::Atop(color) = &mut mode
-                {
-                    if matches!(base, Base::Mixed) {
+                let seed = if discarded == 0 && matches!(mode, Composite::Atop) {
+                    if matches!(current_base, Base::Mixed) {
                         return Err(unsupported("multicolor COLR Atop base"));
                     }
-                    *color = base;
-                }
+                    current_base
+                } else {
+                    Base::Empty
+                };
+                send(Event::Source(seed))?;
+                let mode = if matches!((mode, seed), (Composite::Atop, Base::Empty)) {
+                    Composite::Empty
+                } else {
+                    mode
+                };
                 stack.push(Step::Compose(mode, clip));
                 stack.push(Step::Visit(second, t));
                 if !matches!(mode, Composite::Blend(_)) && clip.is_none() {
@@ -620,7 +680,7 @@ fn walk<'a>(
                             }
                             composite_depth += 1;
                         }
-                        send(Event::Backdrop(matches!(mode, Composite::Atop(_))))?;
+                        send(Event::Backdrop(matches!(mode, Composite::Atop)))?;
                         stack.push(Step::Source(mode, second, t));
                         stack.push(Step::Visit(first, t));
                     }

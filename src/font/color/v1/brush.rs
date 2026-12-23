@@ -286,7 +286,7 @@ impl Brush<'_> {
         page: &mut Page<'_, W>,
         area: Rect,
         forms: &mut Forms,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::GradientId>> {
         let rect = match forms.rectangles.entry(rect_key(area)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -306,9 +306,9 @@ impl Brush<'_> {
         group: &Group,
         bounds: Rect,
         forms: &mut Forms,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::GradientId>> {
         match self {
-            Self::Solid(c, a) => page.paint_layer(group, c, a),
+            Self::Solid(c, a) => page.paint_layer(group, c, a).map(|()| None),
             Self::Gradient {
                 shape,
                 spread,
@@ -377,7 +377,8 @@ impl Brush<'_> {
                     page.with_transparency(style, |p| p.draw_group(fan))
                 } else {
                     page.with_transparency(style, |p| p.fill_gradient(id, &path, rule))
-                }
+                }?;
+                Ok(Some(id))
             }
         }
     }

@@ -60,6 +60,17 @@ fn claims_are_gated_by_validation() {
         } else {
             assert_eq!(result.unwrap().1[0].rule, "5");
             assert!(out.ends_with(b"%%EOF\n"));
+            // The file identifier must describe the bytes actually delivered.
+            fn file_id(pdf: &[u8]) -> &str {
+                let marker = b"/ID [<";
+                let start = pdf
+                    .windows(marker.len())
+                    .rposition(|w| w == marker)
+                    .unwrap()
+                    + marker.len();
+                std::str::from_utf8(&pdf[start..start + 32]).unwrap()
+            }
+            assert_ne!(file_id(&out), file_id(&candidate));
         }
         assert!(String::from_utf8_lossy(&candidate).contains("pdfuaid:part"));
         assert_eq!(String::from_utf8_lossy(&out).contains("pdfuaid:part"), pass);

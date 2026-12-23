@@ -103,9 +103,9 @@ impl<W: Write> Document<W> {
     ) -> io::Result<W> {
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
-        let xmp = include_xmp.then(|| self.xmp(metadata));
+        let xmp = include_xmp.then(|| metadata.xmp(self.version(), self.pages));
         let generate = include_xmp && metadata.instance_id.is_none() && self.writer.hashing();
-        let seed = generate.then(|| self.xmp(metadata).finish(None));
+        let seed = generate.then(|| metadata.xmp(self.version(), self.pages).finish(None));
         let root = self.catalog;
         let mut writer = self.prepare_catalog(|catalog| {
             if let Some(id) = packet {
@@ -188,16 +188,18 @@ impl<W: Write> Document<W> {
         };
         Ok(info)
     }
-    pub(crate) fn xmp(&self, metadata: &Metadata<'_>) -> XmpWriter<'static> {
-        let mut x = XmpWriter::new();
-        let authors = (!metadata.authors.is_empty() && self.version().0 == 1)
-            .then(|| metadata.authors.join(", "));
-        let keywords = (!metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
+}
 
-        if let Some(v) = metadata.title {
+impl Metadata<'_> {
+    pub(crate) fn xmp(&self, version: (u8, u8), pages: u32) -> XmpWriter<'static> {
+        let mut x = XmpWriter::new();
+        let authors = (!self.authors.is_empty() && version.0 == 1).then(|| self.authors.join(", "));
+        let keywords = (!self.keywords.is_empty()).then(|| self.keywords.join(", "));
+
+        if let Some(v) = self.title {
             x.title([(None, v)]);
         }
-        if let Some(v) = metadata.description {
+        if let Some(v) = self.description {
             x.description([(None, v)]);
         }
         if let Some(v) = &keywords {
@@ -205,32 +207,32 @@ impl<W: Write> Document<W> {
         }
         if let Some(v) = &authors {
             x.creator([v.as_str()]);
-        } else if !metadata.authors.is_empty() {
-            x.creator(metadata.authors.iter().map(String::as_str));
+        } else if !self.authors.is_empty() {
+            x.creator(self.authors.iter().map(String::as_str));
         }
-        if let Some(v) = metadata.language {
+        if let Some(v) = self.language {
             x.language([LangId(v)]);
         }
-        if let Some(v) = metadata.creator {
+        if let Some(v) = self.creator {
             x.creator_tool(v);
         }
-        if let Some(v) = metadata.producer {
+        if let Some(v) = self.producer {
             x.producer(v);
         }
-        if let Some(Timestamp(y, m, d, h, min, s)) = metadata.created {
+        if let Some(Timestamp(y, m, d, h, min, s)) = self.created {
             let date = DateTime::new(y, m, d, h, min, s, Timezone::Utc);
             x.create_date(date).modify_date(date);
         }
-        if let Some(v) = metadata.instance_id {
+        if let Some(v) = self.instance_id {
             x.instance_id(v);
         }
-        if let Some(v) = metadata.document_id.or(metadata.instance_id) {
+        if let Some(v) = self.document_id.or(self.instance_id) {
             x.document_id(v);
         }
-        x.num_pages(self.pages)
+        x.num_pages(pages)
             .format("application/pdf")
             .rendition_class(RenditionClass::Proof)
-            .pdf_version(&format!("{}.{}", self.version().0, self.version().1));
+            .pdf_version(&format!("{}.{}", version.0, version.1));
         x
     }
 }

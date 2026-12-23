@@ -181,8 +181,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         };
         let id = self.reserve()?;
         let root = self.catalog;
-        let mut xmp = self.xmp(metadata);
-        let fallback = (mode == Mode::Report).then(|| self.xmp(metadata));
+        let version = self.version();
+        let pages = self.pages;
         let writer = self.prepare_catalog(|catalog| {
             catalog.metadata(id);
             if let Some(lang) = metadata.language {
@@ -199,16 +199,24 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             },
             tail,
         ) = writer.split_tail(id, root, info)?;
+        let mut xmp = metadata.xmp(version, pages);
         targets.declare(&mut xmp);
         let candidate = xmp.finish(None);
-        let digest = hash.update(candidate.as_bytes()).finalize().to_hex();
+        let digest = hash
+            .clone()
+            .update(candidate.as_bytes())
+            .finalize()
+            .to_hex();
         let file_id = &digest[..32];
         tail.write(&mut verifier, &candidate, file_id)?;
         let diagnostics = verifier.verify(targets)?;
         if diagnostics.is_empty() {
             tail.write(&mut out, &candidate, file_id)?;
-        } else if let Some(plain) = fallback {
-            tail.write(&mut out, &plain.finish(None), file_id)?;
+        } else if mode == Mode::Report {
+            drop(candidate);
+            let plain = metadata.xmp(version, pages).finish(None);
+            let digest = hash.update(plain.as_bytes()).finalize().to_hex();
+            tail.write(&mut out, &plain, &digest[..32])?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

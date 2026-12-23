@@ -245,6 +245,11 @@ impl Drawing {
     }
 }
 impl<'a, W: Write> Page<'a, W> {
+    /// See [Document::allows_transparency].
+    pub fn allows_transparency(&self) -> bool {
+        self.doc.allows_transparency()
+    }
+
     pub(crate) fn new(doc: &'a mut Document<W>, settings: PageSettings) -> Self {
         Self {
             doc,

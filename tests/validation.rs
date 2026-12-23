@@ -964,3 +964,26 @@ fn transparency_opaque_normal_is_valid_for_pdfa1() -> io::Result<()> {
     doc.finish_checked(&Metadata::default(), Mode::Strict, |_| {})?;
     Ok(())
 }
+
+#[test]
+fn transparency_policy_distinguishes_plain_pdf14_from_pdfa1() -> io::Result<()> {
+    let mut plain = Document::with_version(io::sink(), yuba::PdfVersion::V1_4)?;
+    assert!(plain.allows_transparency());
+    assert!(plain.start_page(20., 20.)?.allows_transparency());
+    for (archive, allowed) in [
+        (Some(PdfA::A1a), false),
+        (Some(PdfA::A1b), false),
+        (Some(PdfA::A2b), true),
+        (Some(PdfA::A4), true),
+        (None, true),
+    ] {
+        let targets = Targets {
+            archive,
+            ua1: archive.is_none(),
+        };
+        let mut doc = Document::new_checked(io::sink(), targets, Accept(io::sink()))?;
+        assert_eq!(doc.allows_transparency(), allowed);
+        assert_eq!(doc.start_page(20., 20.)?.allows_transparency(), allowed);
+    }
+    Ok(())
+}

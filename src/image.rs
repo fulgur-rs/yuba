@@ -335,7 +335,7 @@ impl<W: Write> Document<W> {
             interpolate,
         };
         let mask = if alpha {
-            let pdfa1 = self.archival && self.version() == (1, 4);
+            let pdfa1 = !self.allows_transparency();
             plane.mask(&mut self.writer, data, stride, pdfa1)?
         } else {
             None

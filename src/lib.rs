@@ -331,6 +331,13 @@ impl<W: Write> Document<W> {
     pub fn version(&self) -> (u8, u8) {
         self.writer.version
     }
+    /// Whether the selected profiles permit transparency groups and soft masks.
+    /// PDF/A-1 forbids them even though ordinary PDF 1.4 permits them.
+    /// Use this to choose an opaque rendering technique when possible.
+    /// Explicit transparency is still emitted and checked at finalization.
+    pub fn allows_transparency(&self) -> bool {
+        !(self.archival && self.version() == (1, 4))
+    }
     pub fn finish(self) -> Result<W> {
         self.finish_with(None, |_| {})
     }

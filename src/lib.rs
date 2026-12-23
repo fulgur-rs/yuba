@@ -124,6 +124,8 @@ pub struct Document<W: Write> {
     colr_limits: ColrLimits,
     #[cfg(feature = "svg")]
     svg_glyph_limits: svg::GlyphLimits,
+    #[cfg(feature = "svg")]
+    svg_glyph_renderer: Option<svg::GlyphRenderer>,
     owner: std::sync::Arc<()>,
     states: std::collections::HashMap<transparency::StateKey, Ref>,
     gradients: std::collections::HashMap<GradientId, gradient::Shading>,
@@ -175,6 +177,8 @@ impl<W: Write> Document<W> {
             colr_limits: Default::default(),
             #[cfg(feature = "svg")]
             svg_glyph_limits: Default::default(),
+            #[cfg(feature = "svg")]
+            svg_glyph_renderer: None,
             owner: Default::default(),
             states: Default::default(),
             gradients: Default::default(),

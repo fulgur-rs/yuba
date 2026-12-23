@@ -333,3 +333,130 @@ fn count_inherited_paint_and_css_before_tree_conversion() -> Test {
     }
     Ok(())
 }
+
+fn custom_glyph(
+    glyph: yuba::svg::Glyph<'_>,
+    surface: &mut yuba::paint::Surface<'_>,
+) -> std::io::Result<Option<yuba::geom::Rect>> {
+    use yuba::{
+        geom::{PathBuilder, Rect},
+        paint::Color,
+    };
+    assert_eq!(glyph.units_per_em, 1000);
+    assert_eq!(glyph.xml.as_bytes(), SHARED);
+    let bounds = Rect::from_xywh(-100., -900., 500., 400.).unwrap();
+    let [r, g, b] = glyph.foreground;
+    surface.set_fill(Some(Color::Rgb(r, g, b).into()));
+    surface.draw_path(&PathBuilder::from_rect(bounds));
+    // A declined drawing must not leak into the default result.
+    Ok((glyph.id == 1 && g > 0).then_some(bounds))
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn custom_svg_renderer_scopes_coordinates() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(svg_font(&gzip(SHARED), 2), 0, &[])?;
+    doc.set_svg_glyph_renderer(Some(custom_glyph));
+    let mut p = doc.start_page(400., 100.)?;
+    for (x, rgb, gid) in [
+        (0., [0, 0, 0], 1),
+        (120., [0, 255, 0], 1),
+        (220., [0, 255, 0], 1),
+        (300., [0, 255, 0], 2),
+    ] {
+        p.set_svg_glyph_color(rgb);
+        p.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x,
+                id: gid,
+                ..GLYPH
+            }],
+        )?;
+    }
+    p.finish()?;
+    common::check_first_page(doc.finish()?, 400, 100, 1, |cmd, pixels| {
+        for (x, y, expected) in [
+            (25, 40, [255, 0, 0]),
+            (115, 20, [0, 255, 0]),
+            (150, 40, [0, 255, 0]),
+            (150, 70, [255; 3]),
+            (215, 20, [0, 255, 0]),
+            (320, 30, [255; 3]),
+            (370, 40, [0, 0, 255]),
+        ] {
+            let i = (y * 400 + x) * 3;
+            assert_eq!(pixels[i..i + 3], expected, "{cmd} {x},{y}");
+        }
+    })
+}
+
+#[test]
+fn custom_svg_renderer_errors_and_budgets() -> Test {
+    for (limits, renderer, kind) in [
+        (
+            yuba::svg::GlyphLimits {
+                max_bytes: 5,
+                ..Default::default()
+            },
+            (|_, _| panic!("over budget")) as yuba::svg::GlyphRenderer,
+            std::io::ErrorKind::InvalidData,
+        ),
+        (
+            Default::default(),
+            |_, _| Err(std::io::ErrorKind::BrokenPipe.into()),
+            std::io::ErrorKind::BrokenPipe,
+        ),
+        (
+            Default::default(),
+            |_, s| {
+                s.push_transform(yuba::geom::Transform::identity())?;
+                Ok(None)
+            },
+            std::io::ErrorKind::InvalidData,
+        ),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_svg_glyph_limits(limits);
+        doc.set_svg_glyph_renderer(Some(renderer));
+        let id = doc.register_font(svg_font(&gzip(SHARED), 2), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        assert_eq!(p.draw_glyphs(id, 100., &[GLYPH]).unwrap_err().kind(), kind);
+        drop(p);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_svg_renderer_cache_tracks_color_and_renderer_changes() -> Test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(svg_font(SHARED, 2), 0, &[])?;
+    let draw = |doc: &mut Document<Vec<u8>>, rgb| -> Test {
+        let mut p = doc.start_page(100., 100.)?;
+        p.set_svg_glyph_color(rgb);
+        p.draw_glyphs(id, 100., &[GLYPH])?;
+        p.finish()?;
+        Ok(())
+    };
+    draw(&mut doc, [0; 3])?;
+    doc.set_svg_glyph_renderer(Some(|glyph, surface| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        custom_glyph(glyph, surface)
+    }));
+    for rgb in [[0; 3], [0, 255, 0], [0; 3], [0, 255, 0]] {
+        draw(&mut doc, rgb)?;
+    }
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    doc.set_svg_glyph_renderer(None);
+    let objects = doc.stats().objects;
+    draw(&mut doc, [0, 255, 0])?;
+    assert!(doc.stats().objects > objects + 2);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    doc.finish()?;
+    Ok(())
+}

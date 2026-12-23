@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub(super) struct Glyphs {
     pub palette: u16,
     colr: bool,
+    #[cfg(feature = "svg")]
+    svg: bool,
     pub(super) sbix: Option<sbix::Cache>,
     groups: HashMap<u16, Option<Group>>,
     contextual_groups: HashMap<(u16, [u8; 3]), Group>,
@@ -17,6 +19,14 @@ pub(super) struct Glyphs {
 }
 
 impl Glyphs {
+    #[cfg(feature = "svg")]
+    pub(super) fn reset_svg_cache(&mut self) {
+        if self.svg {
+            self.groups.clear();
+            self.contextual_groups.clear();
+        }
+    }
+
     pub fn new(face: &Face<'_>, palette: u16) -> Result<Option<Box<Self>>> {
         let colr = face
             .raw_face()
@@ -36,6 +46,8 @@ impl Glyphs {
         Ok(Some(Box::new(Self {
             palette,
             colr,
+            #[cfg(feature = "svg")]
+            svg,
             sbix: sbix.then(Default::default),
             groups: HashMap::new(),
             contextual_groups: HashMap::new(),

@@ -39,6 +39,18 @@ pub(super) fn lookup<'a>(raw: &FontRef<'_>, data: &'a [u8], id: u16) -> Result<O
 }
 
 impl<W: Write> Document<W> {
+    /// Install a custom vector renderer or restore the built-in renderer.
+    /// Changes apply to future placements. Already emitted forms remain
+    /// valid and cached artwork for SVG-capable fonts is released.
+    pub fn set_svg_glyph_renderer(&mut self, renderer: Option<crate::svg::GlyphRenderer>) {
+        self.svg_glyph_renderer = renderer;
+        for font in &mut self.fonts {
+            if let Some(color) = &mut font.color {
+                color.reset_svg_cache();
+            }
+        }
+    }
+
     /// Set the budgets for subsequently decoded SVG glyph documents.
     pub fn set_svg_glyph_limits(&mut self, limits: GlyphLimits) {
         self.svg_glyph_limits = limits;
@@ -69,6 +81,27 @@ impl<W: Write> Page<'_, W> {
             em,
             self.drawing.glyph_foreground,
         )?;
+        if let Some(renderer) = self.doc.svg_glyph_renderer {
+            let glyph = crate::svg::Glyph {
+                xml: text,
+                id: gid,
+                units_per_em: em,
+                foreground: self.drawing.glyph_foreground,
+            };
+            // Stage only this outline. A callback can decline after drawing,
+            // so no PDF objects or page resources may escape before acceptance.
+            let mut content = pdf_writer::Content::new();
+            let units = f32::from(em);
+            let mut surface =
+                crate::paint::Surface::new(&mut content, Rect::new(0., -units, units, 0.));
+            let bounds = renderer(glyph, &mut surface)?;
+            surface.finish()?;
+            if let Some(b) = bounds {
+                self.begin_group(Rect::new(b.left(), -b.bottom(), b.right(), -b.top()))?;
+                *self.content() = content;
+                return Ok((self.end_group(Default::default())?, true));
+            }
+        }
         let em = f32::from(em);
         let opts = usvg::Options {
             default_size: usvg::Size::from_wh(em, em)
@@ -108,7 +141,8 @@ impl<W: Write> Page<'_, W> {
         )?;
         // Escaped CSS and XML may also spell currentColor. Only share
         // across foreground colors when independence is unambiguous.
-        let contextual = selected.contains(['&', '\\'])
+        let contextual = self.doc.svg_glyph_renderer.is_some()
+            || selected.contains(['&', '\\'])
             || selected
                 .as_bytes()
                 .windows(12)

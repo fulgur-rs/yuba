@@ -306,3 +306,29 @@ impl Default for GlyphLimits {
         }
     }
 }
+
+/// An OpenType SVG document after decompression and structural checks.
+/// Shared documents can contain other glyphs. Treat the XML as untrusted
+/// input and disable external resource resolution if parsing it again.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Glyph<'a> {
+    /// Original uncompressed UTF-8 document.
+    pub xml: &'a str,
+    /// Glyph ID within the registered face.
+    pub id: u16,
+    /// Font design units per em.
+    pub units_per_em: u16,
+    /// RGB foreground supplied by the caller.
+    pub foreground: [u8; 3],
+}
+
+/// Draw a glyph in design units, with positive Y down and the baseline at
+/// zero. Return the ink bounds in the same coordinates, including strokes.
+/// Returning `None` discards all commands and uses the built-in renderer.
+/// An error aborts output. Balance all pushes before returning.
+///
+/// The result is cached per registered font, glyph and foreground. The
+/// callback must be deterministic and enforce limits on its own work.
+pub type GlyphRenderer =
+    fn(Glyph<'_>, &mut paint::Surface<'_>) -> Result<Option<crate::geom::Rect>>;

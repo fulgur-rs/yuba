@@ -60,6 +60,29 @@ COLR v1 では、単色の輪郭レイヤー、透明度、字形参照、アフ
 
 `svg` feature を有効にすると、OpenType の SVG 字形を通常のテキスト描画で使えます。UTF-8 と gzip を読み、共有 SVG から `glyph` に字形番号を続けた ID で選択します。単一字形で番号付き ID がない文書はルート全体を描きます。前景色は COLR と共通で、`page.set_glyph_foreground([r, g, b])` または別名の `page.set_svg_glyph_color([r, g, b])` で指定します。既定は黒で、PDF の低水準の塗り色指定とは独立しています。前景色を使わない字形は色が変わってもフォームを共有できます。
 
+SVG 字形の描画を差し替えるには、`svg` feature を有効にし、`doc.set_svg_glyph_renderer(Some(draw_glyph))` で関数を登録します。座標はフォントのデザイン単位で、ベースラインが Y = 0、下方向が正です。次の例は字形番号 42 を前景色の正方形で描き、それ以外を標準描画に委ねます。
+
+```rust
+fn draw_glyph(
+    glyph: yuba::svg::Glyph<'_>,
+    surface: &mut yuba::paint::Surface<'_>,
+) -> std::io::Result<Option<yuba::geom::Rect>> {
+    if glyph.id != 42 {
+        return Ok(None);
+    }
+    let side = f32::from(glyph.units_per_em) * 0.8;
+    let bounds = yuba::geom::Rect::from_xywh(0., -side, side, side).unwrap();
+    let [r, g, b] = glyph.foreground;
+    surface.set_fill(Some(yuba::paint::Color::Rgb(r, g, b).into()));
+    surface.draw_path(&yuba::geom::PathBuilder::from_rect(bounds));
+    Ok(Some(bounds))
+}
+```
+
+返す矩形には線幅も含めてください。`Ok(None)` では描画途中の命令も破棄します。エラー時は文書の生成を中止します。コールバックの結果はフォント、字形番号、前景色ごとに再利用します。`doc.set_svg_glyph_renderer(None)` で標準描画に戻せます。
+
+`glyph.xml` は展開と構造検査を済ませた元の XML です。複数の字形を含む場合があります。信頼できない入力をコールバックで再解析する場合は、外部参照を無効にし、独自の処理にも資源制限を設けてください。
+
 SVG 字形の外部ファイル参照と SVG 画像の入れ子は無効です。埋め込み PNG・JPEG、グラデーション、クリップ、マスクに対応します。マーカー、フィルター、style 要素からの URL 参照は展開前にエラーになります。`doc.set_svg_glyph_limits(limits)` で解析と描画の予算を変更できます。`svg::GlyphLimits` の既定値は展開した XML と参照・スタイルの展開量にそれぞれ 8 MiB、ノード数 65,536、参照を含む深さ 64 です。展開量には継承する塗りとスタイルのほか、要素ごとにスタイルシート全体を計上します。メモリ使用量全体の上限を保証する設定ではありません。
 
 輪郭のない CBDT フォント（Noto Color Emoji など）は PNG 字形に対応します。初出時に画像を出力し、再利用する字形は同じ画像を参照します。抽出用の文字列は 255 字形ごとに分けた Type 3 フォントに記録します。配置済みの字形番号 0（`.notdef`）にも初出順にコードを割り当て、画像がない場合は字幅と元の文字列だけを記録します。`draw_glyph_outlines` では画像だけを描きます。ビットマップの縁取りと不可視テキストは未対応です。検証用のフォントは `YUBA_EMOJI_FONT` で指定できます。

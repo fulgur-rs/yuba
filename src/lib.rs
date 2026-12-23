@@ -105,6 +105,7 @@ pub struct Document<W: Write> {
     states: std::collections::HashMap<transparency::StateKey, Ref>,
     gradients: std::collections::HashMap<GradientId, gradient::Shading>,
     images: std::collections::HashMap<ImageId, Ref>,
+    last_png: Option<(blake3::Hash, ImageId)>,
 }
 impl<W: Write> Document<W> {
     pub fn new(out: W) -> Result<Self> {
@@ -151,6 +152,7 @@ impl<W: Write> Document<W> {
             states: Default::default(),
             gradients: Default::default(),
             images: Default::default(),
+            last_png: None,
         })
     }
     /// Start a page in PDF points. Dropping an unfinished page invalidates the document.

@@ -1288,11 +1288,13 @@ name = "yuba"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crc32fast",
  "flate2",
  "flpdf",
  "image",
  "lopdf",
  "pdf-writer",
+ "png 0.18.1",
  "read-fonts",
  "resvg",
  "roxmltree 0.21.3",

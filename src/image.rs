@@ -1,3 +1,4 @@
+mod png_source;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::{Name, Ref};
@@ -40,6 +41,7 @@ impl<I: Iterator<Item = u8>> Read for Samples<I> {
 
 enum PlaneData<'a> {
     Jpeg(&'a [u8]),
+    Png(&'a mut dyn Read),
     Deflated(&'a [u8]),
     Samples(&'a mut dyn Read),
 }
@@ -89,6 +91,7 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
+        let predictor = matches!(data, PlaneData::Png(_)).then_some(space.channels);
         let (id, ()) = writer.stream(
             |dict| {
                 dict.pair(Name(b"Type"), Name(b"XObject"))
@@ -107,6 +110,21 @@ impl ImagePlane {
                     dict.pair(Name(b"SMask"), id);
                 }
                 crate::stream_data::filters(dict, ascii, Some(filter));
+                if let Some(channels) = predictor {
+                    let params = |mut d: pdf_writer::Dict<'_>| {
+                        d.pair(Name(b"Predictor"), 15)
+                            .pair(Name(b"Columns"), self.width as i32)
+                            .pair(Name(b"Colors"), channels as i32);
+                    };
+                    let entry = dict.insert(Name(b"DecodeParms"));
+                    if ascii {
+                        let mut a = entry.array();
+                        a.item(pdf_writer::Null);
+                        params(a.push().dict());
+                    } else {
+                        params(entry.dict());
+                    }
+                }
             },
             |out| match data {
                 PlaneData::Jpeg(bytes) if !ascii => {
@@ -118,6 +136,7 @@ impl ImagePlane {
                 PlaneData::Jpeg(mut bytes) => {
                     crate::stream_data::copy(&mut bytes, out, true, false)
                 }
+                PlaneData::Png(samples) => crate::stream_data::copy(samples, out, ascii, false),
                 PlaneData::Samples(samples) => crate::stream_data::copy(samples, out, ascii, true),
                 PlaneData::Deflated(_) => unreachable!(),
             },
@@ -328,7 +347,9 @@ impl<W: Write> Document<W> {
         self.register_image_with_options(data, limits, ImageOptions::default())
     }
     /// Register an encoded image with an explicit profile for the decoded
-    /// channels. Supported JPEGs retain their original compressed bytes.
+    /// channels. Supported JPEGs and static non-interlaced 8-bit RGB and
+    /// grayscale PNGs without transparency retain their compressed payloads.
+    /// PNGs are validated and hashed by row before any image object is written.
     pub fn register_image_with_options(
         &mut self,
         data: &[u8],
@@ -388,7 +409,12 @@ impl<W: Write> Document<W> {
                     return Ok((key, w, h));
                 }
             }
-            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
+            Some(ImageFormat::Png) => {
+                if let Some(registered) = self.direct_png(data, &limits, options)? {
+                    return Ok(registered);
+                }
+            }
+            Some(ImageFormat::Gif | ImageFormat::WebP) => {}
             _ => return Err(invalid("unsupported image format")),
         }
         reader.limits(limits);

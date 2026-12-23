@@ -1,0 +1,170 @@
+//! Reuse an opaque PNG's zlib stream with the PDF PNG predictor.
+use super::{ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData};
+use crate::{Document, ImageLimits, writer::invalid};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::io::{self, Cursor, Read, Result, Write};
+
+impl<W: Write> Document<W> {
+    pub(super) fn direct_png(
+        &mut self,
+        data: &[u8],
+        limits: &ImageLimits,
+        options: ImageOptions,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
+        let err = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+        let budget = limits.max_alloc.unwrap_or(u64::MAX);
+        let mut decoder = png::Decoder::new_with_limits(
+            Cursor::new(data),
+            png::Limits {
+                bytes: usize::try_from(budget).unwrap_or(usize::MAX),
+            },
+        );
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.ignore_checksums(false);
+        let header = decoder.read_header_info().map_err(err)?;
+        let (width, height) = header.size();
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(invalid("invalid PNG dimensions"));
+        }
+        limits
+            .check_dimensions(width, height)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if header.interlaced || header.bit_depth != png::BitDepth::Eight {
+            return Ok(None);
+        }
+        let (format, channels) = match header.color_type {
+            png::ColorType::Grayscale => (PixelFormat::Gray, 1usize),
+            png::ColorType::Rgb => (PixelFormat::Rgb, 3),
+            _ => return Ok(None),
+        };
+        let row = u64::from(width) * channels as u64;
+        if row * u64::from(height) > budget {
+            return Err(invalid("PNG exceeds image allocation budget"));
+        }
+        let mut reader = decoder.read_info().map_err(err)?;
+        let info = reader.info();
+        if info.trns.is_some() || info.animation_control.is_some() || info.frame_control.is_some() {
+            return Ok(None);
+        }
+        let mut hash = blake3::Hasher::new();
+        let space = self.image_space(channels, options, &mut hash)?;
+        hash.update(&[format as u8, options.interpolate as u8])
+            .update(&width.to_le_bytes())
+            .update(&height.to_le_bytes());
+        // A single recent encoded identity avoids decompressing repeated
+        // images without retaining source bytes or growing another index.
+        let encoded = hash
+            .clone()
+            .update(&budget.to_le_bytes())
+            .update(data)
+            .finalize();
+        if let Some((known, id)) = self.last_png
+            && known == encoded
+        {
+            return Ok(Some((id, width, height)));
+        }
+        // A tolerant image decoder may accept a missing checksum or excess
+        // scanlines. Only forward a complete stream of exactly the expected size.
+        let source = Idat {
+            rest: &data[8..],
+            current: &[],
+        };
+        let length = source.checked_length((row + 1) * u64::from(height))?;
+        // Hash decoded rows for identity with register_pixels. The PNG reader
+        // also validates row filters, framing and chunk CRCs.
+        for _ in 0..height {
+            let line = reader
+                .next_row()
+                .map_err(err)?
+                .ok_or_else(|| invalid("missing PNG row"))?;
+            hash.update(line.data());
+        }
+        reader.finish().map_err(err)?;
+        drop(reader);
+        let key = ImageId(hash.finalize().into());
+        if !self.images.contains_key(&key) {
+            let plane = ImagePlane {
+                width,
+                height,
+                interpolate: options.interpolate,
+            };
+            let id = plane.write(
+                &mut self.writer,
+                space,
+                None,
+                PlaneData::Png(&mut source.take(length)),
+            )?;
+            self.images.insert(key, id);
+        }
+        self.last_png = Some((encoded, key));
+        Ok(Some((key, width, height)))
+    }
+}
+
+/// Walk the borrowed chunks twice without retaining a per-chunk index.
+#[derive(Clone, Copy)]
+struct Idat<'a> {
+    rest: &'a [u8],
+    current: &'a [u8],
+}
+impl Idat<'_> {
+    fn advance(&mut self) -> Result<bool> {
+        while self.current.is_empty() {
+            let header = self
+                .rest
+                .first_chunk::<8>()
+                .ok_or_else(|| invalid("truncated PNG header"))?;
+            let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+            let (body, rest) = self.rest[8..]
+                .split_at_checked(len)
+                .ok_or_else(|| invalid("truncated PNG chunk"))?;
+            self.rest = rest.get(4..).ok_or_else(|| invalid("missing PNG CRC"))?;
+            match &header[4..] {
+                b"IEND" => return Ok(false),
+                b"IDAT" => self.current = body,
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+    fn checked_length(mut self, expected: u64) -> Result<u64> {
+        let mut z = Decompress::new(true);
+        let mut block = [0; 16384];
+        loop {
+            let more = self.advance()?;
+            let before = (z.total_in(), z.total_out());
+            let flush = if more {
+                FlushDecompress::None
+            } else {
+                FlushDecompress::Finish
+            };
+            let status = z
+                .decompress(self.current, &mut block, flush)
+                .map_err(|_| invalid("invalid PNG compression"))?;
+            self.current = &self.current[(z.total_in() - before.0) as usize..];
+            if z.total_out() > expected {
+                return Err(invalid("excess PNG scanlines"));
+            }
+            if status == Status::StreamEnd {
+                if z.total_out() != expected || z.total_in() > i32::MAX as u64 {
+                    return Err(invalid("invalid PNG data length"));
+                }
+                return Ok(z.total_in());
+            }
+            if before == (z.total_in(), z.total_out()) {
+                return Err(invalid("incomplete PNG stream"));
+            }
+        }
+    }
+}
+impl Read for Idat<'_> {
+    fn read(&mut self, mut out: &mut [u8]) -> Result<usize> {
+        let capacity = out.len();
+        while !out.is_empty() && self.advance()? {
+            let n = self.current.read(out)?;
+            out = &mut out[n..];
+        }
+        Ok(capacity - out.len())
+    }
+}

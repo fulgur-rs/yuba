@@ -26,6 +26,7 @@ xmp-writer = "0.3.4"
 flate2 = "1"
 blake3 = "1.8"
 image = { version = "0.25.6", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+png = "0.18.1"
 zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 subsetter = { version = "0.2.6", features = ["variable-fonts"] }
 ttf-parser = "0.25.1"
@@ -33,6 +34,7 @@ tiny-skia-path = "0.11.4"
 
 [dev-dependencies]
 flpdf = "0.10"
+crc32fast = "1"
 
 [[example]]
 name = "text"

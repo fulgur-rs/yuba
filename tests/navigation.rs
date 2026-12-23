@@ -90,3 +90,69 @@ fn multi_level_destinations() -> Result<(), Box<dyn std::error::Error>> {
     assert!(names.contains("sec1024"));
     Ok(())
 }
+
+#[test]
+fn rotated_multiline_link_uses_one_annotation_and_enclosing_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::with_version(Vec::new(), yuba::PdfVersion::V1_6)?;
+    let mut page = doc.start_page(100., 100.)?;
+    let quads = [
+        [[8., 40.], [30., 50.], [26., 59.], [4., 49.]],
+        [[21., 10.], [80., 10.], [80., 20.], [21., 20.]],
+    ];
+    page.link_quads(
+        &quads,
+        LinkTarget::Named("later"),
+        Some("Next section"),
+        None,
+    )?;
+    page.finish()?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.destination("later", Destination::Fit)?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/Subtype /Link").count(), 1);
+    assert!(text.contains("/Rect [4 10 80 59]"));
+    assert!(text.contains("/QuadPoints [8 40 30 50 26 59 4 49 21 10 80 10 80 20 21 20]"));
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn invalid_quads_leave_no_annotation_or_pending_target() -> std::io::Result<()> {
+    use yuba::PdfVersion::*;
+    let valid = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]];
+    for version in [V1_4, V1_5, V1_6, V1_7, V2_0] {
+        let mut doc = Document::with_version(Vec::new(), version)?;
+        let mut page = doc.start_page(100., 100.)?;
+        let mut add =
+            |q: &[[[f32; 2]; 4]]| page.link_quads(q, LinkTarget::Named("missing"), None, None);
+        if version < V1_6 {
+            assert!(add(&[valid]).is_err());
+        }
+        assert!(add(&[]).is_err());
+        let [a, b, c, d] = valid;
+        for bad in [
+            [a, d, c, b],
+            [a, c, b, d],
+            [a, a, c, d],
+            [a, b, [5., 1.], d],
+            [a, b, c, [f32::NAN, 10.]],
+        ] {
+            assert!(add(&[valid, bad]).is_err());
+        }
+        page.finish()?;
+        let output = doc.finish()?;
+        assert!(!String::from_utf8_lossy(&output).contains("/Annots"));
+    }
+    Ok(())
+}

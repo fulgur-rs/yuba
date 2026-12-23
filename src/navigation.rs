@@ -75,6 +75,57 @@ impl<W: Write> Page<'_, W> {
         {
             return Err(invalid("invalid link rectangle"));
         }
+        self.write_link(area, &[], target, description, tag)
+    }
+
+    /// Add one link covering a sequence of rotated or disjoint regions.
+    /// Each quadrilateral is strictly convex, in counterclockwise PDF page
+    /// coordinates, starting with the bottom edge in reading direction.
+    /// The annotation rectangle is the union of the regions' bounding boxes.
+    ///
+    /// Requires PDF 1.6 or later. For earlier versions, use [Self::link]
+    /// with a rectangle for each desired hit area.
+    pub fn link_quads(
+        &mut self,
+        quads: &[[[f32; 2]; 4]],
+        target: LinkTarget<'_>,
+        description: Option<&str>,
+        tag: Option<&TagId>,
+    ) -> Result<Ref> {
+        if self.doc.version() < (1, 6) {
+            return Err(invalid("link quadrilaterals require PDF 1.6"));
+        }
+        let Some(&[[x, y], ..]) = quads.first() else {
+            return Err(invalid("empty link quadrilaterals"));
+        };
+        let mut area = Rect::new(x, y, x, y);
+        for quad in quads {
+            for (i, &[x, y]) in quad.iter().enumerate() {
+                // Widen before subtraction so finite f32 inputs cannot overflow
+                // the cross product. A left turn at every vertex excludes folds.
+                let [bx, by] = quad[(i + 1) % 4].map(f64::from);
+                let [cx, cy] = quad[(i + 2) % 4].map(f64::from);
+                let cross = (bx - f64::from(x)) * (cy - by) - (by - f64::from(y)) * (cx - bx);
+                if !x.is_finite() || !y.is_finite() || cross <= 0. {
+                    return Err(invalid("invalid link quadrilateral"));
+                }
+                area.x1 = area.x1.min(x);
+                area.x2 = area.x2.max(x);
+                area.y1 = area.y1.min(y);
+                area.y2 = area.y2.max(y);
+            }
+        }
+        self.write_link(area, quads, target, description, tag)
+    }
+
+    fn write_link(
+        &mut self,
+        area: Rect,
+        quads: &[[[f32; 2]; 4]],
+        target: LinkTarget<'_>,
+        description: Option<&str>,
+        tag: Option<&TagId>,
+    ) -> Result<Ref> {
         let named = match target {
             LinkTarget::Named(name) => Some(key(name)?),
             LinkTarget::Uri(uri) => {
@@ -96,6 +147,9 @@ impl<W: Write> Page<'_, W> {
                 .flags(AnnotationFlags::PRINT)
                 .rect(area)
                 .border(0., 0., 0., None);
+            if !quads.is_empty() {
+                a.quad_points(quads.iter().flatten().flatten().copied());
+            }
             if let Some(text) = description {
                 a.contents(TextStr(text));
             }

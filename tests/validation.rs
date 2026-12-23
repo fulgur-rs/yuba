@@ -293,3 +293,26 @@ fn archive_profile_names_round_trip() {
         assert!(name.parse::<PdfA>().is_err());
     }
 }
+
+#[test]
+fn tagging_requirements_follow_the_combined_profiles() {
+    use PdfA::*;
+    for archive in [A1a, A1b, A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
+        let targets = Targets {
+            archive: Some(archive),
+            ua1: false,
+        };
+        assert_eq!(
+            targets.requires_tagging(),
+            matches!(archive, A1a | A2a | A3a)
+        );
+        let combined = Targets {
+            ua1: true,
+            ..targets
+        };
+        if combined.pdf_version().is_ok() {
+            assert!(combined.requires_tagging());
+        }
+    }
+    assert!(Targets::UA1.requires_tagging());
+}

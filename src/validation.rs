@@ -107,6 +107,12 @@ impl Targets {
             .into_iter()
             .chain(self.ua1.then_some(Profile::Ua1))
     }
+    /// Whether any requested profile requires a tagged document.
+    /// Check [Self::pdf_version] separately for incompatible combinations.
+    pub fn requires_tagging(self) -> bool {
+        self.ua1 || matches!(self.archive, Some(PdfA::A1a | PdfA::A2a | PdfA::A3a))
+    }
+
     /// Header numbers selected by the requested conformance profiles.
     pub fn version(self) -> io::Result<(u8, u8)> {
         Ok(self.pdf_version()?.numbers())

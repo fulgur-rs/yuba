@@ -125,6 +125,23 @@ impl Profile {
         )
     }
 }
+/// Parse a canonical profile name such as `PDF/A-2u` or `PDF/UA-1`.
+/// For a bare archival suffix such as `2u`, parse [PdfA] directly.
+impl std::str::FromStr for Profile {
+    type Err = io::Error;
+
+    fn from_str(name: &str) -> io::Result<Self> {
+        match name {
+            "PDF/UA-1" => Ok(Self::Ua1),
+            _ => name
+                .strip_prefix("PDF/A-")
+                .ok_or_else(|| invalid("expected a PDF/A profile or PDF/UA-1"))?
+                .parse()
+                .map(Self::Archive),
+        }
+    }
+}
+
 impl std::fmt::Display for Profile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

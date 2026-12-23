@@ -314,11 +314,27 @@ fn archive_profile_names_round_trip() {
         assert_eq!(name.parse::<PdfA>().unwrap(), archive);
         assert_eq!(archive.to_string(), name);
         assert_eq!(
+            format!("PDF/A-{name}").parse::<Profile>().unwrap(),
+            Profile::Archive(archive)
+        );
+        assert_eq!(
             Profile::Archive(archive).to_string(),
             format!("PDF/A-{name}")
         );
     }
     assert_eq!(Profile::Ua1.to_string(), "PDF/UA-1");
+    assert_eq!("PDF/UA-1".parse::<Profile>().unwrap(), Profile::Ua1);
+    for name in [
+        "PDF/UA-2",
+        "PDF/A-4a",
+        "PDF/A-2u ",
+        "PDF/A-2u\0",
+        "2u",
+        "UA1",
+        "None",
+    ] {
+        assert!(name.parse::<Profile>().is_err());
+    }
     for name in ["", "1", "1u", "3f", "4a", "4u", "ua1", "2a ", "2a\0"] {
         assert!(name.parse::<PdfA>().is_err());
     }

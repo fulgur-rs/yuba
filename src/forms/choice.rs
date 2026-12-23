@@ -264,7 +264,6 @@ impl<W: Write> Document<W> {
                         crate::text::ShapedRun::new(
                             &self.fonts[id.slot],
                             size,
-                            [0., 0.],
                             line,
                             Default::default(),
                         )?;

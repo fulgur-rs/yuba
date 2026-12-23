@@ -394,6 +394,7 @@ pub(crate) struct Font {
     index: u32,
     axes: Vec<([u8; 4], f32)>,
     count: u16,
+    units_per_em: u16,
     pub key: String,
     reference: Option<Ref>,
     vertical: Option<VerticalFont>,
@@ -504,6 +505,7 @@ impl<W: Write> Document<W> {
             .ok_or_else(|| invalid("font name space exhausted"))?;
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
+        let units_per_em = face.units_per_em();
         let encoding = if bitmap::supported(&face) {
             Encoding::Bitmap {
                 codes: Default::default(),
@@ -522,6 +524,7 @@ impl<W: Write> Document<W> {
             index,
             axes: axes.to_vec(),
             count,
+            units_per_em,
             key: format!("F{number}"),
             reference: None,
             vertical: None,
@@ -622,6 +625,15 @@ impl<W: Write> Document<W> {
             .map(|f| f.count)
     }
 
+    /// Design units per em of the registered face. Returns None for a
+    /// foreign or retired handle. A design unit spans size / units_per_em points.
+    pub fn font_units_per_em(&self, font: FontId) -> Option<u16> {
+        self.fonts
+            .get(font.slot)
+            .filter(|f| f.id == font)
+            .map(|f| f.units_per_em)
+    }
+
     pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {
         Some(
             self.fonts
@@ -662,6 +674,11 @@ impl<W: Write> Page<'_, W> {
     /// See [Document::font_glyph_count].
     pub fn font_glyph_count(&self, font: FontId) -> Option<u16> {
         self.doc.font_glyph_count(font)
+    }
+
+    /// See [Document::font_units_per_em].
+    pub fn font_units_per_em(&self, font: FontId) -> Option<u16> {
+        self.doc.font_units_per_em(font)
     }
 
     /// Combine adjacent glyphs and use relative positioning (default).

@@ -642,3 +642,79 @@ fn external_ua_tag_checks() {
         }
     }
 }
+
+fn check_structure_edges(verifier: impl Verifier, malformed: bool) -> Vec<Diagnostic> {
+    use yuba::{
+        Role::{L, LBody, LI, P, TH, TOC, TOCI, TR, Table},
+        Tag,
+    };
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier).unwrap();
+    let root = doc.tag(None, Tag::new(yuba::Role::Document)).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    for (role, child, leaf) in [(L, LI, LBody), (Table, TR, TH), (TOC, TOCI, P)] {
+        let mut container = Tag::new(role);
+        container.custom = Some(format!("Custom{role:?}"));
+        let container = page.tag(&root, container).unwrap();
+        let mut wrapper = page.tag(&container, Tag::new(yuba::Role::Div)).unwrap();
+        page.close_tag(&container).unwrap();
+        for role in [yuba::Role::Part, yuba::Role::NonStruct] {
+            let next = page.tag(&wrapper, Tag::new(role)).unwrap();
+            page.close_tag(&wrapper).unwrap();
+            wrapper = next;
+        }
+        let parent = if malformed { &root } else { &wrapper };
+        let branch = page.tag(parent, Tag::new(child)).unwrap();
+        let mut inner = Tag::new(leaf);
+        if leaf == TH {
+            inner.scope = Some(yuba::TableHeaderScope::Both);
+        }
+        let content = page
+            .tag(if malformed { &wrapper } else { &branch }, inner)
+            .unwrap();
+        page.begin_tag(&content).unwrap();
+        page.content().rect(5., 5., 5., 5.).fill_nonzero();
+        page.end_mark().unwrap();
+        for id in [content, branch, wrapper] {
+            page.close_tag(&id).unwrap();
+        }
+    }
+    page.finish().unwrap();
+    let meta = Metadata {
+        title: Some("Table"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (bytes, issues) = doc.finish_checked(&meta, Mode::Report, |_| {}).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        !malformed,
+        "{issues:?}"
+    );
+    issues
+}
+
+#[test]
+fn ua_checks_parents_and_children_of_closed_custom_roles() {
+    assert!(check_structure_edges(Accept(io::sink()), false).is_empty());
+    let issues = check_structure_edges(Accept(io::sink()), true);
+    assert_eq!(issues.len(), 3);
+    for rule in ["yuba.list", "yuba.table", "yuba.toc"] {
+        assert!(issues.iter().any(|d| d.rule == rule));
+    }
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_edges() {
+    for malformed in [false, true] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = check_structure_edges(verifier, malformed);
+        if malformed {
+            for rule in ["7.2-4", "7.2-17", "7.2-26", "7.2-3", "7.2-19", "7.2-27"] {
+                assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+            }
+        }
+    }
+}

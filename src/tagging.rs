@@ -165,6 +165,8 @@ enum Child {
 }
 struct Element {
     parent: Ref,
+    // Nearest non-grouping role, available even after its tag has been closed.
+    logical_role: Role,
     tag: Tag,
     children: Vec<Child>,
 }
@@ -231,9 +233,40 @@ impl Element {
 pub(crate) struct TagChecks {
     pub(crate) figure: Option<Ref>,
     pub(crate) formula: Option<Ref>,
+    pub(crate) list: Option<Ref>,
+    pub(crate) table: Option<Ref>,
+    pub(crate) toc: Option<Ref>,
 }
 
 impl TagChecks {
+    fn child(&mut self, parent: Role, id: Ref, child: Role) -> Role {
+        use Role::*;
+        if matches!(child, Div | Part | NonStruct) {
+            return parent;
+        }
+        match (parent, child) {
+            (Table, TR | THead | TBody | TFoot | Caption)
+            | (THead | TBody | TFoot, TR)
+            | (TR, TH | TD)
+            | (L, L | LI | Caption)
+            | (LI, Lbl | LBody)
+            | (TOC, TOC | TOCI | Caption) => return child,
+            _ => {}
+        }
+        if matches!(parent, Table | THead | TBody | TFoot | TR)
+            || matches!(child, TR | TH | TD | THead | TBody | TFoot)
+        {
+            self.table.get_or_insert(id);
+        }
+        if matches!(parent, L | LI) || matches!(child, LI | LBody) {
+            self.list.get_or_insert(id);
+        }
+        if parent == TOC || child == TOCI {
+            self.toc.get_or_insert(id);
+        }
+        child
+    }
+
     fn observe(&mut self, id: Ref, tag: &Tag) {
         let first = match tag.role {
             Role::Figure => &mut self.figure,
@@ -340,16 +373,14 @@ impl<W: Write> Document<W> {
                 return Err(invalid("conflicting role mapping"));
             }
         }
-        let (id, parent) = if let Some(parent) = parent {
+        let (id, parent, logical_role) = if let Some(parent) = parent {
             self.check_tag(parent)?;
             let id = self.writer.reserve()?;
             let tree = self.tags.as_mut().unwrap();
-            tree.open
-                .get_mut(&parent.id)
-                .unwrap()
-                .children
-                .push(Child::Element(id));
-            (id, parent.id)
+            let element = tree.open.get_mut(&parent.id).unwrap();
+            let logical_role = tree.checks.child(element.logical_role, id, tag.role);
+            element.children.push(Child::Element(id));
+            (id, parent.id, logical_role)
         } else {
             if tag.role != Role::Document || self.tags.is_some() {
                 return Err(invalid("expected one Document root"));
@@ -369,7 +400,7 @@ impl<W: Write> Document<W> {
                 parent_bytes: 0,
                 next: 0,
             }));
-            (document, root)
+            (document, root, tag.role)
         };
         let tree = self.tags.as_mut().unwrap();
         if let Some(name) = &tag.custom {
@@ -380,6 +411,7 @@ impl<W: Write> Document<W> {
             id,
             Element {
                 parent,
+                logical_role,
                 tag,
                 children: Vec::new(),
             },

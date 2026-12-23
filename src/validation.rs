@@ -190,6 +190,18 @@ impl Targets {
                     );
                 }
                 if let Some(tags) = tags {
+                    for (rule, kind, first) in [
+                        ("yuba.list", "list", tags.list),
+                        ("yuba.table", "table", tags.table),
+                        ("yuba.toc", "table of contents", tags.toc),
+                    ] {
+                        if let Some(id) = first {
+                            report(
+                                rule,
+                                &format!("invalid {kind} hierarchy at object {}", id.get()),
+                            );
+                        }
+                    }
                     for (rule, role, first) in [
                         ("yuba.figure-alt", "Figure", tags.figure),
                         ("yuba.formula-alt", "Formula", tags.formula),
@@ -315,7 +327,8 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
     /// Diagnostics from the verifier come first. Yuba also checks its structure
     /// tree for tagged profiles. UA-1 checks include the title, language of
     /// default XMP text, title display and the first Figure and Formula missing
-    /// alternative text or replacement text.
+    /// alternative text or replacement text. The first invalid parent-child
+    /// relationship in each of lists, tables and tables of contents is reported.
     /// It checks embedded file presence for PDF/A-1 and 4f and file associations
     /// for parts 3 and 4. The verifier must check embedded file contents.
     /// These checks cover only part of each profile and still require a verifier.

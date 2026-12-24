@@ -11,6 +11,10 @@ impl Data<'_> {
         check_ascii: bool,
     ) -> Result<FormData<'s>> {
         if let Some(s) = self.single() {
+            #[cfg(feature = "flpdf")]
+            if let Some(raw) = reader::Raw::new(input.reader, self.streams[0].0, s) {
+                return Ok(FormData::Raw(raw));
+            }
             return Ok(FormData::Bytes(Cow::Borrowed(&s.content)));
         }
         let limit = limits
@@ -59,10 +63,21 @@ impl Data<'_> {
 
 pub(super) enum FormData<'a> {
     Bytes(Cow<'a, [u8]>),
+    #[cfg(feature = "flpdf")]
+    Raw(reader::Raw<'a>),
     Segmented(Segments<'a>),
 }
 
 impl FormData<'_> {
+    pub fn needs_ascii(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => !bytes.is_ascii(),
+            #[cfg(feature = "flpdf")]
+            Self::Raw(_) => true,
+            Self::Segmented(reader) => !reader.ascii,
+        }
+    }
+
     pub fn write(
         self,
         writer: &mut crate::writer::Writer<impl Write>,
@@ -71,6 +86,8 @@ impl FormData<'_> {
         dict: impl FnOnce(&mut pdf_writer::Dict<'_>, bool),
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "flpdf")]
+            Self::Raw(raw) => raw.write(writer, id, dict),
             Self::Bytes(bytes) => writer.write_payload(id, &bytes, compress, dict),
             Self::Segmented(mut reader) => {
                 let ascii = writer.ascii && (compress || !reader.ascii);

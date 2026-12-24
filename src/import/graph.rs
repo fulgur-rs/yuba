@@ -79,17 +79,22 @@ impl Graph<'_> {
                     self.collect_dict(doc, &stream.dict, &mut queue, 0, |key| {
                         key == b"Length" || FILTERS.contains(&key)
                     })?;
-                    let ascii = doc.writer.ascii && !stream.content.is_ascii();
+                    let payload =
+                        segments::FormData::Bytes(std::borrow::Cow::Borrowed(&stream.content));
+                    #[cfg(feature = "flpdf")]
+                    let payload = reader::Raw::new(self.reader, old, stream)
+                        .map(segments::FormData::Raw)
+                        .unwrap_or(payload);
+                    let ascii = doc.writer.ascii && payload.needs_ascii();
                     self.collect_filters(doc, stream, &mut queue, ascii)?;
-                    doc.writer
-                        .write_payload(id, &stream.content, false, |dst, ascii| {
-                            self.filters(dst, stream, ascii);
-                            for (k, v) in stream.dict.iter() {
-                                if k != b"Length" && !FILTERS.contains(&k.as_slice()) {
-                                    self.value(dst.insert(Name(k)), v);
-                                }
+                    payload.write(&mut doc.writer, id, false, |dst, ascii| {
+                        self.filters(dst, stream, ascii);
+                        for (k, v) in stream.dict.iter() {
+                            if k != b"Length" && !FILTERS.contains(&k.as_slice()) {
+                                self.value(dst.insert(Name(k)), v);
                             }
-                        })?;
+                        }
+                    })?;
                 }
                 Object::Reference(_) => {
                     return Err(invalid("indirect object cannot be a bare reference"));

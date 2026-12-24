@@ -86,6 +86,7 @@ With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
+For resources, appended page streams and single-stream forms of at least 64 KiB, Yuba pipes encoded data directly from flpdf to the destination in bounded writes. flpdf 0.11 still allocates the entire input stream during each transfer. In ASCII mode Yuba adds an ASCII85 filter to these large streams even for ASCII input, avoiding a second read to inspect the bytes. For smaller streams Yuba checks the bytes first.
 When pages share indirect resource or transparency group dictionaries, the importer copies each dictionary once per source and destination. Adding an underlay also reads the original resource and XObject dictionaries for that page to check the new name and preserve existing entries.
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.

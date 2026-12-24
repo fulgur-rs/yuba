@@ -52,6 +52,36 @@ pub(super) fn declares_profile(data: &[u8]) -> bool {
     false
 }
 
+// Match 8-bit raw pixel identities without hashing padding at the end
+// of each scanline. Each table maps one byte to N gray intensities.
+fn hash_gray<const N: usize>(hash: &mut blake3::Hasher, row: &[u8], mut width: usize) {
+    let table = &const {
+        let bits = 8 / N;
+        let mask = (1u8 << bits) - 1;
+        let mut table = [[0u8; N]; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut j = 0;
+            while j < N {
+                let sample = (i as u8 >> ((N - 1 - j) * bits)) & mask;
+                table[i][j] = sample * (255 / mask);
+                j += 1;
+            }
+            i += 1;
+        }
+        table
+    };
+    let mut buffer = [0; 8192];
+    for chunk in row.chunks(buffer.len() / N) {
+        for (&byte, out) in chunk.iter().zip(buffer.as_chunks_mut::<N>().0) {
+            *out = table[byte as usize];
+        }
+        let n = width.min(buffer.len());
+        hash.update(&buffer[..n]);
+        width -= n;
+    }
+}
+
 impl<W: Write> Document<W> {
     pub(super) fn direct_png(
         &mut self,
@@ -82,7 +112,9 @@ impl<W: Write> Document<W> {
         limits
             .check_dimensions(width, height)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bits = header.bit_depth as u8;
         let depth = match header.bit_depth {
+            _ if bits < 8 && header.color_type == png::ColorType::Grayscale => Depth::Eight,
             png::BitDepth::Eight => Depth::Eight,
             png::BitDepth::Sixteen => Depth::Sixteen,
             _ => return Ok(None),
@@ -99,18 +131,26 @@ impl<W: Write> Document<W> {
             _ => return Ok(None),
         };
         let alpha = matches!(format, PixelFormat::Rgba | PixelFormat::GrayAlpha);
-        let stride = (channels + usize::from(alpha)) * depth.bytes();
-        let row = u64::from(width) * stride as u64;
+        let components = channels + usize::from(alpha);
+        let stride = components * depth.bytes();
+        // PNG scanlines include byte padding. Charge the allocation budget
+        // for expanded gray samples, matching the fallback decoder.
+        let row = (u64::from(width) * u64::from(bits) * components as u64).div_ceil(8);
         let expected = (row + 1)
             .checked_mul(u64::from(height))
             .ok_or_else(|| invalid("PNG scanline length overflow"))?;
-        let decoded = expected - u64::from(height);
+        let decoded = if bits < 8 {
+            u64::from(width) * u64::from(height)
+        } else {
+            expected - u64::from(height)
+        };
         if alpha && decoded < crate::writer::BATCH_BYTES as u64 {
             return Ok(None);
         }
         if decoded > budget {
             return Err(invalid("PNG exceeds image allocation budget"));
         }
+        let mut hash = self.images.hasher();
         let mut reader = decoder.read_info().map_err(err)?;
         let info = reader.info();
         if info.trns.is_some() || info.animation_control.is_some() || info.frame_control.is_some() {
@@ -118,7 +158,7 @@ impl<W: Write> Document<W> {
         }
         if options.profile.is_none() {
             if let Some(icc) = info.icc_profile.as_deref() {
-                if alpha && icc.len() as u64 > budget - decoded {
+                if (alpha || bits < 8) && icc.len() as u64 > budget - decoded {
                     return Err(invalid("PNG ICC profile exceeds image allocation budget"));
                 }
                 options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
@@ -126,7 +166,6 @@ impl<W: Write> Document<W> {
                 return Err(invalid("invalid or oversized PNG ICC profile"));
             }
         }
-        let mut hash = self.images.hasher();
         let space = self.image_space(channels, options, hash.as_mut())?;
         // Keep only the last encoded identity to avoid re-decoding consecutive duplicates.
         let encoded = hash.as_mut().map(|h| {
@@ -175,7 +214,14 @@ impl<W: Write> Document<W> {
                 }
             }
             if let Some(h) = samples.as_mut().or(hash.as_mut()) {
-                h.update(line.data());
+                match bits {
+                    1 => hash_gray::<8>(h, line.data(), width as usize),
+                    2 => hash_gray::<4>(h, line.data(), width as usize),
+                    4 => hash_gray::<2>(h, line.data(), width as usize),
+                    _ => {
+                        h.update(line.data());
+                    }
+                }
             }
         }
         // Complete frame decoding before starting either output stream.
@@ -202,7 +248,10 @@ impl<W: Write> Document<W> {
                     &mut self.writer,
                     space,
                     None,
-                    PlaneData::Png(&mut source.take(length)),
+                    PlaneData::Png {
+                        samples: &mut source.take(length),
+                        bits,
+                    },
                 )?
             } else {
                 use alpha::{Plane, Rows};

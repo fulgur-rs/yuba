@@ -1834,3 +1834,131 @@ fn large_indirect_structure_arrays_validate() -> Result<(), Box<dyn std::error::
     );
     Ok(())
 }
+
+#[test]
+fn disabled_tags_match_plain_drawing_across_page_delivery() -> Result<(), Box<dyn std::error::Error>>
+{
+    use yuba::{ArtifactSubtype, LinkTarget, Span, layout::Layout};
+    fn render(marked: bool) -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        if marked {
+            doc.disable_tagging()?;
+        }
+        let before = doc.stats().objects;
+        let root = marked
+            .then(|| doc.tag(None, Tag::new(Role::Document)))
+            .transpose()?;
+        let para = root
+            .as_ref()
+            .map(|r| doc.tag(Some(r), Tag::new(Role::P)))
+            .transpose()?;
+        let mut link = marked.then(|| doc.reserve_annotation_tag()).transpose()?;
+        assert_eq!(doc.stats().objects, before);
+        let check = doc.checkbox(None, "checked", "Checked", true)?;
+        let mut page = doc.start_page(100., 100.)?;
+        if let Some(p) = &para {
+            let layout = page.set_tag_layout(p, &Layout::default())?;
+            let form = page.tag(p, Tag::new(Role::Form))?;
+            page.reuse_tag_layout(&form, &layout)?;
+            page.checkbox(&check, Rect::new(4., 4., 16., 16.), Some(&form))?;
+            page.close_tag(&form)?;
+            page.begin_span(
+                p,
+                Span {
+                    actual_text: Some("replacement"),
+                    ..Default::default()
+                },
+            )?;
+        } else {
+            page.checkbox(&check, Rect::new(4., 4., 16., 16.), None)?;
+        }
+        page.content().rect(20., 20., 30., 30.).stroke();
+        page.flush_content()?;
+        if marked {
+            page.end_mark()?;
+            page.begin_pagination_artifact(ArtifactSubtype::Footer)?;
+        }
+        page.content().rect(10., 0., 10., 2.).fill_nonzero();
+        if marked {
+            page.end_mark()?;
+        }
+        let mark = marked.then(|| page.begin_deferred_tag()).transpose()?;
+        page.content().rect(20., 70., 10., 10.).stroke();
+        if marked {
+            page.end_mark()?;
+        }
+        let area = Rect::new(20., 70., 30., 80.);
+        page.link(area, LinkTarget::Named("next"), Some("next"), para.as_ref())?;
+        page.finish()?;
+        doc.flush()?;
+        let stats = doc.stats();
+        assert_eq!(
+            (
+                stats.open_tags,
+                stats.pending_tag_pages,
+                stats.pending_tag_parent_bytes
+            ),
+            (0, 0, 0)
+        );
+        let mut page = doc.start_page(100., 100.)?;
+        page.destination("next", yuba::Destination::Fit)?;
+        let mut pending = page.defer_annotations()?;
+        page.finish()?;
+        let write = |a: &mut pdf_writer::writers::Annotation<'_>| {
+            a.subtype(AnnotationType::Text)
+                .rect(area)
+                .contents(TextStr("Note"));
+        };
+        if let Some(slot) = &mut link {
+            doc.add_reserved_annotation(&mut pending, slot, write)?;
+        } else {
+            doc.add_annotation(&mut pending, None, write)?;
+        }
+        doc.finish_annotations(pending)?;
+        if let (Some(r), Some(p), Some(m), Some(slot)) = (root, para, mark, link) {
+            doc.attach_tag(&p, &m)?;
+            doc.close_tag(&p)?;
+            let note = doc.tag_annotations(&r, Tag::new(Role::Annot), slot)?;
+            doc.close_tag(&note)?;
+            doc.close_tag(&r)?;
+        }
+        doc.finish()
+    }
+    let bytes = render(true)?;
+    assert_eq!(bytes, render(false)?);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    pdf.get_all_objects()?;
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn disabling_tags_preserves_document_ownership_and_mark_balance() -> std::io::Result<()> {
+    let mut a = Document::new(Vec::new())?;
+    let foreign = a.tag(None, Tag::new(Role::Document))?;
+    assert!(a.disable_tagging().is_err());
+    let mut b = Document::new(Vec::new())?;
+    b.disable_tagging()?;
+    let root = b.tag(None, Tag::new(Role::Document))?;
+    assert!(b.tag(Some(&foreign), Tag::new(Role::P)).is_err());
+    assert!(a.close_tag(&root).is_err());
+    let mut p = b.start_page(100., 100.)?;
+    assert!(p.begin_tag(&foreign).is_err());
+    assert!(p.annotation(Some(&foreign), |_| panic!()).is_err());
+    p.begin_tag(&root)?;
+    assert!(p.begin_deferred_tag().is_err());
+    p.end_mark()?;
+    assert!(p.end_mark().is_err());
+    p.finish()?;
+    b.finish()?;
+    let mut c = Document::new(Vec::new())?;
+    c.start_page(100., 100.)?.finish()?;
+    assert!(c.disable_tagging().is_err());
+    Ok(())
+}

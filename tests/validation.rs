@@ -3145,3 +3145,43 @@ fn external_invisible_bitmap_text() -> Result<(), Box<dyn std::error::Error>> {
     assert!(issues.is_empty(), "{issues:?}");
     Ok(())
 }
+
+#[test]
+fn mandatory_structure_cannot_be_disabled() -> io::Result<()> {
+    for targets in [
+        Targets::UA1,
+        Targets {
+            archive: Some(PdfA::A1a),
+            ua1: false,
+        },
+        Targets {
+            archive: Some(PdfA::A2a),
+            ua1: false,
+        },
+        Targets {
+            archive: Some(PdfA::A3a),
+            ua1: false,
+        },
+        Targets {
+            archive: Some(PdfA::A2u),
+            ua1: true,
+        },
+    ] {
+        let mut candidate = Vec::new();
+        let mut doc = Document::new_checked(Vec::new(), targets, Probe(&mut candidate, true))?;
+        assert!(doc.disable_tagging().is_err());
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+        assert_eq!(doc.stats().open_tags, 1);
+    }
+    let mut candidate = Vec::new();
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A2b),
+            ua1: false,
+        },
+        Probe(&mut candidate, true),
+    )?;
+    doc.disable_tagging()?;
+    Ok(())
+}

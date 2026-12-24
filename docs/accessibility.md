@@ -6,6 +6,10 @@
 
 Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add children in reading order with `doc.tag(Some(&parent), tag)`. Wrap each continuous run in `page.begin_tag(&id)?` and `page.end_mark()?`. Reuse the ID on each page of a multi-page paragraph. Wrap page numbers and decorations in `begin_artifact` and `end_mark`.
 
+To run the same drawing code without a structure tree, call `doc.disable_tagging()?` before creating any pages or tags. This setting is permanent for the document. Keep each begin/end pair balanced and use handles only in their original document. Yuba skips structural attributes, span replacements and artifact markers. Links and widgets still work, and text extraction uses the glyph mappings and any replacements supplied directly to glyph runs. Page numbers and other decorations may appear in extracted text.
+
+PDF/UA-1 and PDF/A-1a, 2a and 3a require structure. Checked documents targeting these profiles reject `disable_tagging`. Raw content operators supplied by the caller pass through unchanged.
+
 Call `doc.compact_tag_references(true)` to reduce the size of the structure tree. For an element whose children are all marked sequences in one page’s content, Yuba writes the page reference once on the element and stores integer MCIDs in reading order. Elements spanning pages or containing Form XObjects, annotations or nested tags keep explicit references. The setting takes effect at `close_tag` or document finalization. It defaults to off.
 
 Yuba writes long lists of structure children and reverse MCID mappings in blocks. The number of entries in the PDF array stays the same, including for PDF 1.4 array limits. Close a tag after its last child to release the reading order index. References for unresolved marks and children of open elements still use memory.
@@ -76,6 +80,8 @@ This example splits a Japanese paragraph across two pages. The structure tree in
 mkdir -p target
 cargo run --example tagged -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > target/tagged.pdf
 pdfinfo -struct-text target/tagged.pdf
+cargo run --example tagged -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc --untagged > target/plain.pdf
+pdfinfo target/plain.pdf
 ```
 
 ## PDF/A and PDF/UA validation

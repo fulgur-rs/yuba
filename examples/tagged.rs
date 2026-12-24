@@ -6,10 +6,20 @@ use yuba::{
 };
 
 fn main() -> io::Result<()> {
-    let path = std::env::args_os().nth(1).ok_or_else(|| {
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "expected a Japanese font path")
     })?;
     let mut doc = Document::new(io::stdout().lock())?;
+    if let Some(flag) = args.next() {
+        if flag != "--untagged" || args.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected FONT [--untagged]",
+            ));
+        }
+        doc.disable_tagging()?;
+    }
     doc.set_viewer_preferences(ViewerPreferences {
         display_title: true,
         ..Default::default()

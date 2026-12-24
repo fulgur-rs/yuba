@@ -90,6 +90,10 @@ impl<W: Write> Page<'_, W> {
     /// immediately. Close the sequence with [Self::end_mark].
     pub fn begin_artifact_with(&mut self, properties: Artifact<'_>) -> Result<()> {
         self.check_sequence()?;
+        if self.doc.tagging == super::Policy::Disabled {
+            self.drawing.marks.active = true;
+            return Ok(());
+        }
         properties.validate(self.doc.version())?;
         if self.doc.version() == (1, 7)
             && matches!(properties.kind, Some(ArtifactType::Background))

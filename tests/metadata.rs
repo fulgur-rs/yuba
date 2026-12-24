@@ -357,3 +357,115 @@ fn setting_an_offset_preserves_local_components() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn properties_follow_version_and_do_not_replace_standard_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    for version in [(1, 4), (1, 7), (2, 0)] {
+        for trapped in [false, true] {
+            let mut doc = Document::with_header(Vec::new(), version, false)?;
+            doc.start_page(200., 300.)?.finish()?;
+            doc.flush()?;
+            doc.set_version_id("版 <2> & 3")?;
+            doc.set_trapped(trapped);
+            doc.set_info_field("Case #1", "initial")?;
+            doc.set_info_field("Case #1", "東京")?;
+            for key in [
+                "",
+                "x\0y",
+                "Title",
+                "Subject",
+                "Keywords",
+                "Author",
+                "Creator",
+                "Producer",
+                "Trapped",
+                "ModDate",
+                "CreationDate",
+            ] {
+                assert!(doc.set_info_field(key, "invalid").is_err(), "{key}");
+            }
+            assert!(doc.set_version_id("x\u{0001}y").is_err());
+            let bytes = doc.finish_with_metadata(
+                &Metadata {
+                    title: Some("Report"),
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )?;
+            let s = String::from_utf8_lossy(&bytes);
+            assert!(s.contains("<xmpMM:VersionID>版 &lt;2&gt; &amp; 3</xmpMM:VersionID>"));
+            let value = if trapped { "True" } else { "False" };
+            assert!(s.contains(&format!("<pdf:Trapped>{value}</pdf:Trapped>")));
+            let mut pdf = flpdf::Pdf::open_with_options(
+                std::io::Cursor::new(bytes),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            let info = pdf.trailer_key_handle(b"Info");
+            assert_eq!(
+                info.try_get_key(b"/Case #1")?.try_get_utf8_value()?,
+                "東京".as_bytes()
+            );
+            if version.0 == 1 {
+                assert_eq!(
+                    info.try_get_key(b"/Title")?.try_get_utf8_value()?,
+                    b"Report"
+                );
+                assert_eq!(
+                    info.try_get_key(b"/Trapped")?.try_get_name()?,
+                    format!("/{value}").as_bytes()
+                );
+            } else {
+                assert!(info.try_get_key(b"/Trapped")?.is_null());
+            }
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn finishing_preserves_properties_or_rejects_conflicts() -> std::io::Result<()> {
+    let page = |version| -> std::io::Result<_> {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        doc.start_page(100., 100.)?.finish()?;
+        Ok(doc)
+    };
+    let mut doc = page((1, 7))?;
+    doc.set_trapped(false);
+    doc.set_info_field("Case", "42")?;
+    let bytes = doc.finish_with_metadata(&Metadata::default(), false, |_| {})?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert!(pdf.contains("/Case (42)"));
+    assert!(pdf.contains("/Trapped /False"));
+    assert!(!pdf.contains("/Metadata"));
+
+    let mut doc = page((2, 0))?;
+    doc.set_trapped(true);
+    assert!(
+        doc.finish_with_metadata(&Metadata::default(), false, |_| {})
+            .is_err()
+    );
+    let mut doc = page((1, 7))?;
+    doc.set_version_id("v2")?;
+    assert!(
+        doc.finish_with_metadata(&Metadata::default(), false, |_| {})
+            .is_err()
+    );
+    let mut doc = page((1, 7))?;
+    doc.set_version_id("v2")?;
+    let bytes = doc.finish()?;
+    assert!(String::from_utf8_lossy(&bytes).contains("<xmpMM:VersionID>v2</xmpMM:VersionID>"));
+    let mut doc = page((1, 7))?;
+    doc.set_info_field("Case", "42")?;
+    let raw = doc.reserve()?;
+    doc.object(raw, |chunk| {
+        chunk.indirect(raw).dict();
+    })?;
+    assert!(doc.finish_with(Some(raw), |_| {}).is_err());
+    Ok(())
+}

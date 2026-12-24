@@ -12,6 +12,12 @@
 
 Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
 
+Use `doc.set_version_id("revision 2")?` to label a revision in XMP independently of the PDF format version and generated identifiers. Set `doc.set_trapped(true)` if print trapping was applied, or pass `false` if it was skipped. Leave the status unset when unknown. PDF 1.x records trapping in Info and optionally in XMP. PDF 2.0 records it only in XMP.
+
+Use `doc.set_info_field("CaseNumber", "42")?` for private Info strings. Reusing a key replaces its value. Standard keys are reserved and PDF/A-4 rejects private Info fields. Use a custom XMP schema for values that XMP readers need.
+
+These setters work after flushing pages. With any of them, `finish()` emits XMP automatically and `finish_with` rejects a caller-supplied Info reference. Disabling XMP in `finish_with_metadata` fails if the revision label or PDF 2.0 trapping status would be lost.
+
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 
 For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 * 1024))`. Before generating XML, Yuba counts namespace declarations, opening and closing tags, escaped values and descriptions. Standard properties are excluded. Only descriptions count for PDF/A extension schemas. There is no user limit by default. Existing exhaustive `Metadata` literals need `xmp_schemas: &[]` or `..Default::default()`.

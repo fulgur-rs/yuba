@@ -1726,3 +1726,111 @@ fn consecutive_page_marks_use_one_inline_run() -> Result<(), Box<dyn std::error:
     }
     Ok(())
 }
+
+#[test]
+fn large_mark_arrays_are_emitted_in_bounded_writes() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Default)]
+    struct Sink(Vec<u8>, usize);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1 = self.1.max(bytes.len());
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for compact in [false, true] {
+        let mut doc = Document::new(Sink::default())?;
+        doc.compact_tag_references(compact);
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+        let mut page = doc.start_page(100., 100.)?;
+        for i in 0..20000 {
+            page.begin_tag(&para)?;
+            page.end_mark()?;
+            if i % 512 == 511 {
+                page.flush_content()?;
+            }
+        }
+        page.finish()?;
+        let Sink(bytes, peak) = doc.finish()?;
+        assert!(peak <= 96 * 1024, "largest write was {peak} bytes");
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+        let p = tree
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?;
+        let kids = p.try_get_key(b"/K")?;
+        let parents = tree
+            .try_get_key(b"/ParentTree")?
+            .try_get_key(b"/Nums")?
+            .try_get_array_item(1)?;
+        assert_eq!(kids.try_get_array_n_items()?, 20000);
+        assert_eq!(parents.try_get_array_n_items()?, 20000);
+        for i in [0, 511, 512, 4095, 4096, 19999] {
+            assert!(parents.try_get_array_item(i)?.is_same_object_as(&p));
+            let kid = kids.try_get_array_item(i)?;
+            let mcid = if compact {
+                kid
+            } else {
+                kid.try_get_key(b"/MCID")?
+            };
+            assert_eq!(mcid.try_get_int_value()?, i);
+        }
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF and qpdf"]
+fn large_indirect_structure_arrays_validate() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut tag = Tag::new(Role::Figure);
+    tag.alt = Some("Dot grid".into());
+    let figure = doc.tag(Some(&root), tag)?;
+    let mut page = doc.start_page(100., 100.)?;
+    for i in 0..5000 {
+        page.begin_tag(&figure)?;
+        page.content()
+            .rect((i % 100) as f32, (i / 100) as f32, 0.5, 0.5)
+            .fill_nonzero();
+        page.end_mark()?;
+        if i % 512 == 511 {
+            page.flush_content()?;
+        }
+    }
+    page.finish()?;
+    let (bytes, errors) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("Grid"),
+            language: Some("en"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(errors.is_empty(), "{errors:?}");
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), bytes)?;
+    assert!(
+        std::process::Command::new("qpdf")
+            .args(["--suppress-recovery", "--check"])
+            .arg(file.path())
+            .status()?
+            .success()
+    );
+    Ok(())
+}

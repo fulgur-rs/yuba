@@ -84,6 +84,7 @@ pub enum Strike {
     Color,
     ColorWithMono,
     Embedded,
+    Mixed,
 }
 
 pub fn png_strike(
@@ -139,7 +140,28 @@ pub fn bitmap_fixture(
         (data, index)
     };
     let mut tables = Vec::new();
-    if matches!(kind, Strike::Embedded) {
+    if matches!(kind, Strike::Mixed) {
+        // Keep the 10 ppem PNG between a lower resolution PNG and a
+        // higher resolution monochrome image in the same EBDT table.
+        let mut data = words(&[2, 0]);
+        let mut index = words(&[2, 0, 0, 3]);
+        let mut lists = Vec::new();
+        for ppem in [6, 10, 20] {
+            let (image, mut location) = if ppem == 20 {
+                strike(2, 1, 1, &[0xf0; 4])
+            } else {
+                strike(2, 32, format, pixels)
+            };
+            location[8..12].copy_from_slice(&(152 + lists.len() as u32).to_be_bytes());
+            location[52..54].fill(ppem);
+            location[68..72].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            index.extend_from_slice(&location[8..56]);
+            lists.extend_from_slice(&location[56..]);
+            data.extend_from_slice(&image[4..]);
+        }
+        index.extend(lists);
+        tables.extend([(b"EBDT", data), (b"EBLC", index)]);
+    } else if matches!(kind, Strike::Embedded) {
         let (data, index) = strike(2, if format == 1 { 1 } else { 32 }, format, pixels);
         tables.extend([(b"EBDT", data), (b"EBLC", index)]);
     } else {

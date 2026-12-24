@@ -940,6 +940,20 @@ fn bgra_font(scalable: bool) -> Arc<Vec<u8>> {
 }
 
 #[test]
+fn ebdt_prefers_the_largest_png_over_monochrome() -> Test {
+    for scalable in [true, false] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(test_font::png_strike(1, scalable, Strike::Mixed)?, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(id, 100., &[GLYPH])?;
+        page.finish()?;
+        assert_eq!(doc.stats().images, 1);
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn ebdt_png_shared_across_pages() -> Test {
     for scalable in [true, false] {
         let mut doc = Document::new(Vec::new())?;
@@ -1001,11 +1015,7 @@ fn ebdt_mono_preserves_outlines() -> Test {
 fn ebdt_png_renders_and_extracts() -> Test {
     for scalable in [false, true] {
         let mut doc = Document::new(Vec::new())?;
-        let id = doc.register_font(
-            test_font::png_strike(1, scalable, Strike::Embedded)?,
-            0,
-            &[],
-        )?;
+        let id = doc.register_font(test_font::png_strike(1, scalable, Strike::Mixed)?, 0, &[])?;
         let mut page = doc.start_page(100., 100.)?;
         page.draw_glyphs(id, 100., &[GLYPH])?;
         page.finish()?;
@@ -1015,7 +1025,11 @@ fn ebdt_png_renders_and_extracts() -> Test {
             bytes,
             100,
             100,
-            &[(10, 70, [255; 3]), (30, 70, [255, 0, 0])],
+            &[
+                (10, 70, [255; 3]),
+                (30, 70, [255, 0, 0]),
+                (70, 70, [255; 3]),
+            ],
             0,
         )?;
     }

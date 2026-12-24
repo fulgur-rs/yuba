@@ -81,7 +81,7 @@ The default combined limit is 65,536 expanded paints and gradient stops per glyp
 
 Use `doc.set_glyph_image_limits(limits)` to set `ImageLimits` for subsequent CBDT, EBDT, `sbix` and SVG glyph image decodes. Limits cover width, height and estimated memory allocation. Reusing a previously emitted glyph requires no decoding.
 
-For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then PNG in 32-bit EBDT strikes. Monochrome EBDT hints alone preserve batched outline text.
+For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then the highest-resolution PNG available for the glyph in 32-bit EBDT strikes. Monochrome EBDT hints alone preserve batched outline text.
 
 Outline-free CBDT fonts such as Noto Color Emoji support PNG and premultiplied BGRA glyphs. Outline-free fonts with 32-bit EBDT strikes support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Invisible text shares the Unicode map and uses width-only glyph programs. Images are decoded only on visible use. Bitmap strokes are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
 

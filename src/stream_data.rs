@@ -28,9 +28,7 @@ impl<W: Write> Writer<W> {
         }
         let compressed;
         let payload = if compress {
-            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            z.write_all(bytes)?;
-            compressed = z.finish()?;
+            compressed = self.compress_small(bytes)?;
             &compressed[..]
         } else {
             bytes

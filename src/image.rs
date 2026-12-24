@@ -249,11 +249,35 @@ enum Mask {
     Stencil(Ref),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Depth {
+/// Precision of both the color components and the optional alpha samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleDepth {
+    /// One byte per component.
     Eight = 8,
+    /// Two bytes per component, high byte first. Requires PDF 1.5 or later.
     Sixteen = 16,
 }
+use SampleDepth as Depth;
+
+/// Tightly packed samples, ordered left to right and top to bottom.
+/// All buffers can be released as soon as registration returns.
+#[derive(Clone, Copy)]
+pub struct PixelPlanes<'a> {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Channel order in the color buffer.
+    pub format: PixelFormat,
+    /// Sample format shared by both buffers.
+    pub depth: SampleDepth,
+    /// Interleaved color components, without premultiplication.
+    pub colors: &'a [u8],
+    /// One opacity sample per pixel. Use with Gray, Rgb or Cmyk only.
+    /// For GrayAlpha and Rgba the opacity is already in the color buffer.
+    pub alpha: Option<&'a [u8]>,
+}
+
 impl Depth {
     fn bytes(self) -> usize {
         self as usize / 8
@@ -283,6 +307,15 @@ impl ImagePlane {
     ) -> Result<Option<Mask>> {
         let pixels = data.chunks_exact(stride);
         let large = data.len() >= crate::writer::BATCH_BYTES;
+        if stride == self.depth.bytes() {
+            if data.iter().all(|&b| b == 255) {
+                return Ok(None);
+            }
+            if pdfa1 && self.depth == Depth::Eight && data.iter().all(|&a| matches!(a, 0 | 255)) {
+                return self.stencil(writer, data, 1).map(Some);
+            }
+            return self.soft_mask(writer, data, large);
+        }
         if self.depth == Depth::Sixteen {
             let alpha = pixels.flat_map(|p| [p[stride - 2], p[stride - 1]]);
             if alpha.clone().all(|byte| byte == 255) {
@@ -568,7 +601,17 @@ impl<W: Write> Document<W> {
         data: &[u8],
         options: ImageOptions,
     ) -> Result<ImageId> {
-        self.pixel_data(width, height, format, data, options, Depth::Eight)
+        self.register_pixel_planes(
+            PixelPlanes {
+                width,
+                height,
+                format,
+                colors: data,
+                alpha: None,
+                depth: Depth::Eight,
+            },
+            options,
+        )
     }
 
     /// Embed borrowed 16-bit samples in big-endian order (high byte first).
@@ -581,7 +624,17 @@ impl<W: Write> Document<W> {
         data: &[u8],
         options: ImageOptions,
     ) -> Result<ImageId> {
-        self.pixel_data(width, height, format, data, options, Depth::Sixteen)
+        self.register_pixel_planes(
+            PixelPlanes {
+                width,
+                height,
+                format,
+                colors: data,
+                alpha: None,
+                depth: Depth::Sixteen,
+            },
+            options,
+        )
     }
 
     fn record_image_mask(&mut self, mask: Option<Mask>) {
@@ -595,15 +648,39 @@ impl<W: Write> Document<W> {
         }
     }
 
-    fn pixel_data(
+    /// Register borrowed color and optional alpha planes without combining them.
+    /// A separate plane adds straight alpha to grayscale, RGB or CMYK pixels.
+    /// Interleaved and separate alpha are mutually exclusive.
+    ///
+    /// ```
+    /// use yuba::{Document, PixelFormat, PixelPlanes, SampleDepth};
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut doc = Document::new(Vec::new())?;
+    /// let inks = [255, 0, 0, 0, 0, 255, 0, 0];
+    /// let opacity = [255, 128];
+    /// let id = doc.register_pixel_planes(PixelPlanes {
+    ///     width: 2, height: 1,
+    ///     format: PixelFormat::Cmyk,
+    ///     depth: SampleDepth::Eight,
+    ///     colors: &inks,
+    ///     alpha: Some(&opacity),
+    /// }, Default::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn register_pixel_planes(
         &mut self,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        data: &[u8],
+        planes: PixelPlanes<'_>,
         options: ImageOptions,
-        depth: Depth,
     ) -> Result<ImageId> {
+        let PixelPlanes {
+            width,
+            height,
+            format,
+            depth,
+            colors: data,
+            alpha: separate,
+        } = planes;
         depth.check(self.version())?;
         let interpolate = options.interpolate && !self.archival;
         use PixelFormat::*;
@@ -626,14 +703,26 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("invalid image dimensions or sample count"));
         }
+        if let Some(opacity) = separate
+            && (alpha || opacity.len() != data.len() / colors)
+        {
+            return Err(invalid("invalid separate alpha plane"));
+        }
         let mut hash = self.images.hasher();
         let space = self.image_space(colors, options, hash.as_mut())?;
         let key = hash.as_mut().map(|hash| {
+            // Distinguish separate alpha from interleaved and opaque payloads.
+            if separate.is_some() {
+                hash.update(b"PLANES");
+            }
             hash.update(&[format as u8, interpolate as u8, depth as u8])
                 .update(&width.to_le_bytes())
                 .update(&height.to_le_bytes())
-                .update(data)
-                .finalize()
+                .update(data);
+            if let Some(opacity) = separate {
+                hash.update(opacity);
+            }
+            hash.finalize()
         });
         if let Some(image) = self.images.lookup(key) {
             return Ok(image);
@@ -644,8 +733,10 @@ impl<W: Write> Document<W> {
             height,
             interpolate,
         };
-        let mask = if alpha {
-            let pdfa1 = !self.allows_transparency();
+        let pdfa1 = !self.allows_transparency();
+        let mask = if let Some(opacity) = separate {
+            plane.mask(&mut self.writer, opacity, depth.bytes(), pdfa1)?
+        } else if alpha {
             plane.mask(&mut self.writer, data, stride, pdfa1)?
         } else {
             None
@@ -718,6 +809,15 @@ impl<W: Write> Page<'_, W> {
     ) -> Result<ImageId> {
         self.doc
             .register_pixels_with_options(width, height, format, data, options)
+    }
+
+    /// Register borrowed planes during drawing. See [Document::register_pixel_planes].
+    pub fn register_pixel_planes(
+        &mut self,
+        planes: PixelPlanes<'_>,
+        options: ImageOptions,
+    ) -> Result<ImageId> {
+        self.doc.register_pixel_planes(planes, options)
     }
 
     /// Register 16-bit pixels during drawing. See [Document::register_pixels16_be].
@@ -1023,13 +1123,16 @@ impl<W: Write> Document<W> {
             };
             options.profile = Some(self.register_profile(&icc, Some(channels))?);
         }
-        let id = self.pixel_data(
-            image.width(),
-            image.height(),
-            format,
-            image.as_bytes(),
+        let id = self.register_pixel_planes(
+            PixelPlanes {
+                width: image.width(),
+                height: image.height(),
+                format,
+                depth,
+                colors: image.as_bytes(),
+                alpha: None,
+            },
             options,
-            depth,
         )?;
         Ok((id, image.width(), image.height()))
     }

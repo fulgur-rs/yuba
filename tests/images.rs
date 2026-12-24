@@ -1463,3 +1463,243 @@ fn unique_image_output_does_not_depend_on_cache_size() -> std::io::Result<()> {
     assert_eq!(full, render(Some(5))?);
     Ok(())
 }
+
+#[test]
+fn separate_planes_validate_before_registration() -> std::io::Result<()> {
+    use yuba::{PixelPlanes, SampleDepth};
+    let mut doc = Document::new(Vec::new())?;
+    let base = PixelPlanes {
+        width: 2,
+        height: 1,
+        format: PixelFormat::Cmyk,
+        depth: SampleDepth::Eight,
+        colors: &[1; 8],
+        alpha: Some(&[0, 128]),
+    };
+    let before = doc.stats().objects;
+    for bad in [
+        PixelPlanes {
+            alpha: Some(&[0]),
+            ..base
+        },
+        PixelPlanes {
+            alpha: Some(&[0; 3]),
+            ..base
+        },
+        PixelPlanes {
+            colors: &[1; 7],
+            ..base
+        },
+        PixelPlanes {
+            format: PixelFormat::Rgba,
+            ..base
+        },
+        PixelPlanes {
+            format: PixelFormat::GrayAlpha,
+            colors: &[1; 4],
+            ..base
+        },
+        PixelPlanes {
+            width: i32::MAX as u32,
+            height: i32::MAX as u32,
+            depth: SampleDepth::Sixteen,
+            ..base
+        },
+    ] {
+        assert!(doc.register_pixel_planes(bad, Default::default()).is_err());
+    }
+    assert_eq!(doc.stats().objects, before);
+    let mut old = Document::new_ascii(Vec::new(), (1, 4))?;
+    let wide = PixelPlanes {
+        depth: SampleDepth::Sixteen,
+        colors: &[1; 16],
+        alpha: Some(&[255, 255, 255, 254]),
+        ..base
+    };
+    let before = old.stats().objects;
+    assert!(old.register_pixel_planes(wide, Default::default()).is_err());
+    assert_eq!(old.stats().objects, before);
+    doc.register_pixel_planes(wide, Default::default())?;
+    doc.register_pixel_planes(
+        PixelPlanes {
+            alpha: Some(&[255; 4]),
+            ..wide
+        },
+        Default::default(),
+    )?;
+    let id = doc.register_pixel_planes(base, Default::default())?;
+    let opaque = doc.register_pixel_planes(
+        PixelPlanes {
+            alpha: None,
+            ..base
+        },
+        Default::default(),
+    )?;
+    assert_eq!(
+        opaque,
+        doc.register_pixels(2, 1, PixelFormat::Cmyk, base.colors)?
+    );
+    assert_ne!(id, opaque);
+    assert_ne!(
+        id,
+        doc.register_pixel_planes(
+            PixelPlanes {
+                alpha: Some(&[0, 129]),
+                ..base
+            },
+            Default::default()
+        )?
+    );
+    let mut page = doc.start_page(10., 10.)?;
+    assert_eq!(id, page.register_pixel_planes(base, Default::default())?);
+    page.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).matches("/SMask ").count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn separate_cmyk_planes_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{PixelPlanes, SampleDepth};
+    for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+        let sample = depth as usize / 8;
+        let mut colors = vec![0; 257 * 331 * 4 * sample];
+        let mut alpha = vec![0; 257 * 331 * sample];
+        let mut random = blake3::Hasher::new().finalize_xof();
+        random.fill(&mut colors);
+        random.fill(&mut alpha);
+        for ascii in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Vec::new(), (1, 5))?
+            } else {
+                Document::new(Vec::new())?
+            };
+            let planes = PixelPlanes {
+                width: 257,
+                height: 331,
+                format: PixelFormat::Cmyk,
+                depth,
+                colors: &colors,
+                alpha: Some(&alpha),
+            };
+            let profile = doc.register_icc_profile(yuba::SRGB)?;
+            let options = yuba::ImageOptions {
+                interpolate: true,
+                profile: None,
+            };
+            assert!(
+                doc.register_pixel_planes(
+                    planes,
+                    yuba::ImageOptions {
+                        profile: Some(profile),
+                        ..options
+                    }
+                )
+                .is_err()
+            );
+            let id = doc.register_pixel_planes(planes, options)?;
+            let mut page = doc.start_page(257., 331.)?;
+            page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
+            page.finish()?;
+            let bytes = doc.finish()?;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = flpdf::Pdf::open_with_options(
+                std::io::Cursor::new(bytes),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            let mut found = 0;
+            for (id, entry) in pdf.get_xref_table() {
+                if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                    continue;
+                }
+                let obj = pdf.get_object_handle(id);
+                if obj.type_name()? != "stream" {
+                    continue;
+                }
+                let dict = obj.try_get_stream_dict()?;
+                let mask = dict.try_get_key(b"/SMask")?;
+                if mask.is_null() {
+                    continue;
+                }
+                found += 1;
+                for (plane, space, expected) in [
+                    (&obj, b"DeviceCMYK".as_slice(), &colors),
+                    (&mask, b"DeviceGray".as_slice(), &alpha),
+                ] {
+                    let d = plane.try_get_stream_dict()?;
+                    assert_eq!(d.try_get_key(b"/ColorSpace")?.as_name().unwrap(), space);
+                    assert_eq!(
+                        d.try_get_key(b"/BitsPerComponent")?.try_get_int_value()?,
+                        depth as i64
+                    );
+                    assert_eq!(
+                        plane
+                            .get_stream_data(flpdf::DecodeLevel::Generalized)?
+                            .as_slice(),
+                        expected.as_slice()
+                    );
+                }
+            }
+            assert_eq!(found, 1);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn separate_alpha_blends_straight_colors() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{PixelPlanes, SampleDepth};
+    for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+        let sample = depth as usize / 8;
+        let colors = [255, 0, 0]
+            .repeat(3)
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, sample))
+            .collect::<Vec<_>>();
+        let alpha = [0, 128, 255]
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, sample))
+            .collect::<Vec<_>>();
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_pixel_planes(
+            PixelPlanes {
+                width: 3,
+                height: 1,
+                format: PixelFormat::Rgb,
+                depth,
+                colors: &colors,
+                alpha: Some(&alpha),
+            },
+            Default::default(),
+        )?;
+        let mut page = doc.start_page(90., 30.)?;
+        page.content()
+            .set_fill_rgb(0., 1., 0.)
+            .rect(0., 0., 90., 30.)
+            .fill_nonzero();
+        page.draw_image(id, PageBox::new(0., 0., 90., 30.))?;
+        page.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            90,
+            30,
+            &[
+                (15, 15, [0, 255, 0]),
+                (45, 15, [128, 127, 0]),
+                (75, 15, [255, 0, 0]),
+            ],
+            2,
+        )?;
+    }
+    Ok(())
+}

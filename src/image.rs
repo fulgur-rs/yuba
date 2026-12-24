@@ -16,7 +16,7 @@ pub enum PixelFormat {
 }
 
 /// Per-image interpretation of samples, without changing document defaults.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ImageOptions {
     /// Smooth the image and its soft mask when scaling. Ignored for PDF/A.
     pub interpolate: bool,
@@ -32,19 +32,31 @@ pub struct ImageId {
     pub(crate) reference: Ref,
 }
 
+// The last successfully validated encoded input. Retain neither the source
+// nor its raster. A change of decoder limits must re-run all admission checks.
+struct EncodedImage {
+    digest: blake3::Hash,
+    len: usize,
+    options: ImageOptions,
+    limits: crate::ImageLimits,
+    result: (ImageId, u32, u32),
+}
+
 pub(crate) struct Images {
     owner: u64,
     pub count: usize,
+    pub decode_cache_hits: u64,
     pub index: crate::cache::Index<blake3::Hash, Ref>,
-    last_png: Option<(blake3::Hash, ImageId)>,
+    last_encoded: Option<EncodedImage>,
 }
 impl Images {
     pub fn new(owner: u64) -> Self {
         Self {
             owner,
             count: 0,
+            decode_cache_hits: 0,
             index: Default::default(),
-            last_png: None,
+            last_encoded: None,
         }
     }
     fn hasher(&self) -> Option<blake3::Hasher> {
@@ -60,7 +72,7 @@ impl Images {
         if let Some(key) = key
             && self.index.insert(key, reference)
         {
-            self.last_png = None;
+            self.last_encoded = None;
         }
         self.count += 1;
         ImageId {
@@ -563,7 +575,7 @@ impl<W: Write> Document<W> {
     /// draw their original objects, but re-registering data creates a new one.
     pub fn clear_image_cache(&mut self) {
         self.images.index.clear();
-        self.images.last_png = None;
+        self.images.last_encoded = None;
     }
 
     /// Bound the number of image identities kept for deduplication.
@@ -573,7 +585,7 @@ impl<W: Write> Document<W> {
     /// Lowering the limit below the current entry count releases the table.
     pub fn set_image_cache_limit(&mut self, limit: Option<usize>) {
         if self.images.index.set_limit(limit) {
-            self.images.last_png = None;
+            self.images.last_encoded = None;
         }
     }
 
@@ -1088,28 +1100,59 @@ impl<W: Write> Document<W> {
         limits: crate::ImageLimits,
         mut options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
-        use ::image::ImageDecoder;
-        use std::borrow::Cow;
-        // Normalize before hashing direct JPEG and PNG payloads as well as decoded pixels.
+        use ::image::{ImageFormat, ImageReader};
         options.interpolate &= !self.archival;
-        use ::image::{DynamicImage, ImageFormat, ImageReader};
-        let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
-        let mut reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        let encoded = reader.format();
-        match encoded {
+        let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+        match reader.format() {
             Some(ImageFormat::Jpeg) => {
+                // Direct JPEG already hashes the original payload for its index.
                 if let Some(image) = self.register_direct_jpeg(data, limits.clone(), options)? {
                     return Ok(image);
                 }
             }
-            Some(ImageFormat::Png) => {
-                if let Some(registered) = self.direct_png(data, &limits, options)? {
-                    return Ok(registered);
-                }
-            }
-            Some(ImageFormat::Gif | ImageFormat::WebP) => {}
+            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
             _ => return Err(invalid("unsupported image format")),
         }
+        let mut digest = None;
+        if let Some(last) = &self.images.last_encoded
+            && last.len == data.len()
+            && last.limits == limits
+            && last.options == options
+            && *digest.get_or_insert_with(|| blake3::hash(data)) == last.digest
+        {
+            self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
+            return Ok(last.result);
+        }
+        let result = if reader.format() == Some(ImageFormat::Png)
+            && let Some(image) = self.direct_png(data, &limits, options)?
+        {
+            image
+        } else {
+            self.decode_image(data, reader, limits.clone(), options)?
+        };
+        if self.images.index.enabled() {
+            self.images.last_encoded = Some(EncodedImage {
+                digest: digest.unwrap_or_else(|| blake3::hash(data)),
+                len: data.len(),
+                options,
+                limits,
+                result,
+            });
+        }
+        Ok(result)
+    }
+
+    fn decode_image(
+        &mut self,
+        data: &[u8],
+        mut reader: ::image::ImageReader<std::io::Cursor<&[u8]>>,
+        limits: crate::ImageLimits,
+        mut options: ImageOptions,
+    ) -> Result<(ImageId, u32, u32)> {
+        use ::image::{DynamicImage, ImageDecoder, ImageFormat};
+        use std::borrow::Cow;
+        let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let encoded = reader.format();
         reader.limits(limits.clone());
         let mut decoder = reader.into_decoder().map_err(error)?;
         let mut budget = limits;

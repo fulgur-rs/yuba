@@ -1778,3 +1778,55 @@ fn pixel_identity_crosses_alpha_layouts_in_both_orders() -> std::io::Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn repeated_images_skip_decoding_with_matching_policy() -> Result<(), Box<dyn std::error::Error>> {
+    use image::ImageFormat::{Gif, Png, WebP};
+    for kind in [Gif, WebP, Png] {
+        let pixels = image::RgbaImage::from_pixel(8, 4, image::Rgba([32, 16, 8, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, kind)?;
+        let data = bytes.into_inner();
+        let mut doc = Document::new(Vec::new())?;
+        let register = |doc: &mut Document<Vec<u8>>| {
+            doc.register_sized_image(&data, Default::default(), Default::default())
+        };
+        let first = register(&mut doc)?;
+        assert_eq!(first, register(&mut doc)?);
+        assert_eq!(doc.stats().image_decode_cache_hits, 1, "{kind:?}");
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(7);
+        assert!(doc.register_image(&data, limits.clone()).is_err());
+        limits.max_image_width = None;
+        limits.max_alloc = Some(127);
+        assert!(doc.register_image(&data, limits).is_err());
+        // Length alone cannot identify the source.
+        let mut damaged = data.clone();
+        damaged[0] ^= 0xff;
+        assert!(doc.register_image(&damaged, Default::default()).is_err());
+        let profile = doc.register_icc_profile(yuba::SGRAY)?;
+        let mut options = yuba::ImageOptions {
+            profile: Some(profile),
+            interpolate: false,
+        };
+        assert!(
+            doc.register_image_with_options(&data, Default::default(), options)
+                .is_err()
+        );
+        options.profile = None;
+        options.interpolate = true;
+        let smooth = doc.register_image_with_options(&data, Default::default(), options)?;
+        assert_ne!(smooth, first.0);
+        assert_eq!(doc.stats().image_decode_cache_hits, 1);
+        doc.clear_image_cache();
+        doc.set_image_cache_limit(Some(1));
+        let fresh = register(&mut doc)?;
+        assert_ne!(fresh, first);
+        doc.register_pixels(1, 1, PixelFormat::Gray, &[9])?;
+        assert_ne!(fresh, register(&mut doc)?);
+        doc.set_image_cache_limit(Some(0));
+        assert_ne!(register(&mut doc)?, register(&mut doc)?);
+        assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    }
+    Ok(())
+}

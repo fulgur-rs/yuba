@@ -174,6 +174,8 @@ pub struct DocumentStats {
     pub images: usize,
     /// Image identities currently available for content deduplication.
     pub cached_images: usize,
+    /// Encoded image registrations that skipped decoding via the last-image cache.
+    pub image_decode_cache_hits: u64,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,
     /// Indexed gradient definitions, excluding patterns.
@@ -426,6 +428,7 @@ impl<W: Write> Document<W> {
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
             images: self.images.count,
             cached_images: self.images.index.len(),
+            image_decode_cache_hits: self.images.decode_cache_hits,
             image_index_bytes: self.images.index.bytes(),
             cached_gradients: self.gradients.len(),
             cached_gradient_patterns: self.gradient_patterns.len(),

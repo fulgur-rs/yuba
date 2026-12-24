@@ -1,13 +1,96 @@
 //! Color bitmap strikes. Emit image and CharProc at first use and keep only
 //! the metrics and references needed to finish each single-byte font.
 use super::*;
+use read_fonts::{
+    FontRead,
+    tables::{
+        bitmap::{BitmapContent, BitmapDataFormat, BitmapMetrics},
+        cbdt::Cbdt,
+        eblc::Eblc,
+    },
+};
+
 use ttf_parser::RasterImageFormat;
 
-pub(super) fn supported(face: &Face<'_>) -> bool {
+fn embedded_sizes<'a>(face: &Face<'a>) -> Option<Eblc<'a>> {
+    face.tables().ebdt?;
+    let bytes = face.raw_face().table(Tag::from_bytes(b"EBLC"))?;
+    let table = Eblc::read(bytes.into()).ok()?;
+    // Bound the 48-byte BitmapSize records before computing the array end
+    // on 32-bit targets.
+    (table.num_sizes() as usize <= bytes.get(8..)?.len() / 48).then_some(table)
+}
+
+pub(super) fn has_strikes(face: &Face<'_>) -> bool {
+    // Keep batched text for CJK fonts with only monochrome hinting strikes.
     face.tables().cbdt.is_some()
-        && face.tables().glyf.is_none()
-        && face.tables().cff.is_none()
-        && face.tables().cff2.is_none()
+        || embedded_sizes(face)
+            .is_some_and(|table| table.bitmap_sizes().iter().any(|s| s.bit_depth() == 32))
+}
+
+pub(super) fn color_strike<'a>(
+    face: &Face<'a>,
+    glyph: GlyphId,
+) -> Option<ttf_parser::RasterGlyphImage<'a>> {
+    if let Some(image) = face.tables().cbdt.and_then(|t| t.get(glyph, u16::MAX)) {
+        return Some(image);
+    }
+    // Select by format before resolution. Higher ppem monochrome strikes
+    // or sparse strikes missing this glyph must not hide a usable PNG.
+    let index = embedded_sizes(face)?;
+    // Embedded PNG glyphs use the CBDT image formats in the EBDT table.
+    let data = Cbdt::read(face.raw_face().table(Tag::from_bytes(b"EBDT"))?.into()).ok()?;
+    let gid = read_fonts::types::GlyphId::new(u32::from(glyph.0));
+    // Bound repeated scans of aliased subtable lists by the source size.
+    // Each index subtable record occupies eight bytes.
+    let mut records = index.offset_data().len() / 8;
+    let mut best = None;
+    let mut ppem = 0;
+    for size in index.bitmap_sizes() {
+        if size.bit_depth() != 32 || size.ppem_x() <= ppem {
+            continue;
+        }
+        let Some(remaining) = records.checked_sub(size.number_of_index_subtables() as usize) else {
+            continue;
+        };
+        records = remaining;
+        let Ok(location) = size.location(index.offset_data(), gid) else {
+            continue;
+        };
+        if !matches!(location.format, 17..=19) || location.is_empty() {
+            continue;
+        }
+        let Ok(image) = data.data(&location) else {
+            continue;
+        };
+        let BitmapContent::Data(BitmapDataFormat::Png, bytes) = image.content else {
+            continue;
+        };
+        let (x, y, width, height) = match image.metrics {
+            BitmapMetrics::Small(m) => (m.bearing_x.get(), m.bearing_y.get(), m.width, m.height),
+            BitmapMetrics::Big(m) => (
+                m.hori_bearing_x.get(),
+                m.hori_bearing_y.get(),
+                m.width,
+                m.height,
+            ),
+        };
+        ppem = size.ppem_x();
+        best = Some(ttf_parser::RasterGlyphImage {
+            x: i16::from(x),
+            y: i16::from(y) - i16::from(height),
+            width: u16::from(width),
+            height: u16::from(height),
+            pixels_per_em: u16::from(ppem),
+            format: RasterImageFormat::PNG,
+            data: bytes,
+        });
+    }
+    best
+}
+
+pub(super) fn has_outlines(face: &Face<'_>) -> bool {
+    face.tables().glyf.is_some() || face.tables().cff.is_some() || face.tables().cff2.is_some()
 }
 
 pub(super) struct Bank {
@@ -62,14 +145,14 @@ fn straight_rgba(bgra: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl<W: Write> Document<W> {
-    /// Configure decoder limits for subsequent bitmap glyphs (CBDT and sbix).
+    /// Configure decoder limits for subsequent bitmap glyphs (CBDT, EBDT and sbix).
     /// Cached glyphs are not decoded again. Image dimensions are strict,
     /// while decoder allocation limits are best effort.
     pub fn set_glyph_image_limits(&mut self, limits: crate::ImageLimits) {
         self.glyph_image_limits = limits;
     }
 
-    pub(super) fn cbdt_image(
+    pub(super) fn bitmap_strike_image(
         &mut self,
         raster: ttf_parser::RasterGlyphImage<'_>,
         units: f32,
@@ -170,9 +253,9 @@ impl<W: Write> Document<W> {
             .sbix
             .and_then(|table| table.best_strike(u16::MAX))
             .and_then(|strike| strike.get(glyph))
-            .or_else(|| tables.cbdt?.get(glyph, u16::MAX));
+            .or_else(|| color_strike(&face, glyph));
         let image = if let Some(raster) = raster {
-            let (key, [x, y, w, h]) = self.cbdt_image(raster, 1000.)?;
+            let (key, [x, y, w, h]) = self.bitmap_strike_image(raster, 1000.)?;
             bounds = [x, y, x + w, y + h];
             content
                 .transform([w, 0., 0., h, x, y])

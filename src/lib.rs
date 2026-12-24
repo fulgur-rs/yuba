@@ -339,9 +339,13 @@ impl<W: Write> Document<W> {
         self.open = true;
         Ok(Page::new(self, settings))
     }
-    /// Compress newly generated page contents.
+    /// Compress newly generated page contents. Disabling compression
+    /// releases the reusable compressor for small content streams.
     pub fn compress_content(&mut self, enabled: bool) {
         self.compress = enabled;
+        if !enabled {
+            self.writer.release_encoder();
+        }
     }
     /// Compress embedded outline font programs and their ToUnicode maps.
     ///

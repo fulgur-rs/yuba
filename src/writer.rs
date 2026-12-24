@@ -62,6 +62,7 @@ pub(crate) struct Writer<W> {
     count: usize,
     failed: bool,
     content_hash: Option<Box<blake3::Hasher>>,
+    encoder: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
 }
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
@@ -83,8 +84,23 @@ impl<W: Write> Writer<W> {
             count: 0,
             failed: false,
             content_hash: None,
+            encoder: None,
         })
     }
+    // Reset the dictionary for every PDF stream. Keep only the compressor
+    // workspace, never a completed stream or its output allocation.
+    pub(crate) fn compress_small(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let encoder = self.encoder.get_or_insert_with(|| {
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast())
+        });
+        encoder.write_all(input)?;
+        encoder.reset(Vec::new())
+    }
+
+    pub(crate) fn release_encoder(&mut self) {
+        self.encoder = None;
+    }
+
     // Inspect operators before compression discards their typed limits.
     pub fn finish_content(&mut self, content: pdf_writer::Content) -> Result<Vec<u8>> {
         let buf = content.finish();
@@ -456,5 +472,33 @@ fn reserved_stream_rejects_duplicate_and_unknown_references() -> Result<()> {
         assert!(w.stream_at(id, |_| panic!(), |_| Ok(())).is_err());
         assert!(w.drain().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn compression_scratch_is_lazy_and_streams_are_independent() -> Result<()> {
+    use std::io::Read;
+    let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+    assert!(w.encoder.is_none());
+    let mut noise = vec![0; BATCH_BYTES - 1];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    for data in [
+        b"first".as_slice(),
+        &[42u8; BATCH_BYTES - 1],
+        b"",
+        &noise,
+        b"last",
+    ] {
+        let compressed = w.compress_small(data)?;
+        let mut fresh = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        fresh.write_all(data)?;
+        assert_eq!(compressed, fresh.finish()?);
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed.as_slice()).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, data);
+        assert_eq!(w.encoder.as_ref().unwrap().get_ref().capacity(), 0);
+    }
+    w.release_encoder();
+    assert!(w.encoder.is_none());
     Ok(())
 }

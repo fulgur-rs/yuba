@@ -1008,7 +1008,12 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut parsed)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     assert!(!parsed.any_warnings());
     Ok(())
 }
@@ -1466,7 +1471,12 @@ fn ua_artifacts_surround_tagged_content() -> Result<(), Box<dyn std::error::Erro
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 1);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut parsed)
+            .get_all_pages()?
+            .len(),
+        1
+    );
     assert!(!parsed.any_warnings());
     Ok(())
 }

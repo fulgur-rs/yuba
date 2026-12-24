@@ -99,12 +99,11 @@ fn check_profiles(
         .try_get_key(b"/OutputIntents")?
         .try_get_array_item(0)?
         .try_get_key(b"/DestOutputProfile")?;
-    let pages = flpdf::pages::page_refs(&mut pdf)?;
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
     assert_eq!(pages.len(), count);
     let mut refs = vec![None; defaults.len()];
     for page in pages {
-        let spaces = pdf
-            .get_object_handle(page)
+        let spaces = page
             .try_get_key(b"/Resources")?
             .try_get_key(b"/ColorSpace")?;
         for (index, &(key, channels, original)) in defaults.iter().enumerate() {

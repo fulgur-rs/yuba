@@ -254,7 +254,12 @@ fn close_nested_drawing_as_a_tile_after_flush() -> Result<(), Box<dyn std::error
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        1
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }

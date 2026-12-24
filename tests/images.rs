@@ -1305,9 +1305,8 @@ fn gif_profile_survives_palette_expansion() -> Result<(), Box<dyn std::error::Er
             ..Default::default()
         },
     )?;
-    let page = flpdf::pages::page_refs(&mut pdf)?[0];
-    let images = pdf
-        .get_object_handle(page)
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
+    let images = pages[0]
         .try_get_key(b"/Resources")?
         .try_get_key(b"/XObject")?
         .try_get_dict_as_map()?;

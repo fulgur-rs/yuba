@@ -123,7 +123,12 @@ fn append_out_of_order_shares_resources_and_omits_interactive_data() -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut strict)?.len(), 3);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut strict)
+            .get_all_pages()?
+            .len(),
+        3
+    );
     assert!(!strict.any_warnings());
     Ok(())
 }
@@ -287,7 +292,12 @@ fn check_japanese(file: bool) -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut strict)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut strict)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     assert!(!strict.any_warnings());
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("roundtrip-{file}-{}.pdf", std::process::id()));
@@ -391,8 +401,7 @@ fn page_settings_match_imported_forms_and_can_be_reused() -> Test {
             ..Default::default()
         },
     )?;
-    for id in flpdf::pages::page_refs(&mut pdf)? {
-        let page = pdf.get_object_handle(id);
+    for page in flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()? {
         assert_eq!(
             page.try_get_key(b"/UserUnit")?.try_get_numeric_value()?,
             2.5
@@ -835,7 +844,12 @@ fn flpdf_file_source_preserves_artwork_and_reuses_resources() -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 3);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        3
+    );
     pdf.get_all_objects()?;
     assert!(!pdf.any_warnings());
     Ok(())

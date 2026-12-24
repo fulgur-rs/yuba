@@ -237,6 +237,8 @@ pub struct Document<W: Write> {
     transparency_checks: validation::TransparencyChecks,
     ua_checks: Option<Box<validation::UaChecks>>,
     fonts: Vec<font::Font>,
+    #[cfg(feature = "text")]
+    plans: text::Plans,
     retired_fonts: usize,
     font_issues: Option<Box<validation::FontIssues>>,
     font_index: Option<Box<font::Index>>,
@@ -309,6 +311,8 @@ impl<W: Write> Document<W> {
             transparency_checks: Default::default(),
             ua_checks: None,
             fonts: Vec::new(),
+            #[cfg(feature = "text")]
+            plans: Default::default(),
             retired_fonts: 0,
             font_issues: None,
             font_index: None,

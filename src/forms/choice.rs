@@ -262,6 +262,7 @@ impl<W: Write> Document<W> {
                 FieldFont::Embedded(id) => {
                     if !line.is_empty() {
                         crate::text::ShapedRun::new(
+                            &self.plans,
                             &self.fonts[id.slot],
                             size,
                             line,

@@ -11,13 +11,14 @@ publish = ["crates-io"]
 
 [features]
 default = ["text"]
-text = ["dep:rustybuzz"]
+text = ["dep:rustybuzz", "dep:self_cell"]
 svg = ["dep:usvg", "dep:resvg", "dep:svgtypes"]
 pdf = ["dep:brotli-decompressor", "dep:lopdf", "dep:weezl"]
 flpdf = ["pdf", "dep:flpdf"]
 verapdf = ["dep:roxmltree", "dep:tempfile"]
 
 [dependencies]
+self_cell = { version = "1", optional = true }
 hashbrown = { version = "0.17", default-features = false }
 iri-string = { version = "0.7", default-features = false }
 svgtypes = { version = "0.16.1", optional = true }

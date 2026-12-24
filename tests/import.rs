@@ -204,6 +204,174 @@ fn indirect_filter_arrays_and_parameters_survive_ascii() -> Test {
 }
 
 #[test]
+fn page_tree_budgets_count_real_nodes_and_preserve_sibling_order() -> Test {
+    use yuba::import::PageTreeLimits;
+    let mut input = source();
+    let root = input.catalog()?.get(b"Pages")?.as_reference()?;
+    let mut pages = input.get_pages().into_values();
+    let first = pages.next().unwrap();
+    let second = pages.next().unwrap();
+    let kids = input.add_object(Object::Array(vec![first.into()]));
+    let branch = input.add_object(dictionary! {
+        "Type"=>"Pages", "Parent"=>root, "Kids"=>kids, "Count"=>1
+    });
+    input.get_dictionary_mut(first)?.set("Parent", branch);
+    let tree = input.get_dictionary_mut(root)?;
+    tree.set("Kids", vec![Object::Reference(branch), second.into()]);
+    tree.set("Count", 1_000_000);
+    let doc = Document::new(Vec::new())?;
+    let start = doc.stats();
+    let check =
+        |result: std::io::Result<yuba::import::Source<'_>>, expected: Option<&str>| -> Test {
+            if let Some(reason) = expected {
+                let err = result.err().expect("expected tree limit");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains(reason), "{err}");
+            } else {
+                let mut src = result?;
+                assert_eq!(src.page_count(), 2);
+                assert_eq!(src.page_settings(0)?.rotation(), 90);
+                assert_eq!(src.page_settings(1)?.rotation(), 0);
+            }
+            Ok(())
+        };
+    #[cfg(feature = "flpdf")]
+    let mut bytes = Vec::new();
+    #[cfg(feature = "flpdf")]
+    input.save_to(&mut bytes)?;
+    for (nodes, depth, expected) in [
+        (None, None, None),
+        (Some(4), Some(3), None),
+        (Some(3), None, Some("node budget")),
+        (Some(0), None, Some("node budget")),
+        (None, Some(2), Some("depth budget")),
+        (None, Some(0), Some("depth budget")),
+    ] {
+        let tree = PageTreeLimits {
+            max_nodes: nodes,
+            max_depth: depth,
+        };
+        let limits = Limits {
+            max_objects: Some(0),
+            ..Default::default()
+        };
+        check(
+            doc.pdf_source_with_tree_limits(&input, limits, tree),
+            expected,
+        )?;
+        #[cfg(feature = "flpdf")]
+        check(
+            doc.open_pdf_source_with_tree_limits(Cursor::new(bytes.clone()), limits, tree),
+            expected,
+        )?;
+    }
+    assert_eq!(doc.stats(), start);
+    Ok(())
+}
+
+#[test]
+fn page_tree_accounts_for_siblings_before_resolving_children() -> Test {
+    use yuba::import::PageTreeLimits;
+    let mut input = source();
+    let root = input.catalog()?.get(b"Pages")?.as_reference()?;
+    let invalid = input.add_object(Object::Integer(42));
+    input
+        .get_dictionary_mut(root)?
+        .set("Kids", vec![Object::Reference(invalid); 1024]);
+    let tree = PageTreeLimits {
+        max_nodes: Some(1024),
+        max_depth: None,
+    };
+    let doc = Document::new(Vec::new())?;
+    let check = |result: std::io::Result<yuba::import::Source<'_>>| {
+        let error = result.err().expect("expected node budget error");
+        assert!(error.to_string().contains("node budget"), "{error}");
+    };
+    check(doc.pdf_source_with_tree_limits(&input, Limits::default(), tree));
+    #[cfg(feature = "flpdf")]
+    {
+        let mut bytes = Vec::new();
+        input.save_to(&mut bytes)?;
+        check(doc.open_pdf_source_with_tree_limits(Cursor::new(bytes), Limits::default(), tree));
+    }
+    Ok(())
+}
+
+#[test]
+fn page_tree_deep_chain_has_no_implicit_traversal_limit() -> Test {
+    use yuba::import::PageTreeLimits;
+    let mut input = source();
+    let mut parent = input.catalog()?.get(b"Pages")?.as_reference()?;
+    let first = input.page_iter().next().unwrap();
+    input.get_dictionary_mut(parent)?.set("Count", 1);
+    for _ in 0..1024 {
+        let child = input.add_object(dictionary! {"Type"=>"Pages","Parent"=>parent,"Count"=>1});
+        input
+            .get_dictionary_mut(parent)?
+            .set("Kids", vec![Object::Reference(child)]);
+        parent = child;
+    }
+    input
+        .get_dictionary_mut(parent)?
+        .set("Kids", vec![Object::Reference(first)]);
+    input.get_dictionary_mut(first)?.set("Parent", parent);
+    let doc = Document::new(Vec::new())?;
+    let shallow = PageTreeLimits {
+        max_nodes: None,
+        max_depth: Some(1025),
+    };
+    assert!(
+        doc.pdf_source_with_tree_limits(&input, Limits::default(), shallow)
+            .is_err()
+    );
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    assert_eq!(src.page_count(), 1);
+    assert_eq!(src.page_settings(0)?.rotation(), 90);
+    #[cfg(feature = "flpdf")]
+    {
+        let mut bytes = Vec::new();
+        input.save_to(&mut bytes)?;
+        assert!(
+            doc.open_pdf_source_with_tree_limits(
+                Cursor::new(bytes.clone()),
+                Limits::default(),
+                shallow
+            )
+            .is_err()
+        );
+        let mut src = doc.open_pdf_source(Cursor::new(bytes), Limits::default())?;
+        assert_eq!(src.page_count(), 1);
+        assert_eq!(src.page_settings(0)?.rotation(), 90);
+    }
+    Ok(())
+}
+
+#[test]
+fn page_tree_rejects_repeated_nodes_and_cycles() -> Test {
+    for cyclic in [false, true] {
+        let mut input = source();
+        let root = input.catalog()?.get(b"Pages")?.as_reference()?;
+        let first = input.page_iter().next().unwrap();
+        let next = if cyclic { root } else { first };
+        input
+            .get_dictionary_mut(root)?
+            .set("Kids", vec![Object::Reference(first), next.into()]);
+        let doc = Document::new(Vec::new())?;
+        assert!(doc.pdf_source(&input, Limits::default()).is_err());
+        #[cfg(feature = "flpdf")]
+        {
+            let mut bytes = Vec::new();
+            input.save_to(&mut bytes)?;
+            assert!(
+                doc.open_pdf_source(Cursor::new(bytes), Limits::default())
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_page_tree_does_not_shift_requested_indices() -> Test {
     let mut input = source();
     let root = input.catalog()?.get(b"Pages")?.as_reference()?;

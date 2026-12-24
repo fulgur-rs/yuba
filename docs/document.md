@@ -81,6 +81,12 @@ Once imported, the form remains usable after you release the source PDF.
 
 ### Input handling and limits
 
+To limit page indexing, pass `import::PageTreeLimits` as the third argument to `doc.pdf_source_with_tree_limits` or `doc.open_pdf_source_with_tree_limits`.
+For example, `PageTreeLimits { max_nodes: Some(20_000), max_depth: Some(32) }` allows up to 20,000 page and branch objects in total and 32 levels.
+The root counts as one node at level one. Both limits default to unlimited.
+Yuba checks each child array against the remaining budget before following its entries and ignores the declared page count for allocation.
+The parser can still allocate its own cross-reference table, child arrays and object cache.
+
 Yuba copies large image and content streams to the output in chunks, including when adding an ASCII85 filter.
 With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.

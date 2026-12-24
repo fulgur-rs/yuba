@@ -279,3 +279,48 @@ fn mixed_numbers_and_marked_content_do_not_confuse_geometry() -> Result<()> {
     assert_eq!(media(doc.finish()?), [10.25, -2.5, 22.25, 18.25]);
     Ok(())
 }
+
+#[test]
+fn transformed_rectangle_and_closed_curves_allow_for_miters() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .save_state()
+        .transform([1., 0., 3., 1., 0., 0.])
+        .rect(0., 0., 10., 10.)
+        .restore_state()
+        .set_line_width(2.)
+        .stroke();
+    page.finish()?;
+    let bounds = media(doc.finish()?);
+    assert!(bounds[0] <= -6.16 && bounds[2] >= 46.16);
+    for explicit in [true, false] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        let path = page
+            .content()
+            .set_line_width(2.)
+            .move_to(0., 0.)
+            .cubic_to(3., 0., 10., 1., 10., 3.);
+        if explicit {
+            path.close_path().stroke();
+        } else {
+            path.close_and_stroke();
+        }
+        page.finish()?;
+        assert!(media(doc.finish()?)[0] < -1.);
+    }
+    Ok(())
+}
+
+#[test]
+fn inherited_text_scale_and_rise_survive_flush() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content().set_horizontal_scaling(200.).set_rise(10.);
+    page.flush_content()?;
+    page.draw_standard_text(yuba::StandardFont::Helvetica, 10., [30., 20.], "A")?;
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [10., 20., 80., 45.]);
+    Ok(())
+}

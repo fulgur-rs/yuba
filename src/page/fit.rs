@@ -8,13 +8,17 @@ use std::collections::{BTreeMap, VecDeque};
 fn union(dst: &mut Option<Rect>, r: Rect) {
     *dst = Some(match *dst {
         None => r,
-        Some(d) => Rect::new(
-            d.x1.min(r.x1),
-            d.y1.min(r.y1),
-            d.x2.max(r.x2),
-            d.y2.max(r.y2),
-        ),
+        Some(d) => enclosing(d, r),
     });
+}
+
+fn enclosing(d: Rect, r: Rect) -> Rect {
+    Rect::new(
+        d.x1.min(r.x1),
+        d.y1.min(r.y1),
+        d.x2.max(r.x2),
+        d.y2.max(r.y2),
+    )
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {
@@ -55,6 +59,8 @@ struct State {
     miter: f32,
     join_miter: bool,
     square: bool,
+    horizontal_scale: f32,
+    rise: f32,
 }
 impl Default for State {
     fn default() -> Self {
@@ -65,6 +71,8 @@ impl Default for State {
             miter: 10.,
             join_miter: true,
             square: false,
+            horizontal_scale: 1.,
+            rise: 0.,
         }
     }
 }
@@ -101,6 +109,14 @@ impl State {
     }
 }
 
+// The scanner sees inherited text state only after shaping. Keep the
+// range of local x offsets to bound the displacement caused by Tz.
+struct TextBounds {
+    rect: Rect,
+    left: f32,
+    right: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct Fit {
     state: State,
@@ -108,25 +124,32 @@ pub(crate) struct Fit {
     path: Option<Rect>,
     segments: u8,
     non_rect: bool,
+    rectangle_ctm: Option<Transform>,
     clipping: bool,
     bounds: Option<Rect>,
     forms: BTreeMap<Ref, Rect>,
     // One aggregate per BT in the current chunk. When a text object
     // straddles a flush, start the next chunk with its continuation.
-    text: VecDeque<Option<Rect>>,
+    text: VecDeque<Option<TextBounds>>,
     inside_text: bool,
 }
 impl Fit {
     pub(crate) fn begin_text(&mut self) {
         self.text.push_back(None);
     }
-    pub(crate) fn glyph(&mut self, rect: Rect) -> Result<()> {
+    pub(crate) fn glyph(&mut self, rect: Rect, left: f32, right: f32) -> Result<()> {
         PageSettings::new(rect).validate()?;
         let current = self
             .text
             .back_mut()
             .ok_or_else(|| invalid("missing text bounds"))?;
-        union(current, rect);
+        if let Some(run) = current {
+            run.rect = enclosing(run.rect, rect);
+            run.left = run.left.min(left);
+            run.right = run.right.max(right);
+        } else {
+            *current = Some(TextBounds { rect, left, right });
+        }
         Ok(())
     }
     pub(crate) fn form(&mut self, id: Ref, bounds: Rect) -> Result<()> {
@@ -152,7 +175,11 @@ impl Fit {
             && op != b"n"
         {
             if !matches!(op, b"f" | b"f*" | b"F") {
-                r = self.state.stroke(r, self.segments > 1, !self.non_rect)?;
+                let closed = matches!(op, b"s" | b"b" | b"b*");
+                let rectangles = !self.non_rect && self.rectangle_ctm == Some(self.state.ctm);
+                r = self
+                    .state
+                    .stroke(r, self.segments > 1 || closed, rectangles)?;
             }
             self.paint(r);
         }
@@ -163,6 +190,7 @@ impl Fit {
         self.clipping = false;
         self.segments = 0;
         self.non_rect = false;
+        self.rectangle_ctm = None;
         Ok(())
     }
     fn text_bounds(&mut self) -> Result<()> {
@@ -171,7 +199,16 @@ impl Fit {
             .pop_front()
             .ok_or_else(|| invalid("use the text API on automatically sized pages"))?
         {
-            self.paint(mapped(self.state.ctm, r)?);
+            let delta = self.state.horizontal_scale - 1.;
+            let a = delta * r.left;
+            let b = delta * r.right;
+            let rect = Rect::new(
+                r.rect.x1 + a.min(b),
+                r.rect.y1 + self.state.rise,
+                r.rect.x2 + a.max(b),
+                r.rect.y2 + self.state.rise,
+            );
+            self.paint(mapped(self.state.ctm, rect)?);
         }
         Ok(())
     }
@@ -239,7 +276,7 @@ impl Fit {
                 b"cm" | b"c" => 6,
                 b"re" | b"v" | b"y" => 4,
                 b"l" | b"m" => 2,
-                b"w" | b"M" | b"J" | b"j" => 1,
+                b"w" | b"M" | b"J" | b"j" | b"Tz" | b"Ts" => 1,
                 _ => n,
             };
             if n != count {
@@ -256,11 +293,17 @@ impl Fit {
                         .ok_or_else(|| invalid("unbalanced graphics state"))?
                 }
                 b"cm" => self.state.ctm = t.pre_concat(Transform::from_row(a, b, c, d, e, f)),
+                b"Tz" => self.state.horizontal_scale = a / 100.,
+                b"Ts" => self.state.rise = a,
                 b"w" => self.state.width = a.abs(),
                 b"M" => self.state.miter = a,
                 b"J" => self.state.square = a == 2.,
                 b"j" => self.state.join_miter = a == 0.,
+                b"h" => self.segments = self.segments.saturating_add(1),
                 b"re" => {
+                    if *self.rectangle_ctm.get_or_insert(t) != t {
+                        self.non_rect = true;
+                    }
                     union(&mut self.path, mapped(t, Rect::new(a, b, a + c, b + d))?);
                     self.segments = 2;
                 }

@@ -159,6 +159,9 @@ pub struct DocumentStats {
     pub bytes_written: u64,
     pub pending_bytes: usize,
     pub index_bytes: usize,
+    /// Form XObjects in unresolved form-to-form chains, including their
+    /// reserved targets. A page pointing at a future form adds no entries.
+    pub pending_form_nodes: usize,
     /// Active embedded fonts, including faces not yet used.
     /// Excludes fonts released by [Document::finish_fonts].
     pub fonts: usize,
@@ -230,6 +233,7 @@ pub struct Document<W: Write> {
     outline: outline::Outline,
     tags: Option<Box<tagging::Structure>>,
     tree: Vec<page::Node>,
+    form_dependencies: page::FormDependencies,
     open: bool,
     pages: u32,
     compress: bool,
@@ -305,6 +309,7 @@ impl<W: Write> Document<W> {
             outline: Default::default(),
             tags: None,
             tree: Vec::new(),
+            form_dependencies: Default::default(),
             open: false,
             pages: 0,
             compress: false,
@@ -388,7 +393,9 @@ impl<W: Write> Document<W> {
     }
     /// Append exactly one indirect object under the reserved reference.
     pub fn object(&mut self, id: Ref, write: impl FnOnce(&mut pdf_writer::Chunk)) -> Result<()> {
-        self.writer.object(id, write)
+        self.writer.object(id, write)?;
+        self.form_dependencies.resolved(id);
+        Ok(())
     }
     /// Flush pending objects and the caller's writer without closing the PDF.
     pub fn flush(&mut self) -> Result<()> {
@@ -421,6 +428,7 @@ impl<W: Write> Document<W> {
             bytes_written: self.writer.position(),
             pending_bytes: self.pending_bytes(),
             index_bytes: self.index_bytes(),
+            pending_form_nodes: self.form_dependencies.len(),
             fonts: self.fonts.len(),
             font_index_bytes: self.font_index.as_deref().map_or(0, font::Index::bytes),
             standard_fonts: self.standard_fonts.len(),
@@ -482,6 +490,7 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
+        self.form_dependencies.finish()?;
         drop(self.font_index.take());
         for font in self.fonts {
             font.embed(&mut self.writer, self.compress_fonts)?;

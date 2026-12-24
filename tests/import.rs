@@ -676,6 +676,36 @@ fn check_underlay(file: bool) -> Test {
 
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
+fn imported_leaf_completes_a_forward_form_dependency() -> Test {
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let leaf = doc.reserve_form()?;
+    let parent = doc.reserve_form()?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_deferred_form("Parent", &parent)?;
+    page.finish()?;
+    let mut form = doc.start_page(100., 100.)?;
+    form.draw_deferred_form("Child", &leaf)?;
+    form.finish_deferred_form(parent)?;
+    assert_eq!(doc.stats().pending_form_nodes, 2);
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    doc.finish_imported_form(&mut src, 0, leaf)?;
+    assert_eq!(doc.stats().pending_form_nodes, 0);
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (20, 30, [255, 0, 0]),
+            (20, 85, [0, 0, 255]),
+            (70, 50, [255; 3]),
+        ],
+        1,
+    )
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
 fn finish_reserved_form_from_import_without_an_extra_wrapper() -> Test {
     let input = source();
     let mut doc = Document::new(Vec::new())?;

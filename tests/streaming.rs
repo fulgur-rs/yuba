@@ -6,7 +6,7 @@ use std::{
 };
 use yuba::Document;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Pipe {
     data: Rc<RefCell<Vec<u8>>>,
     interrupted: bool,
@@ -658,5 +658,74 @@ fn xref_stream_on_a_pipe() -> Result<(), Box<dyn std::error::Error>> {
             assert!(!pdf.any_warnings());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn cyclic_form_definitions_do_not_publish_an_index() -> io::Result<()> {
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let mut pipe = Pipe::default();
+        let mut doc = Document::new(&mut pipe)?;
+        let forms = [doc.reserve()?, doc.reserve()?, doc.reserve()?];
+        let mut page = doc.start_page(50., 50.)?;
+        page.draw_form("A", forms[0])?;
+        page.finish()?;
+        for i in order {
+            let mut form = doc.start_page(50., 50.)?;
+            form.draw_form("Next", forms[(i + 1) % forms.len()])?;
+            form.finish_as_form(forms[i])?;
+        }
+        let error = doc.finish().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("cyclic form"));
+        let bytes = pipe.data.borrow();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("endstream"));
+        assert!(!pdf.contains("startxref"));
+    }
+    Ok(())
+}
+
+#[test]
+fn caller_written_form_completes_a_forward_dependency() -> io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let leaf = doc.reserve()?;
+    let parent = doc.reserve_form()?;
+    let mut page = doc.start_page(20., 20.)?;
+    page.draw_deferred_form("Parent", &parent)?;
+    page.finish()?;
+    let mut form = doc.start_page(20., 20.)?;
+    form.draw_form("Child", leaf)?;
+    form.finish_deferred_form(parent)?;
+    assert_eq!(doc.stats().pending_form_nodes, 2);
+    doc.object(leaf, |chunk| {
+        chunk
+            .form_xobject(leaf, b"0 0 5 5 re f")
+            .bbox(yuba::PageBox::new(0., 0., 20., 20.));
+    })?;
+    assert_eq!(doc.stats().pending_form_nodes, 0);
+    strict(doc.finish()?).unwrap();
+    Ok(())
+}
+
+#[test]
+fn deferred_form_chain_accepts_shared_dependencies_and_aliases() -> io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let child = doc.reserve_form()?;
+    let parent = doc.reserve_form()?;
+    let mut page = doc.start_page(20., 20.)?;
+    page.draw_deferred_form("Parent", &parent)?;
+    page.finish()?;
+    assert_eq!(doc.stats().pending_form_nodes, 0);
+    let mut form = doc.start_page(20., 20.)?;
+    form.draw_deferred_form("A", &child)?;
+    form.draw_deferred_form("Alias", &child)?;
+    form.finish_deferred_form(parent)?;
+    assert_eq!(doc.stats().pending_form_nodes, 2);
+    let mut form = doc.start_page(20., 20.)?;
+    form.content().rect(0., 0., 1., 1.).stroke();
+    form.finish_deferred_form(child)?;
+    assert_eq!(doc.stats().pending_form_nodes, 0);
+    strict(doc.finish()?).unwrap();
     Ok(())
 }

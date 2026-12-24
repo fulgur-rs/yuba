@@ -631,6 +631,9 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
+        if start == 0 {
+            self.glyph_adjustments = Vec::new();
+        }
         if start == self.fonts.len() {
             return Ok(());
         }
@@ -1040,6 +1043,9 @@ impl<W: Write> Page<'_, W> {
         let mut in_cluster = false;
         let mut cluster = Cluster::default();
         let mut pending = GlyphString::new(size, vertical);
+        // Keep the scratch local while drawing. On failure, discard it
+        // together with any unflushed positioning adjustments.
+        pending.adjustments = std::mem::take(&mut self.doc.glyph_adjustments);
         while let Some((key, g)) = first.take().or_else(|| glyphs.next()) {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
             let text = if let Some(rest) = &mut replacement {
@@ -1255,6 +1261,8 @@ impl<W: Write> Page<'_, W> {
             in_cluster = continues;
         }
         pending.flush(&mut self.drawing.content);
+        debug_assert!(pending.adjustments.is_empty());
+        self.doc.glyph_adjustments = pending.adjustments;
         if in_text {
             self.drawing.content.end_text();
         }
@@ -1615,6 +1623,84 @@ mod string_tests {
         assert!(s.contains(" 100 (AB)] TJ"), "{s}");
         assert_eq!(s.matches(" Tm").count(), 2, "{s}");
         assert_eq!(s.matches("0 -10 Td").count(), 2, "{s}");
+    }
+
+    #[test]
+    #[ignore = "requires Noto Sans CJK JP"]
+    fn tj_scratch_is_empty_between_runs_and_released_with_fonts() -> Result<()> {
+        let data = std::fs::read(
+            std::env::var_os("YUBA_TEST_FONT")
+                .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )?;
+        let gid = Face::parse(&data, 0).unwrap().glyph_index('日').unwrap().0;
+        let mut doc = Document::new(std::io::sink())?;
+        let font = doc.register_font(Arc::new(data), 0, &[])?;
+        let mut scratch = None;
+        for step in [10., 9., 10., 9.] {
+            let mut page = doc.start_page(200., 100.)?;
+            page.draw_glyphs_iter(
+                font,
+                10.,
+                (0..16).map(|i| Glyph {
+                    id: gid,
+                    x: i as f32 * step,
+                    y: 60.,
+                    text: "日",
+                }),
+            )?;
+            page.finish()?;
+            assert!(doc.glyph_adjustments.is_empty());
+            if step == 9. {
+                assert!(doc.glyph_adjustments.capacity() >= 15);
+                let ptr = doc.glyph_adjustments.as_ptr();
+                assert_eq!(*scratch.get_or_insert(ptr), ptr);
+            } else if scratch.is_none() {
+                assert_eq!(doc.glyph_adjustments.capacity(), 0);
+            }
+        }
+        doc.finish_fonts()?;
+        assert_eq!(doc.glyph_adjustments.capacity(), 0);
+        doc.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn positioned_cids_fill_every_gap_then_reset_at_the_string_boundary() {
+        for vertical in [false, true] {
+            let mut content = pdf_writer::Content::new();
+            let mut string = GlyphString::new(10., vertical);
+            // One adjustment before every CID except the first. The next
+            // string uses natural advances and must not inherit any gaps.
+            for i in 0..131 {
+                let position = i.min(127) as f32 * 9. + (i - 127).max(0) as f32 * 10.;
+                if vertical {
+                    string.push_vertical(&mut content, 32., -position, *b"AB", Some(-10.));
+                } else {
+                    let g = Glyph {
+                        id: 1,
+                        x: position,
+                        y: 32.,
+                        text: "a",
+                    };
+                    string.push(&mut content, g, *b"AB", Some(10.));
+                }
+            }
+            string.flush(&mut content);
+            let buf = content.finish();
+            let text = std::str::from_utf8(&buf).unwrap();
+            assert_eq!(text.matches("AB").count(), 131);
+            assert_eq!(text.matches(" TJ").count(), 1);
+            assert_eq!(
+                text.matches(if vertical { "-100 (AB)" } else { "100 (AB)" })
+                    .count(),
+                127
+            );
+            assert!(text.ends_with(if vertical {
+                "(AB) Tj\n(ABAB) Tj"
+            } else {
+                "(ABABAB) Tj"
+            }));
+        }
     }
 
     #[test]

@@ -38,7 +38,12 @@ pub fn check_first_page(
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), pages);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        pages
+    );
     assert!(!pdf.any_warnings());
     for (cmd, args) in [
         ("pdftoppm", &["-r", "72", "-singlefile", "-"][..]),

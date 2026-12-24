@@ -783,7 +783,12 @@ fn register_faces_mid_page_and_reuse_after_flush() -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }
@@ -835,7 +840,12 @@ fn finish_fonts_releases_sources_and_preserves_shared_faces() -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 4);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        4
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }

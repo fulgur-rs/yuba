@@ -114,7 +114,12 @@ fn check(bytes: Vec<u8>) -> Test {
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
     let kids = tree.try_get_key(b"/K")?.try_get_key(b"/K")?;
     let nums = tree.try_get_key(b"/ParentTree")?.try_get_key(b"/Nums")?;

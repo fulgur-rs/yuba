@@ -353,7 +353,12 @@ mod external {
                     ..Default::default()
                 },
             )?;
-            assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+            assert_eq!(
+                flpdf::PageDocumentHelper::new(&mut pdf)
+                    .get_all_pages()?
+                    .len(),
+                2
+            );
             assert!(!pdf.any_warnings());
         }
         assert!(failures.is_empty(), "{failures:?}");
@@ -2378,7 +2383,8 @@ fn check_form_index(bytes: Vec<u8>) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     assert_eq!(
-        flpdf::pages::page_refs(&mut pdf)
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()
             .map_err(io::Error::other)?
             .len(),
         2

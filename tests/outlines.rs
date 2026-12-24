@@ -40,7 +40,13 @@ fn skipped_levels_and_closed_branches() -> std::io::Result<()> {
         },
     )
     .unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }
@@ -151,11 +157,16 @@ fn forward_bookmarks_share_a_destination_before_and_after_its_page()
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     let mut helper = pdf.outline();
     let tree = helper.get_tree()?;
     assert_eq!(
-        tree.get_outlines_for_page(&mut helper, flpdf::QpdfObjGen::new(page_id.get(), 0))?
+        tree.get_outlines_for_page(&mut helper, flpdf::ObjGen::new(page_id.get(), 0))?
             .count(),
         3
     );

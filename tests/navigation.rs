@@ -32,7 +32,12 @@ fn names_coexist_and_links_can_precede_their_target() -> Result<(), Box<dyn std:
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     assert_eq!(pdf.embedded_files().get_embedded_files()?.len(), 1);
     assert!(!pdf.any_warnings());
     Ok(())
@@ -124,7 +129,12 @@ fn rotated_multiline_link_uses_one_annotation_and_enclosing_bounds()
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }
@@ -233,7 +243,12 @@ fn borders_work_on_immediate_and_deferred_links() -> Result<(), Box<dyn std::err
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 3);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        3
+    );
     pdf.get_all_objects()?;
     assert!(!pdf.any_warnings());
     Ok(())

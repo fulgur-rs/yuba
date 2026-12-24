@@ -25,12 +25,9 @@ fn shared_once_across_pages_and_local_to_each_resource_dictionary()
             ..Default::default()
         },
     )?;
-    let pages = flpdf::pages::page_refs(&mut pdf)?;
-    for (id, font) in pages.into_iter().zip(StandardFont::ALL) {
-        let fonts = pdf
-            .get_object_handle(id)
-            .try_get_key(b"/Resources")?
-            .try_get_key(b"/Font")?;
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
+    for (page, font) in pages.into_iter().zip(StandardFont::ALL) {
+        let fonts = page.try_get_key(b"/Resources")?.try_get_key(b"/Font")?;
         let key = format!("/{}", font.name());
         let f = fonts.try_get_key(key.as_bytes())?;
         assert_eq!(f.try_get_key(b"/BaseFont")?.try_get_name()?, key.as_bytes());

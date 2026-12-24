@@ -373,7 +373,12 @@ fn vertical_outlines_and_invisible_copy_extract_once_per_page()
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut parsed)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     parsed.get_all_objects()?;
     assert!(!parsed.any_warnings());
     Ok(())

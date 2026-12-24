@@ -35,7 +35,13 @@ fn metadata_uses_actual_page_count_and_escapes_xml() {
             },
         )
         .unwrap();
-        assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
+        assert_eq!(
+            flpdf::PageDocumentHelper::new(&mut pdf)
+                .get_all_pages()
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(!pdf.any_warnings());
     }
 }
@@ -112,7 +118,13 @@ fn viewer_version_constraints() {
             },
         )
         .unwrap();
-        assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 1);
+        assert_eq!(
+            flpdf::PageDocumentHelper::new(&mut pdf)
+                .get_all_pages()
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(!pdf.any_warnings());
     }
 }

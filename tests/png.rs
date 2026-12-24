@@ -80,7 +80,12 @@ fn split_idat_keeps_original_compression_and_pixel_identity()
                     ..Default::default()
                 },
             )?;
-            assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+            assert_eq!(
+                flpdf::PageDocumentHelper::new(&mut pdf)
+                    .get_all_pages()?
+                    .len(),
+                1
+            );
             assert!(!pdf.any_warnings());
         }
     }
@@ -640,7 +645,12 @@ fn packed_gray_keeps_compression_and_expanded_pixel_identity()
                     ..Default::default()
                 },
             )?;
-            assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+            assert_eq!(
+                flpdf::PageDocumentHelper::new(&mut pdf)
+                    .get_all_pages()?
+                    .len(),
+                1
+            );
             assert!(!pdf.any_warnings());
         }
     }

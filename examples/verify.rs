@@ -10,7 +10,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             },
         )?;
-        let pages = flpdf::pages::page_refs(&mut pdf)?.len();
+        let pages = flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len();
         for (id, entry) in pdf.get_xref_table() {
             if let XrefEntry::Uncompressed { .. } = entry {
                 pdf.get_object_handle(id).type_name()?;

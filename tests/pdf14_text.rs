@@ -131,7 +131,12 @@ fn japanese_alternates_survive_delivery() -> Result<(), Box<dyn std::error::Erro
                 ..Default::default()
             },
         )?;
-        assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 2);
+        assert_eq!(
+            flpdf::PageDocumentHelper::new(&mut parsed)
+                .get_all_pages()?
+                .len(),
+            2
+        );
         assert!(!parsed.any_warnings());
     }
     Ok(())

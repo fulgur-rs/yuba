@@ -36,6 +36,7 @@ enum Input<'a> {
 }
 
 struct Loaded<'a> {
+    stream_limits: StreamLimits,
     page: std::borrow::Cow<'a, lopdf::Document>,
     #[cfg(feature = "flpdf")]
     reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
@@ -47,6 +48,13 @@ impl Loaded<'_> {
         // The file reader checks dictionary types on the original handles.
         // A borrowed document still needs the same check before writing.
         if let std::borrow::Cow::Borrowed(pdf) = &self.page {
+            if self.stream_limits.max_encoded_bytes.is_some()
+                || self.stream_limits.max_filters.is_some()
+            {
+                for (_, stream) in &data.streams {
+                    self.stream_limits.check(pdf, stream)?;
+                }
+            }
             if let Some(group) = data.group {
                 page::resolve(pdf, group)?.as_dict().map_err(malformed)?;
             }
@@ -66,17 +74,24 @@ impl Loaded<'_> {
 }
 
 impl Input<'_> {
-    fn load(&mut self, _id: ObjectId, _mode: Load) -> Result<Loaded<'_>> {
+    fn load(
+        &mut self,
+        _id: ObjectId,
+        _mode: Load,
+        stream_limits: StreamLimits,
+    ) -> Result<Loaded<'_>> {
         use std::borrow::Cow;
         match self {
             Self::Parsed(doc) => Ok(Loaded {
+                stream_limits,
                 page: Cow::Borrowed(doc),
                 #[cfg(feature = "flpdf")]
                 reader: None,
             }),
             #[cfg(feature = "flpdf")]
             Self::File(pdf) => Ok(Loaded {
-                page: Cow::Owned(pdf.get_mut().page(_id, _mode)?),
+                stream_limits,
+                page: Cow::Owned(pdf.get_mut().page(_id, _mode, stream_limits)?),
                 reader: Some(pdf),
             }),
         }
@@ -101,12 +116,57 @@ pub struct Limits {
     pub max_objects: Option<usize>,
 }
 
+/// Per-stream budgets for imported artwork. Both default to unlimited.
+/// Set these on [Source::set_stream_limits] before importing any pages.
+/// They exclude input parsing, index data, and the decoder's working memory.
+/// Use [Limits::max_decoded_bytes] separately when combining content streams.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct StreamLimits {
+    /// Maximum encoded input bytes per content or resource stream.
+    pub max_encoded_bytes: Option<usize>,
+    /// Maximum number of source filters on any one stream, including
+    /// streams copied without decoding. Zero permits only unfiltered input.
+    pub max_filters: Option<usize>,
+}
+
+impl StreamLimits {
+    fn check_bytes(self, bytes: usize) -> Result<()> {
+        if self.max_encoded_bytes.is_some_and(|max| bytes > max) {
+            return Err(invalid("PDF encoded stream exceeds byte budget"));
+        }
+        Ok(())
+    }
+
+    fn check_filters(self, count: usize) -> Result<()> {
+        if self.max_filters.is_some_and(|max| count > max) {
+            return Err(invalid("PDF stream exceeds filter budget"));
+        }
+        Ok(())
+    }
+
+    fn check(self, pdf: &lopdf::Document, stream: &Stream) -> Result<()> {
+        // The caller may have edited the parsed document without updating Length.
+        self.check_bytes(stream.content.len())?;
+        if self.max_filters.is_some()
+            && let Ok(value) = stream.dict.get(b"Filter")
+        {
+            self.check_filters(match page::resolve(pdf, value)? {
+                Object::Array(filters) => filters.len(),
+                Object::Null => 0,
+                _ => 1,
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Input plus a per-destination object map. Drop after the final import.
 pub struct Source<'a> {
     input: Input<'a>,
     pages: Vec<ObjectId>,
     owner: Arc<()>,
     limits: Limits,
+    stream_limits: StreamLimits,
     ids: HashMap<ObjectId, Ref>,
     forms: HashMap<ObjectId, ImportedPage>,
 }
@@ -125,6 +185,12 @@ impl ImportedPage {
     }
 }
 impl Source<'_> {
+    /// Limit future stream reads and copies. Cached resources and forms
+    /// already emitted to this document are unaffected.
+    pub fn set_stream_limits(&mut self, limits: StreamLimits) {
+        self.stream_limits = limits;
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
@@ -134,7 +200,7 @@ impl Source<'_> {
     /// Use [PageSettings::visible_size] to plan placement in points.
     pub fn page_settings(&mut self, index: usize) -> Result<PageSettings> {
         let id = self.index(index)?;
-        let input = self.input.load(id, Load::Geometry)?;
+        let input = self.input.load(id, Load::Geometry, self.stream_limits)?;
         let page = input.page.get_dictionary(id).map_err(malformed)?;
         let (settings, _) = page::attributes(&input.page, page)?;
         Ok(settings)
@@ -169,6 +235,7 @@ impl<W: Write> Document<W> {
             pages,
             owner: self.owner.clone(),
             limits,
+            stream_limits: StreamLimits::default(),
             ids: HashMap::new(),
             forms: HashMap::new(),
         })
@@ -209,7 +276,7 @@ impl<W: Write> Document<W> {
         old: ObjectId,
         reserved: Option<Ref>,
     ) -> Result<ImportedPage> {
-        let input = source.input.load(old, Load::Form)?;
+        let input = source.input.load(old, Load::Form, source.stream_limits)?;
         let data = input.data(old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
@@ -228,6 +295,7 @@ impl<W: Write> Document<W> {
                 reader: input.reader,
                 ids: &mut source.ids,
                 limits: source.limits,
+                stream_limits: source.stream_limits,
             };
             graph.copy(self, &data, graph::Target::Form { ascii })?;
             contents.write(

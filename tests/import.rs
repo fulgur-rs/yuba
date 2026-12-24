@@ -1879,3 +1879,193 @@ fn file_import_starts_large_streams_before_fetching_their_bytes() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn stream_limits_check_indirect_filters_and_encoded_bytes_per_stream() -> Test {
+    use yuba::import::StreamLimits;
+    let input = predicted_source(15);
+    let page = input.page_iter().next().unwrap();
+    let streams = input.get_dictionary(page)?.get(b"Contents")?.as_array()?;
+    let encoded = input
+        .get_object(streams[1].as_reference()?)?
+        .as_stream()?
+        .content
+        .len();
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        for (bytes, filters, expected) in [
+            (encoded - 1, 2, Some("encoded")),
+            (encoded, 1, Some("filter")),
+            (encoded, 2, None),
+        ] {
+            let mut doc = Document::new(Vec::new())?;
+            let mut src = match file {
+                #[cfg(feature = "flpdf")]
+                true => {
+                    let mut bytes = Vec::new();
+                    input.clone().save_to(&mut bytes)?;
+                    doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
+                }
+                _ => doc.pdf_source(&input, Limits::default())?,
+            };
+            src.set_stream_limits(StreamLimits {
+                max_encoded_bytes: Some(bytes),
+                max_filters: Some(filters),
+            });
+            let before = doc.stats().objects;
+            let result = doc.import_page(&mut src, 0);
+            if let Some(expected) = expected {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+                assert_eq!(before, doc.stats().objects);
+                src.set_stream_limits(StreamLimits::default());
+                doc.import_page(&mut src, 0)?;
+            } else {
+                result?;
+            }
+            doc.start_page(100., 100.)?.finish()?;
+            doc.finish()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn stream_limits_precede_file_payload_reads() -> Test {
+    use std::io::{self, Read, Seek, SeekFrom};
+    use yuba::import::StreamLimits;
+    struct Guard(Cursor<Vec<u8>>, usize);
+    impl Read for Guard {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let start = self.0.position() as usize;
+            let len = self.0.read(bytes)?;
+            if (start..start + len).contains(&self.1) {
+                return Err(io::Error::other("unexpected payload read"));
+            }
+            Ok(len)
+        }
+    }
+    impl Seek for Guard {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    for resource in [false, true] {
+        let mut input = source();
+        let mut payload = b"20".repeat(128 * 1024);
+        payload.push(b'>');
+        let dict = if resource {
+            dictionary! {"Filter"=>"ASCIIHexDecode","Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),100.into(),100.into()]}
+        } else {
+            dictionary! {"Filter"=>"ASCIIHexDecode"}
+        };
+        let stream = input.add_object(Stream::new(dict, payload));
+        let split = input.page_iter().next().unwrap();
+        let other = input.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let split = input.get_dictionary_mut(split)?;
+        if resource {
+            split.set(
+                "Resources",
+                dictionary! {"XObject"=>dictionary!{"X"=>stream}},
+            );
+        } else {
+            split.set(
+                "Contents",
+                vec![Object::Reference(other), Object::Reference(stream)],
+            );
+        }
+        let page = input.page_iter().nth(1).unwrap();
+        let page = input.get_dictionary_mut(page)?;
+        if resource {
+            page.set(
+                "Resources",
+                dictionary! {"XObject"=>dictionary!{"X"=>stream}},
+            );
+        } else {
+            page.set("Resources", dictionary! {});
+            page.set("Contents", stream);
+        }
+        let mut bytes = Vec::new();
+        input.save_to(&mut bytes)?;
+        let mid = bytes.windows(8).position(|v| v == b"20202020").unwrap() + 128 * 1024;
+        for limits in [
+            StreamLimits {
+                max_encoded_bytes: Some(65536),
+                ..Default::default()
+            },
+            StreamLimits {
+                max_filters: Some(0),
+                ..Default::default()
+            },
+        ] {
+            for path in 0..3 {
+                let mut doc = Document::new(Vec::new())?;
+                let mut src =
+                    doc.open_pdf_source(Guard(Cursor::new(bytes.clone()), mid), Limits::default())?;
+                src.set_stream_limits(limits);
+                let index = if path == 2 { 0 } else { 1 };
+                src.page_settings(index)?;
+                let err = if path == 0 {
+                    doc.append_pdf_page(&mut src, index).unwrap_err()
+                } else {
+                    doc.import_page(&mut src, index).unwrap_err()
+                };
+                assert!(err.to_string().contains("budget"), "{err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parsed_stream_limits_use_actual_bytes_and_allow_unfiltered_input() -> Test {
+    use yuba::import::StreamLimits;
+    let mut input = source();
+    let page = input.page_iter().nth(1).unwrap();
+    let contents = input
+        .get_dictionary(page)?
+        .get(b"Contents")?
+        .as_reference()?;
+    let stream = input.get_object_mut(contents)?.as_stream_mut()?;
+    stream.dict.set("Length", 0);
+    let size = stream.content.len();
+    input
+        .get_dictionary_mut(page)?
+        .set("Resources", dictionary! {});
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let limits = StreamLimits {
+        max_encoded_bytes: Some(0),
+        max_filters: Some(0),
+    };
+    src.set_stream_limits(limits);
+    assert!(
+        doc.import_page(&mut src, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("encoded")
+    );
+    src.set_stream_limits(StreamLimits {
+        max_encoded_bytes: Some(size),
+        ..limits
+    });
+    doc.import_page(&mut src, 1)?;
+    doc.append_pdf_page(&mut src, 1)?;
+    src.set_stream_limits(limits);
+    let count = doc.stats().objects;
+    doc.import_page(&mut src, 1)?;
+    assert_eq!(count, doc.stats().objects);
+    let mut result = flpdf::Pdf::open_with_options(
+        Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    result.get_all_objects()?;
+    assert!(!result.any_warnings());
+    Ok(())
+}

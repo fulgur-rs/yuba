@@ -218,7 +218,9 @@ impl<W: Write> Page<'_, W> {
             } else {
                 &path
             };
-            crate::paint::append(&mut self.drawing.content, shape);
+            crate::paint::CheckedPath::new(shape)
+                .inspect_err(|_| self.doc.writer.invalidate())?
+                .append(&mut self.drawing.content);
             if matches!(paint, OutlinePaint::Stroke(_)) {
                 self.drawing.content.stroke();
             } else {

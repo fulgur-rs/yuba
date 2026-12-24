@@ -132,7 +132,7 @@ fn stroke_geometry_and_surface_origin() -> Result<()> {
         let mut surface = p.surface();
         surface.set_fill(Some(yuba::paint::Color::Gray(0).into()));
         surface.push_transform(Transform::from_translate(30., 5.))?;
-        surface.draw_rects(&[Rect::from_xywh(1., 2., 10., 20.).unwrap()]);
+        surface.draw_rects(&[Rect::from_xywh(1., 2., 10., 20.).unwrap()])?;
         surface.pop()?;
         surface.finish()?;
     }

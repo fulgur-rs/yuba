@@ -15,7 +15,7 @@ fn rule(path: &usvg::Path) -> FillRule {
         _ => FillRule::NonZero,
     }
 }
-pub(super) fn clip(page: &mut Page<'_, impl Write>, path: &usvg::Path) {
+pub(super) fn clip(page: &mut Page<'_, impl Write>, path: &usvg::Path) -> Result<()> {
     paint::fill_path(
         page.content(),
         path.data(),
@@ -23,7 +23,7 @@ pub(super) fn clip(page: &mut Page<'_, impl Write>, path: &usvg::Path) {
             color: Color::Gray(255),
             rule: rule(path),
         },
-    );
+    )
 }
 // A clipped miter requires an expanded outline instead of a PDF stroke.
 fn stroke_style(s: &usvg::Stroke) -> Option<Stroke> {
@@ -170,7 +170,7 @@ fn apply(
                 style.color = color;
                 return paint::stroke_path(page.content(), data, &style);
             }
-            paint::fill_path(
+            return paint::fill_path(
                 page.content(),
                 data,
                 Fill {
@@ -178,7 +178,6 @@ fn apply(
                     color,
                 },
             );
-            return Ok(());
         }
         Paint::LinearGradient(g) => (Gradient::Linear([g.x1(), g.y1(), g.x2(), g.y2()]), g),
         Paint::RadialGradient(g) => (

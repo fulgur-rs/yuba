@@ -474,9 +474,10 @@ impl<'a, W: Write> Page<'a, W> {
         rule: crate::paint::FillRule,
         draw: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let path = crate::paint::CheckedPath::new(path)?;
         self.graphics_scope(
             self.scope_transform(),
-            |content| crate::paint::clip_path(content, path, rule),
+            |content| path.clip(content, rule),
             draw,
         )
     }

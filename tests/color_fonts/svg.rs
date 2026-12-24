@@ -347,7 +347,7 @@ fn custom_glyph(
     let bounds = Rect::from_xywh(-100., -900., 500., 400.).unwrap();
     let [r, g, b] = glyph.foreground;
     surface.set_fill(Some(Color::Rgb(r, g, b).into()));
-    surface.draw_path(&PathBuilder::from_rect(bounds));
+    surface.draw_path(&PathBuilder::from_rect(bounds))?;
     // A declined drawing must not leak into the default result.
     Ok((glyph.id == 1 && g > 0).then_some(bounds))
 }

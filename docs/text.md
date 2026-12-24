@@ -117,7 +117,7 @@ fn draw_glyph(
     let bounds = yuba::geom::Rect::from_xywh(0., -side, side, side).unwrap();
     let [r, g, b] = glyph.foreground;
     surface.set_fill(Some(yuba::paint::Color::Rgb(r, g, b).into()));
-    surface.draw_path(&yuba::geom::PathBuilder::from_rect(bounds));
+    surface.draw_path(&yuba::geom::PathBuilder::from_rect(bounds))?;
     Ok(Some(bounds))
 }
 ```

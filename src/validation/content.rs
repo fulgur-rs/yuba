@@ -67,8 +67,13 @@ impl Sequence {
         let mut name = &[][..];
         while !self.opaque && !bytes.is_empty() {
             match next(&mut bytes) {
-                // Binary inline image data requires an independent parser.
-                b"BI" => self.opaque = true,
+                b"BI" => {
+                    paint.add(self.scope());
+                    match crate::inline_image::after(bytes) {
+                        Some(rest) => bytes = rest,
+                        None => self.opaque = true,
+                    }
+                }
                 b"BMC" | b"BDC" => {
                     // ActualText alone does not connect text to the tree.
                     if self.tag != 0 || mcid {
@@ -237,6 +242,12 @@ impl ContentChecks {
 // Content::op can supply names, strings, dictionaries and comments containing
 // bytes which resemble operators. Never treat those bytes as painting.
 pub(crate) fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
+    let token = untrimmed(input);
+    *input = input.trim_ascii_start();
+    token
+}
+
+pub(crate) fn untrimmed<'a>(input: &mut &'a [u8]) -> &'a [u8] {
     let bytes = *input;
     let mut n = 1;
     match bytes[0] {
@@ -280,7 +291,7 @@ pub(crate) fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
         }
     }
     let (head, tail) = bytes.split_at(n);
-    *input = tail.trim_ascii_start();
+    *input = tail;
     head
 }
 
@@ -335,9 +346,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_images_and_subsequent_operators_have_separate_coverage() {
+        let mut checks = ContentChecks::default();
+        checks.page(
+            b"/Artifact BMC BI /W 10 /H 1 /CS /G /BPC 8 ID  EI EMC S  EI EMC",
+            0,
+            false,
+            |_| None,
+        );
+        assert_eq!(checks.unmarked, None);
+        checks.page(b"S", 0, true, |_| None);
+        assert_eq!(checks.unmarked, Some(1));
+        let mut checks = ContentChecks::default();
+        checks.page(b"BI /W 1 /H 1 /IM true ID X EI", 1, true, |_| None);
+        assert_eq!(checks.unmarked, Some(2));
+    }
+
+    #[test]
     fn inline_image_data_does_not_leak_into_the_next_page() {
         let mut checks = ContentChecks::default();
-        checks.page(b"BI /W 1 /H 1 ID S TJ EMC EI", 0, false, |_| None);
+        checks.page(
+            b"/Artifact BMC BI /W 1 /H 1 ID S TJ EMC EI",
+            0,
+            false,
+            |_| None,
+        );
         checks.page(b"S", 0, true, |_| None);
         assert_eq!(checks.unmarked, None);
         checks.page(b"0 0 m 1 1 l S", 1, true, |_| None);

@@ -15,6 +15,7 @@ mod gradient;
 mod image;
 #[cfg(feature = "pdf")]
 pub mod import;
+mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{

@@ -186,6 +186,9 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
+    /// Heap capacity of child lists held by open tags. Excludes inline
+    /// children, element attributes and the reverse ParentTree index.
+    pub open_tag_child_bytes: usize,
     /// Note references retained for the structure ID tree.
     pub note_ids: usize,
     /// Distinct explicit table header IDs, including unresolved references.
@@ -399,6 +402,7 @@ impl<W: Write> Document<W> {
                 .tags
                 .as_deref()
                 .map_or(0, tagging::Structure::pending_count),
+            open_tag_child_bytes: self.tags.as_ref().map_or(0, |tree| tree.child_bytes),
             open_tags: self
                 .tags
                 .as_deref()

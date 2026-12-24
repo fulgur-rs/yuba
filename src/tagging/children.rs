@@ -1,0 +1,112 @@
+//! Reading order for one open structure element.
+use pdf_writer::Ref;
+
+#[derive(Clone, Copy)]
+pub(super) enum Child {
+    Element(Ref),
+    Content {
+        page: Ref,
+        stream: Option<Ref>,
+        mcid: i32,
+    },
+    Object {
+        page: Ref,
+        object: Ref,
+    },
+}
+
+// Most paragraphs have one MCID. Long-lived parents usually hold only
+// indirect structure references, even after the children have closed.
+#[derive(Default)]
+pub(super) enum Children {
+    #[default]
+    Empty,
+    One(Child),
+    Elements(Vec<Ref>),
+    Mixed(Vec<Child>),
+    Split(Box<Split>),
+}
+
+// A late marked sequence or annotation need not copy or widen the entire
+// list of preceding element references. Only this transition needs two lists.
+pub(super) struct Split {
+    elements: Vec<Ref>,
+    rest: Vec<Child>,
+}
+
+impl Children {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Elements(ids) => ids.len(),
+            Self::Mixed(children) => children.len(),
+            Self::Split(list) => list.elements.len() + list.rest.len(),
+        }
+    }
+
+    pub fn single_object(&self) -> bool {
+        matches!(self, Self::One(Child::Object { .. }))
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Elements(ids) => ids.capacity() * size_of::<Ref>(),
+            Self::Mixed(children) => children.capacity() * size_of::<Child>(),
+            Self::Split(list) => {
+                size_of::<Split>()
+                    + list.elements.capacity() * size_of::<Ref>()
+                    + list.rest.capacity() * size_of::<Child>()
+            }
+        }
+    }
+
+    pub fn push(&mut self, child: Child, total: &mut usize) {
+        let before = self.bytes();
+        match self {
+            Self::Empty => *self = Self::One(child),
+            Self::One(first) => {
+                *self = match (*first, child) {
+                    (Child::Element(a), Child::Element(b)) => Self::Elements(vec![a, b]),
+                    (a, b) => Self::Mixed(vec![a, b]),
+                };
+            }
+            Self::Elements(ids) => match child {
+                Child::Element(id) => ids.push(id),
+                _ => {
+                    *self = Self::Split(Box::new(Split {
+                        elements: std::mem::take(ids),
+                        rest: vec![child],
+                    }));
+                }
+            },
+            Self::Mixed(children) => children.push(child),
+            Self::Split(list) => list.rest.push(child),
+        }
+        *total = *total - before + self.bytes();
+    }
+
+    pub fn visit(self, trailing: usize, mut emit: impl FnMut(Child)) {
+        match self {
+            Self::Empty => {}
+            Self::One(child) => emit(child),
+            Self::Elements(ids) => ids.into_iter().map(Child::Element).for_each(emit),
+            Self::Split(list) => {
+                // Reserved annotations always come first at insertion time,
+                // so a list starting with elements cannot contain any.
+                debug_assert_eq!(trailing, 0);
+                list.elements
+                    .into_iter()
+                    .map(Child::Element)
+                    .chain(list.rest)
+                    .for_each(emit);
+            }
+            Self::Mixed(mut children) => {
+                // Annotations reserved before the parent follow logical content.
+                children.rotate_left(trailing);
+                children.into_iter().for_each(emit);
+            }
+        }
+    }
+}

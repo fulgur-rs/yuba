@@ -342,18 +342,9 @@ fn outside_crop(area: pdf_writer::Rect, crop: pdf_writer::Rect) -> bool {
     area.x2 <= crop.x1 || area.x1 >= crop.x2 || area.y2 <= crop.y1 || area.y1 >= crop.y2
 }
 
-enum Child {
-    Element(Ref),
-    Content {
-        page: Ref,
-        stream: Option<Ref>,
-        mcid: i32,
-    },
-    Object {
-        page: Ref,
-        object: Ref,
-    },
-}
+mod children;
+use children::{Child, Children};
+
 struct Element {
     source: Option<SourceId>,
     parent: Ref,
@@ -362,21 +353,17 @@ struct Element {
     table: Option<Ref>,
     tag: Tag,
     layout: Option<Ref>,
-    children: Vec<Child>,
+    children: Children,
     trailing_annotations: usize,
 }
 impl Element {
     fn invalid_form(&self) -> bool {
         self.tag.role == Role::Form
             && self.tag.print_field.is_none()
-            && !matches!(self.children.as_slice(), [Child::Object { .. }])
+            && !self.children.single_object()
     }
 
-    fn write(mut self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
-        // Annotations emitted before tag creation follow the logical children.
-        if self.trailing_annotations != 0 {
-            self.children.rotate_left(self.trailing_annotations);
-        }
+    fn write(self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
         let pdf2 = w.version >= (2, 0);
         w.object(id, |c| {
             let mut node = c.struct_element(id);
@@ -449,10 +436,10 @@ impl Element {
                     }
                 }
             }
-            if !self.children.is_empty() {
+            if self.children.len() != 0 {
                 let mut kids = node.children();
-                for child in self.children {
-                    match child {
+                self.children
+                    .visit(self.trailing_annotations, |child| match child {
                         Child::Element(id) => {
                             kids.struct_element(id);
                         }
@@ -466,8 +453,7 @@ impl Element {
                         Child::Object { page, object } => {
                             kids.object_ref().page(page).object(object);
                         }
-                    }
-                }
+                    });
             }
         })
     }
@@ -551,6 +537,7 @@ pub(crate) struct Structure {
     form_pages: BTreeMap<Ref, Ref>,
     pending_pages: usize,
     pub(crate) parent_bytes: usize,
+    pub(crate) child_bytes: usize,
     next: i32,
 }
 impl Structure {
@@ -782,7 +769,9 @@ impl<W: Write> Document<W> {
                 },
                 tag.role,
             );
-            element.children.push(Child::Element(id));
+            element
+                .children
+                .push(Child::Element(id), &mut tree.child_bytes);
             (id, parent.id, logical_role, table)
         } else {
             if tag.role != Role::Document || self.tags.is_some() {
@@ -803,6 +792,7 @@ impl<W: Write> Document<W> {
                 form_pages: Default::default(),
                 pending_pages: 0,
                 parent_bytes: 0,
+                child_bytes: 0,
                 next: 0,
             }));
             (document, root, tag.role, None)
@@ -835,10 +825,10 @@ impl<W: Write> Document<W> {
                 .headings
                 .insert(site, (id != tree.document).then_some(parent), tag.role);
         }
-        let mut children = Vec::new();
+        let mut children = Children::default();
         if let Some(slot) = reserved {
             for (page, object) in slot.first.into_iter().chain(slot.more) {
-                children.push(Child::Object { page, object });
+                children.push(Child::Object { page, object }, &mut tree.child_bytes);
             }
         }
         tree.open.insert(
@@ -892,7 +882,7 @@ impl<W: Write> Document<W> {
             .get_mut(&tag.id)
             .unwrap()
             .children
-            .push(Child::Content { page, stream, mcid });
+            .push(Child::Content { page, stream, mcid }, &mut tree.child_bytes);
         if parents.remaining == 0 {
             tree.parent_bytes -= parents.bytes();
             tree.pending
@@ -912,7 +902,9 @@ impl<W: Write> Document<W> {
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
         self.check_tag(tag)?;
-        let element = self.tags.as_mut().unwrap().open.remove(&tag.id).unwrap();
+        let tree = self.tags.as_mut().unwrap();
+        let element = tree.open.remove(&tag.id).unwrap();
+        tree.child_bytes -= element.children.bytes();
         if let Some(checks) = &mut self.ua_checks {
             checks.headings.close(tag.id);
             checks.siblings.close(tag.id);
@@ -1146,15 +1138,10 @@ impl<W: Write> Page<'_, W> {
         let properties = span.unwrap_or_default();
         let (page, stream, mcid) = self.mark_location(properties)?;
         let marks = &mut self.drawing.marks;
-        let node = self
-            .doc
-            .tags
-            .as_mut()
-            .unwrap()
-            .open
-            .get_mut(&tag.id)
-            .unwrap();
-        node.children.push(Child::Content { page, stream, mcid });
+        let tree = self.doc.tags.as_mut().unwrap();
+        let node = tree.open.get_mut(&tag.id).unwrap();
+        node.children
+            .push(Child::Content { page, stream, mcid }, &mut tree.child_bytes);
         marks.parents.push(tag.id);
         let name = if span.is_some() {
             Name(b"Span")
@@ -1381,14 +1368,12 @@ impl<W: Write> Document<W> {
         }
         let object = self.write_annotation(page, tag.map(|t| t.id), write)?;
         if let Some(tag) = tag {
-            self.tags
-                .as_mut()
-                .unwrap()
-                .open
+            let tree = self.tags.as_mut().unwrap();
+            tree.open
                 .get_mut(&tag.id)
                 .unwrap()
                 .children
-                .push(Child::Object { page, object });
+                .push(Child::Object { page, object }, &mut tree.child_bytes);
         }
         Ok(object)
     }

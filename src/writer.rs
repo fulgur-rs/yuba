@@ -4,13 +4,13 @@ use std::io::{self, Result, Write};
 pub(crate) const MAX_ARRAY_14: usize = 8191;
 const BATCH: usize = 128;
 pub(crate) const BATCH_BYTES: usize = 64 * 1024;
-const MAX_OFFSET: u64 = 9_999_999_999;
-// Classic xref offsets use at most 34 bits. Reuse spare bits for navigation
+const CLASSIC_MAX: u64 = 9_999_999_999;
+// Reserve 56 bits for file positions. Use the high byte for navigation
 // and PDF/UA form coverage without allocating a second per-object index.
 const PAGE: u64 = 1 << 63;
 const FORM_SHIFT: u32 = 56;
 const OFFSET_MASK: u64 = (1 << FORM_SHIFT) - 1;
-const _: () = assert!(MAX_OFFSET <= OFFSET_MASK);
+const _: () = assert!(CLASSIC_MAX <= OFFSET_MASK);
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -56,6 +56,7 @@ pub(crate) struct Writer<W> {
     out: W,
     pub(crate) ascii: bool,
     pub(crate) version: (u8, u8),
+    pub(crate) xref_stream: bool,
     pos: u64,
     offsets: Vec<u64>,
     chunk: Chunk,
@@ -78,6 +79,7 @@ impl<W: Write> Writer<W> {
             out,
             ascii: false,
             version,
+            xref_stream: false,
             pos: header.len() as u64,
             offsets: vec![0],
             chunk: Chunk::with_capacity(16 * 1024),
@@ -151,11 +153,26 @@ impl<W: Write> Writer<W> {
         let offset = *self.offsets.get(id.get() as usize)?;
         (offset != 0).then_some(((offset >> FORM_SHIFT) & 15) as u8)
     }
+    fn offset_limit(&self) -> u64 {
+        if self.version == (1, 4) {
+            CLASSIC_MAX
+        } else {
+            OFFSET_MASK
+        }
+    }
+    fn index_options(&self) -> IndexOptions {
+        IndexOptions {
+            limit: self.offset_limit(),
+            stream: self.xref_stream,
+            ascii: self.ascii,
+        }
+    }
     pub fn object(&mut self, id: Ref, write: impl FnOnce(&mut Chunk)) -> Result<()> {
         if self.failed {
             return Err(invalid("failed PDF writer"));
         }
         self.failed = true;
+        let limit = self.offset_limit();
         let slot = self
             .offsets
             .get_mut(id.get() as usize)
@@ -164,8 +181,8 @@ impl<W: Write> Writer<W> {
         *slot = self
             .pos
             .checked_add(self.chunk.len() as u64)
-            .filter(|v| *v <= MAX_OFFSET)
-            .ok_or_else(|| invalid("classic xref overflow"))?;
+            .filter(|v| *v <= limit)
+            .ok_or_else(|| invalid("xref offset overflow"))?;
         write(&mut self.chunk);
         check_limits(self.version, self.chunk.limits())?;
         self.count += 1;
@@ -220,9 +237,10 @@ impl<W: Write> Writer<W> {
             .as_bytes()
             .strip_suffix(b"\nendobj\n\n")
             .ok_or_else(|| invalid("unexpected stream dictionary framing"))?;
+        let limit = self.offset_limit();
         let mut out = StreamOutput {
             writer: self,
-            limit: MAX_OFFSET,
+            limit,
         };
         out.write_all(prefix)?;
         out.write_all(b"\nstream\n")?;
@@ -230,7 +248,7 @@ impl<W: Write> Writer<W> {
         out.limit = start + i32::MAX as u64;
         let result = body(&mut out)?;
         let len = i32::try_from(out.writer.pos - start).map_err(|_| invalid("stream too long"))?;
-        out.limit = MAX_OFFSET;
+        out.limit = limit;
         out.write_all(b"\nendstream\nendobj\n\n")?;
         self.failed = false;
         self.object(length, |c| c.indirect(length).primitive(len))?;
@@ -278,11 +296,16 @@ impl<W: Write> Writer<W> {
             if self.ascii && !self.chunk.as_bytes().is_ascii() {
                 return Err(invalid("binary object in ASCII PDF"));
             }
+            let end = self
+                .pos
+                .checked_add(self.chunk.len() as u64)
+                .filter(|&v| v <= self.offset_limit())
+                .ok_or_else(|| invalid("xref offset overflow"))?;
             self.out.write_all(self.chunk.as_bytes())?;
             if let Some(hash) = &mut self.content_hash {
                 hash.update(self.chunk.as_bytes());
             }
-            self.pos += self.chunk.len() as u64;
+            self.pos = end;
             self.chunk = Chunk::with_capacity(16 * 1024);
             self.count = 0;
             self.failed = false;
@@ -298,7 +321,16 @@ impl<W: Write> Writer<W> {
     }
     pub fn finish(mut self, root: Ref, info: Option<Ref>) -> Result<W> {
         self.drain()?;
-        write_index(&mut self.out, &self.offsets, root, info, self.pos, None)?;
+        let options = self.index_options();
+        write_index(
+            &mut self.out,
+            &self.offsets,
+            root,
+            info,
+            self.pos,
+            None,
+            options,
+        )?;
         Ok(self.out)
     }
 
@@ -311,9 +343,11 @@ impl<W: Write> Writer<W> {
             .filter(|v| **v == 0)
             .ok_or_else(|| invalid("invalid metadata reservation"))?;
         *slot = self.pos;
+        let options = self.index_options();
         Ok((
             self.out,
             Tail {
+                options,
                 offsets: self.offsets,
                 root,
                 info,
@@ -333,8 +367,8 @@ impl<W: Write> Write for StreamOutput<'_, W> {
         let pos = w
             .pos
             .checked_add(b.len() as u64)
-            .filter(|&n| n <= MAX_OFFSET)
-            .ok_or_else(|| invalid("classic xref overflow"))?;
+            .filter(|&n| n <= w.offset_limit())
+            .ok_or_else(|| invalid("xref offset overflow"))?;
         if pos > self.limit {
             return Err(invalid("stream too long"));
         }
@@ -353,7 +387,15 @@ impl<W: Write> Write for StreamOutput<'_, W> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IndexOptions {
+    limit: u64,
+    stream: bool,
+    ascii: bool,
+}
+
 pub(crate) struct Tail {
+    options: IndexOptions,
     offsets: Vec<u64>,
     root: Ref,
     info: Option<Ref>,
@@ -370,7 +412,15 @@ impl Tail {
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| invalid("xref overflow"))?;
         out.write_all(chunk.as_bytes())?;
-        write_index(out, &self.offsets, self.root, self.info, pos, Some(id))
+        write_index(
+            out,
+            &self.offsets,
+            self.root,
+            self.info,
+            pos,
+            Some(id),
+            self.options,
+        )
     }
 }
 fn write_index(
@@ -380,34 +430,96 @@ fn write_index(
     info: Option<Ref>,
     pos: u64,
     id: Option<&str>,
+    options: IndexOptions,
 ) -> Result<()> {
     let n = offsets.len();
-    if offsets[1..].contains(&0) || pos > MAX_OFFSET {
+    if offsets[1..].contains(&0) || pos > options.limit {
         return Err(invalid("unresolved PDF object or xref overflow"));
     }
     let mut out = io::BufWriter::with_capacity(BATCH_BYTES, out);
     let result = (|| {
-        write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
-        for offset in &offsets[1..] {
-            let offset = offset & OFFSET_MASK;
-            write!(out, "{offset:010} 00000 n\r\n")?;
-        }
         let info = info
             .map(|r| format!(" /Info {} 0 R", r.get()))
             .unwrap_or_default();
         let ids = id.map(|v| format!(" /ID [<{v}><{v}>]")).unwrap_or_default();
-        write!(
-            out,
-            "trailer\n<< /Size {n} /Root {} 0 R{info}{ids} >>\nstartxref\n{}\n%%EOF\n",
-            root.get(),
-            pos
-        )?;
+        if options.stream || pos > CLASSIC_MAX {
+            write_xref_stream(&mut out, offsets, pos, root, &info, &ids, options.ascii)?;
+        } else {
+            write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
+            for offset in &offsets[1..] {
+                let offset = offset & OFFSET_MASK;
+                write!(out, "{offset:010} 00000 n\r\n")?;
+            }
+            writeln!(
+                out,
+                "trailer\n<< /Size {n} /Root {} 0 R{info}{ids} >>",
+                root.get()
+            )?;
+        }
+        write!(out, "startxref\n{pos}\n%%EOF\n")?;
         out.flush()
     })();
     // Drop would retry any remaining bytes after a partial write failure,
     // potentially publishing a complete trailer despite returning an error.
     let _ = out.into_parts();
     result
+}
+
+// The index stream describes itself. Its length must be direct, so choose
+// fixed-width rows and an optional fixed-rate ASCII encoding before writing.
+fn write_xref_stream(
+    out: &mut impl Write,
+    offsets: &[u64],
+    pos: u64,
+    root: Ref,
+    info: &str,
+    ids: &str,
+    ascii: bool,
+) -> Result<()> {
+    let object = offsets.len();
+    let size = i32::try_from(object)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| invalid("too many xref entries"))?;
+    let width = (u64::BITS - pos.leading_zeros()).div_ceil(8) as usize;
+    let row = width + 3;
+    let length = i64::from(size) * row as i64;
+    let (length, filter) = if ascii {
+        (length * 2 + 1, " /Filter /ASCIIHexDecode")
+    } else {
+        (length, "")
+    };
+    let length = i32::try_from(length).map_err(|_| invalid("xref stream too long"))?;
+    writeln!(
+        out,
+        "{object} 0 obj\n<< /Type /XRef /Size {size} /W [1 {width} 2] /Root {} 0 R{info}{ids}{filter} /Length {length} >>\nstream",
+        root.get()
+    )?;
+    let mut entry = [0u8; 10];
+    let mut hex = [[0u8; 2]; 10];
+    for (index, &offset) in offsets.iter().chain(std::iter::once(&pos)).enumerate() {
+        if index == 0 {
+            entry[row - 2..row].fill(255);
+        } else {
+            entry[0] = 1;
+            entry[1..1 + width].copy_from_slice(&(offset & OFFSET_MASK).to_be_bytes()[8 - width..]);
+            entry[row - 2..row].fill(0);
+        }
+        if ascii {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for (pair, byte) in hex.iter_mut().zip(&entry[..row]) {
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 15)];
+            }
+            out.write_all(hex[..row].as_flattened())?;
+        } else {
+            out.write_all(&entry[..row])?;
+        }
+    }
+    if ascii {
+        out.write_all(b">")?;
+    }
+    out.write_all(b"\nendstream\nendobj\n")
 }
 
 #[test]
@@ -451,10 +563,29 @@ fn index_failure_never_retries_buffered_bytes_on_drop() {
     }
 
     // Cover the final flush and a full buffer in the middle of the table.
-    for count in [3, 4096] {
+    for (count, stream, ascii) in [
+        (3, false, false),
+        (4096, false, false),
+        (3, true, false),
+        (16384, true, false),
+        (8192, true, true),
+    ] {
         let mut out = FailOnce::default();
         let offsets: Vec<_> = (0..count).map(|i| i * 32).collect();
-        let err = write_index(&mut out, &offsets, Ref::new(1), None, count * 32, None).unwrap_err();
+        let err = write_index(
+            &mut out,
+            &offsets,
+            Ref::new(1),
+            None,
+            count * 32,
+            None,
+            IndexOptions {
+                limit: CLASSIC_MAX,
+                stream,
+                ascii,
+            },
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(out.accepted.len(), 5, "index entries: {count}");
     }
@@ -500,5 +631,31 @@ fn compression_scratch_is_lazy_and_streams_are_independent() -> Result<()> {
     }
     w.release_encoder();
     assert!(w.encoder.is_none());
+    Ok(())
+}
+
+#[test]
+fn automatic_xref_stream_preserves_large_offsets() -> Result<()> {
+    for version in [(1, 4), (1, 5)] {
+        let mut w = Writer::new(Vec::new(), version, false)?;
+        let root = w.reserve()?;
+        w.pos = CLASSIC_MAX + 1;
+        let result = w.page_object(root, |c| c.indirect(root).primitive(42));
+        if version == (1, 4) {
+            assert!(result.is_err());
+            continue;
+        }
+        result?;
+        let pos = w.pos + w.pending_bytes() as u64;
+        let bytes = w.finish(root, None)?;
+        let body = bytes.windows(7).position(|v| v == b"stream\n").unwrap() + 7;
+        assert_eq!(&bytes[body..body + 8], &[0, 0, 0, 0, 0, 0, 255, 255]);
+        for (i, offset) in [CLASSIC_MAX + 1, pos].into_iter().enumerate() {
+            let start = body + (i + 1) * 8;
+            assert_eq!(bytes[start], 1);
+            assert_eq!(&bytes[start + 1..start + 6], &offset.to_be_bytes()[3..]);
+            assert_eq!(&bytes[start + 6..start + 8], &[0, 0]);
+        }
+    }
     Ok(())
 }

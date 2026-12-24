@@ -530,3 +530,68 @@ fn explicit_link_reaches_pipe_before_destination_page() -> Result<(), Box<dyn st
     assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn xref_stream_on_a_pipe() -> Result<(), Box<dyn std::error::Error>> {
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        for ascii in [false, true] {
+            let pipe = Pipe::default();
+            let data = pipe.data.clone();
+            let mut doc = if ascii {
+                Document::new_ascii(pipe, version)?
+            } else {
+                Document::with_header(pipe, version, false)?
+            };
+            let mut page = doc.start_page(100., 100.)?;
+            page.content().rect(12., 13., 14., 15.).fill_nonzero();
+            page.finish()?;
+            assert!(String::from_utf8_lossy(&data.borrow()).contains("12 13 14 15 re"));
+            let classic = version == (1, 4);
+            assert_eq!(doc.use_xref_stream().is_err(), classic);
+            doc.finish_with_metadata(
+                &yuba::Metadata {
+                    title: Some("Title"),
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )?;
+            let bytes = data.take();
+            if ascii {
+                assert!(bytes.is_ascii());
+            }
+            let marker = b"startxref\n";
+            let start = bytes
+                .windows(marker.len())
+                .rposition(|v| v == marker)
+                .unwrap()
+                + marker.len();
+            let pos = std::str::from_utf8(&bytes[start..])?
+                .lines()
+                .next()
+                .unwrap()
+                .parse::<usize>()?;
+            assert_eq!(bytes[pos..].starts_with(b"xref\n"), classic);
+            let mut pdf = strict(bytes.clone())?;
+            assert_eq!(
+                flpdf::PageDocumentHelper::new(&mut pdf)
+                    .get_all_pages()?
+                    .len(),
+                1
+            );
+            let mut found = false;
+            for (id, entry) in pdf.get_xref_table() {
+                if let XrefEntry::Uncompressed { offset } = entry {
+                    found |= offset as usize == pos;
+                    assert!(
+                        bytes[offset as usize..]
+                            .starts_with(format!("{} 0 obj", id.number).as_bytes())
+                    );
+                }
+            }
+            assert_eq!(found, !classic);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}

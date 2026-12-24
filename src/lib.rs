@@ -266,7 +266,8 @@ impl<W: Write> Document<W> {
     }
     /// Produce a seven-bit ASCII PDF on a non-seekable output.
     ///
-    /// Binary streams use ASCII85 after any compression. Low-level objects
+    /// Binary payloads use ASCII85 after compression when enabled. Cross-reference
+    /// streams use ASCIIHexDecode. Low-level objects
     /// supplied with [Self::object] must already use ASCII syntax. Supplying
     /// binary bytes there fails the document before the object is delivered.
     pub fn new_ascii(out: W, version: (u8, u8)) -> Result<Self> {
@@ -343,6 +344,18 @@ impl<W: Write> Document<W> {
         self.open = true;
         Ok(Page::new(self, settings))
     }
+    /// Use a compact cross-reference stream when finishing a PDF 1.5 or later.
+    /// By default a classic table is used while offsets fit ten decimal digits.
+    /// ASCII documents use ASCIIHexDecode for the index. PDF 1.4 rejects this
+    /// request and keeps its classic table.
+    pub fn use_xref_stream(&mut self) -> Result<()> {
+        if self.version() == (1, 4) {
+            return Err(invalid("xref streams require PDF 1.5 or later"));
+        }
+        self.writer.xref_stream = true;
+        Ok(())
+    }
+
     /// Compress newly generated page contents. Disabling compression
     /// releases the reusable compressor for small content streams.
     pub fn compress_content(&mut self, enabled: bool) {

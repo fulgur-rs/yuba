@@ -1,6 +1,6 @@
 mod spread;
 use crate::{
-    Document, Page, SpotColor,
+    Document, IccProfileId, Page, SpotColor,
     geom::Path,
     paint::{self, Color, FillRule, samples},
     writer::invalid,
@@ -8,6 +8,12 @@ use crate::{
 use pdf_writer::{Name, Ref, types::FunctionShadingType};
 pub use spread::GradientSpread;
 use std::io::{Result, Write};
+
+#[derive(Clone, Copy)]
+enum Override {
+    Ink(Ref),
+    Profile(Ref),
+}
 
 /// Gradient geometry in the current PDF coordinate system.
 /// By default both endpoint colors extend beyond the parameter interval.
@@ -142,6 +148,58 @@ impl<W: Write> Document<W> {
         self.register_shading(shape, stops, Some(periods(shape, interval, reflect)?), None)
     }
 
+    /// Interpret the stops using a registered ICC profile without changing
+    /// the document defaults. Components are interpolated in the supplied
+    /// space without conversion. See [Self::register_gradient] for stop rules.
+    pub fn register_icc_gradient(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        let space = self.gradient_profile(profile, stops)?;
+        self.register_shading(shape, stops, None, space)
+    }
+
+    /// Apply [Self::register_gradient_with_spread] with an explicit ICC profile.
+    pub fn register_icc_gradient_with_spread(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        let space = self.gradient_profile(profile, stops)?;
+        self.register_spread(shape, stops, spread, bounds, space)
+    }
+
+    /// Apply [Self::register_repeating_gradient] with an explicit ICC profile.
+    pub fn register_repeating_icc_gradient(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        let space = self.gradient_profile(profile, stops)?;
+        self.register_shading(shape, stops, Some(periods(shape, interval, false)?), space)
+    }
+
+    fn gradient_profile(
+        &self,
+        profile: IccProfileId,
+        stops: &[(f32, Color)],
+    ) -> Result<Option<Override>> {
+        let id = self.icc_profile_ref(profile)?;
+        let channels = usize::from(profile.channels());
+        // shading_key checks the remaining stops against the first one.
+        if stops.first().is_none_or(|s| samples(s.1).1 != channels) {
+            return Err(invalid("ICC profile does not match gradient stops"));
+        }
+        Ok((self.colors.profile(channels) != Some(id)).then_some(Override::Profile(id)))
+    }
+
     /// Register a gradient in a single separation color space. Each stop is
     /// (offset, tint), with 0 for paper and 255 for full ink. The ink must
     /// belong to this document. See [Self::register_gradient] for offset rules.
@@ -168,7 +226,12 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, u8)],
     ) -> Result<GradientId> {
-        self.register_shading(shape, stops, None, Some(ink.reference(self)?))
+        self.register_shading(
+            shape,
+            stops,
+            None,
+            Some(Override::Ink(ink.reference(self)?)),
+        )
     }
 
     /// Repeat or reflect a single ink over the supplied linear or radial bounds.
@@ -181,7 +244,13 @@ impl<W: Write> Document<W> {
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
-        self.register_spread(shape, stops, spread, bounds, Some(ink.reference(self)?))
+        self.register_spread(
+            shape,
+            stops,
+            spread,
+            bounds,
+            Some(Override::Ink(ink.reference(self)?)),
+        )
     }
 
     /// Repeat ink tints over a parameter interval, including a sweep turn.
@@ -197,7 +266,7 @@ impl<W: Write> Document<W> {
             shape,
             stops,
             Some(periods(shape, interval, false)?),
-            Some(ink.reference(self)?),
+            Some(Override::Ink(ink.reference(self)?)),
         )
     }
 
@@ -207,13 +276,13 @@ impl<W: Write> Document<W> {
         stops: &[(f32, impl StopColor)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
-        ink: Option<Ref>,
+        space: Option<Override>,
     ) -> Result<GradientId> {
         if spread == GradientSpread::Pad {
-            return self.register_shading(shape, stops, None, ink);
+            return self.register_shading(shape, stops, None, space);
         }
         let periods = spread::Periods::new(shape, spread, bounds)?;
-        self.register_shading(periods.shape, stops, Some(periods), ink)
+        self.register_shading(periods.shape, stops, Some(periods), space)
     }
 
     fn register_shading(
@@ -221,9 +290,10 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, impl StopColor)],
         periods: Option<spread::Periods>,
-        ink: Option<Ref>,
+        space: Option<Override>,
     ) -> Result<GradientId> {
-        let (key, function_key, coords, count) = shading_key(&shape, stops, periods.as_ref(), ink)?;
+        let (key, function_key, coords, count) =
+            shading_key(&shape, stops, periods.as_ref(), space)?;
         let center = match shape {
             Gradient::Sweep([x, y, _]) => Some([x.to_bits(), y.to_bits()]),
             _ => None,
@@ -234,6 +304,18 @@ impl<W: Write> Document<W> {
             return Ok(handle(id));
         }
         let colors = self.colors;
+        let write_space = |dict: &mut pdf_writer::Dict<'_>| {
+            let entry = dict.insert(Name(b"ColorSpace"));
+            match space {
+                Some(Override::Ink(id)) => entry.primitive(id),
+                Some(Override::Profile(id)) => {
+                    entry
+                        .start::<pdf_writer::writers::ColorSpace>()
+                        .icc_based(id);
+                }
+                None => colors.write(entry.start(), count),
+            }
+        };
         let local = periods.as_ref().and_then(|p| p.local);
         let kind = match shape {
             Gradient::Radial(_) if local.is_some() => FunctionShadingType::Function,
@@ -256,11 +338,7 @@ impl<W: Write> Document<W> {
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    if let Some(id) = ink {
-                        mesh.pair(Name(b"ColorSpace"), id);
-                    } else {
-                        colors.write(mesh.color_space(), count);
-                    }
+                    write_space(&mut mesh);
                 })?;
                 self.gradients.insert(key, id);
                 self.colors_locked = true;
@@ -334,11 +412,7 @@ impl<W: Write> Document<W> {
             } else {
                 shading.coords(coords.iter().copied()).extend([true, true]);
             }
-            if let Some(id) = ink {
-                shading.pair(Name(b"ColorSpace"), id);
-            } else {
-                colors.write(shading.color_space(), count);
-            }
+            write_space(&mut shading);
         })?;
         self.gradients.insert(key, id);
         self.colors_locked = true;
@@ -367,6 +441,41 @@ fn periods(
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Register while drawing. See [Document::register_icc_gradient].
+    pub fn register_icc_gradient(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        self.doc.register_icc_gradient(profile, shape, stops)
+    }
+
+    /// See [Document::register_icc_gradient_with_spread].
+    pub fn register_icc_gradient_with_spread(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        stops: &[(f32, Color)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        self.doc
+            .register_icc_gradient_with_spread(profile, shape, stops, spread, bounds)
+    }
+
+    /// See [Document::register_repeating_icc_gradient].
+    pub fn register_repeating_icc_gradient(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+    ) -> Result<GradientId> {
+        self.doc
+            .register_repeating_icc_gradient(profile, shape, interval, stops)
+    }
+
     /// Register while drawing. See [Document::register_spot_gradient].
     pub fn register_spot_gradient(
         &mut self,
@@ -522,7 +631,7 @@ fn shading_key<'a>(
     shape: &'a Gradient,
     stops: &[(f32, impl StopColor)],
     periods: Option<&spread::Periods>,
-    ink: Option<Ref>,
+    space: Option<Override>,
 ) -> Result<(blake3::Hash, blake3::Hash, &'a [f32], usize)> {
     let coords: &[f32] = match shape {
         Gradient::Linear(v) if v[..2] != v[2..] => v,
@@ -576,8 +685,13 @@ fn shading_key<'a>(
     }
 
     let function = hash.finalize();
-    // An ink and a gray ramp may share a numeric function but never a shading.
-    hash.update(&ink.map_or(0, Ref::get).to_le_bytes());
+    // A numeric function can be shared across spaces. Profile streams and
+    // separation dictionaries have distinct document-local object numbers.
+    let resource = match space {
+        Some(Override::Ink(id) | Override::Profile(id)) => id.get(),
+        None => 0,
+    };
+    hash.update(&resource.to_le_bytes());
     hash.update(&[coords.len() as u8]);
     for v in coords {
         hash.update(&v.to_le_bytes());

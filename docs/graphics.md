@@ -103,6 +103,7 @@ Assigning a profile leaves pixel values unchanged. Labeling Adobe RGB data as sR
 To mix profiles on a page, use `page.set_fill_icc(id, color)?` for fills and `page.set_stroke_icc(id, color)?` for strokes. For `color`, supply a matching `yuba::paint::Color`. Then draw with commands such as `page.content().rect(10., 10., 40., 20.).fill_nonzero();`. Settings persist until you change the color or restore a saved graphics state.
 
 - `doc.set_default_profile(id)?` sets the default for the corresponding color space.
+- To override the profile for one gradient, call `doc.register_icc_gradient(id, shape, &stops)?` or the same method on an open page. Each stop must match the profile’s Gray, RGB or CMYK channels. The PDF viewer interprets the interpolated components in that profile. For repetition, pass the profile first to `register_icc_gradient_with_spread` or `register_repeating_icc_gradient`.
 - For individual images, pass `ImageOptions { profile: Some(id), interpolate: true }` to `register_pixels_with_options` or `register_image_with_options`. Match the profile to the color components excluding alpha. Pixel values are preserved.
 - Set rendering intent with `page.set_rendering_intent(yuba::RenderingIntent::RelativeColorimetric)`. Alternatives include `AbsoluteColorimetric`, `Perceptual` and `Saturation`. The viewer or print system performs ICC conversion.
 - Specify the print or display target with `doc.set_output_intent(id, subtype, identifier, info)?`. Output intent alone does not declare PDF/A or PDF/X conformance.

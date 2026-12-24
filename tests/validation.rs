@@ -129,6 +129,7 @@ mod external {
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
             let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            doc.compact_tag_references(true);
             if matches!(archive, A1a | A1b) {
                 let rgb = doc.register_icc_profile(yuba::SRGB)?;
                 doc.set_output_intent(
@@ -203,7 +204,8 @@ mod external {
                     page.destination("鶴", yuba::Destination::Fit)?;
                     // A second writing mode on a later page must share the
                     // same subset and map newly encountered characters.
-                    page.begin_tag(&para)?;
+                    let vertical = page.tag(&para, Tag::new(Role::Span))?;
+                    page.begin_tag(&vertical)?;
                     page.draw_text_with(
                         id,
                         15.,

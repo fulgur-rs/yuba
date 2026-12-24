@@ -127,7 +127,7 @@ impl Segments<'_> {
             self.pos = 0;
             self.newline = false;
             self.scratch.clear();
-            if decoder.fill(input, &mut self.scratch, self.remaining, true)? {
+            if decoder.fill(input, &mut self.scratch, true)? {
                 self.pending = None;
             }
             self.remaining -= self.scratch.len();
@@ -156,11 +156,15 @@ impl Segments<'_> {
                 self.scratch.clear();
                 let decoded =
                     decode::append(&self.input.page, &source, &mut self.scratch, self.remaining)?;
-                if let Some(decoder) = decoded.more {
+                if let Some(mut decoder) = decoded.more {
                     self.cached = None;
-                    let bytes = match source {
-                        Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
-                        Cow::Owned(raw) => Cow::Owned(raw.content),
+                    let bytes = if let Some(stage) = decoder.intermediate.take() {
+                        Cow::Owned(stage)
+                    } else {
+                        match source {
+                            Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
+                            Cow::Owned(raw) => Cow::Owned(raw.content),
+                        }
                     };
                     self.pending = Some((bytes, decoder));
                 } else {
@@ -282,6 +286,93 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
         assert!(output == expected);
         assert!(reader.scratch.capacity() <= crate::writer::BATCH_BYTES);
         assert_eq!(reader.remaining, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn predictor_rows_resume_without_retaining_decoded_segments() -> Result<()> {
+    use lopdf::dictionary;
+    use weezl::{BitOrder, encode::Encoder};
+    for (predictor, width, rows) in [
+        (2, 257, 1100),
+        (15, 257, 1100),
+        (15, 32767, 6),
+        (15, 70001, 3),
+    ] {
+        let mut plain = Vec::new();
+        let mut encoded = Vec::new();
+        for y in 0..rows {
+            if predictor == 2 {
+                encoded.push(b'%');
+                encoded.resize(encoded.len() + width - 1, 0);
+            } else if y == 0 {
+                encoded.push(0);
+                encoded.resize(encoded.len() + width, b'%');
+            } else {
+                // Paeth uses both the preceding row and its upper-left sample.
+                encoded.push(4);
+                encoded.resize(encoded.len() + width, 0);
+            }
+            plain.resize(plain.len() + width, b'%');
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&encoded)?;
+        let flate = z.finish()?;
+        let lzw = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+            .encode(&encoded)
+            .unwrap();
+        let params = dictionary! {"Predictor"=>predictor, "Columns"=>width as i64};
+        let mut hex = flate
+            .iter()
+            .flat_map(|b| format!("{b:02x}").into_bytes())
+            .collect::<Vec<_>>();
+        hex.push(b'>');
+        for stream in [
+            Stream::new(
+                dictionary! {"Filter"=>"FlateDecode","DecodeParms"=>params.clone()},
+                flate,
+            ),
+            Stream::new(
+                dictionary! {"Filter"=>"LZWDecode","DecodeParms"=>params.clone()},
+                lzw,
+            ),
+            Stream::new(
+                dictionary! {"Filter"=>vec!["ASCIIHexDecode".into(),"FlateDecode".into()],"DecodeParms"=>vec![Object::Null,params.clone().into()]},
+                hex,
+            ),
+        ] {
+            let mut pdf = lopdf::Document::with_version("1.7");
+            let id = pdf.add_object(stream);
+            let page = pdf.add_object(dictionary! {
+                "Type"=>"Page", "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+                "Contents"=>vec![Object::Reference(id),Object::Reference(id)]
+            });
+            let data = Data::get(&pdf, page)?;
+            let mut input = Input::Parsed(&pdf);
+            let loaded = input.load(page, Load::Form)?;
+            // The preceding segment contributes only its reconstructed
+            // content. The current one must also fit all PNG row markers.
+            let mut limits = Limits {
+                max_decoded_bytes: Some(plain.len() + encoded.len()),
+                ..Default::default()
+            };
+            assert!(data.form_data(&loaded, limits, true).is_err());
+            limits.max_decoded_bytes = Some(plain.len() + 1 + encoded.len());
+            let FormData::Segmented(mut reader) = data.form_data(&loaded, limits, true)? else {
+                panic!("unexpected buffered form");
+            };
+            let bound = crate::writer::BATCH_BYTES.max(width + 1);
+            assert!(
+                reader.scratch.capacity() <= bound,
+                "scratch: {}",
+                reader.scratch.capacity()
+            );
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual)?;
+            assert!(actual == [plain.as_slice(), &plain].join(&b'\n'));
+            assert!(reader.scratch.capacity() <= bound);
+        }
     }
     Ok(())
 }

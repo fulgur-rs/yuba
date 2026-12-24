@@ -54,6 +54,7 @@ fn rotated_inherited_crop_and_segmented_content() -> Test {
         source(),
         large,
         predicted_source(15),
+        predicted_content(15, &b"%abc\n".repeat(31000)),
         tiff_source(1),
         tiff_source(16),
     ] {
@@ -1022,6 +1023,10 @@ fn tiff_source(bits: usize) -> lopdf::Document {
 }
 
 fn predicted_source(predictor: i64) -> lopdf::Document {
+    predicted_content(predictor, &[])
+}
+
+fn predicted_content(predictor: i64, prefix: &[u8]) -> lopdf::Document {
     use std::io::Write;
     let mut pdf = source();
     let page = pdf.page_iter().next().unwrap();
@@ -1043,10 +1048,10 @@ fn predicted_source(predictor: i64) -> lopdf::Document {
     let s = pdf.get_object_mut(last).unwrap().as_stream_mut().unwrap();
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut prev = [0; 5];
-    for (i, row) in s.content.chunks(5).enumerate() {
+    for (i, row) in prefix.chunks(5).chain(s.content.chunks(5)).enumerate() {
         let method = match predictor {
             2 => 1,
-            15 => i as u8,
+            15 => (i % 5) as u8,
             10..=14 => predictor as u8 - 10,
             _ => 0,
         };
@@ -1102,39 +1107,83 @@ fn indirect_filters_and_predictors_preserve_merged_instructions() -> Test {
         .chain([1, 2, 4, 8, 16].into_iter().map(tiff_source))
         .chain([brotli])
     {
-        for file in [false, true] {
-            if file && !cfg!(feature = "flpdf") {
-                continue;
-            }
-            let mut doc = Document::new(Vec::new())?;
-            let mut src = match file {
-                #[cfg(feature = "flpdf")]
-                true => {
-                    let mut bytes = Vec::new();
-                    input.clone().save_to(&mut bytes)?;
-                    doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
-                }
-                _ => doc.pdf_source(&input, Limits::default())?,
-            };
-            let form = doc.import_page(&mut src, 0)?;
-            let mut page = doc.start_page(40., 80.)?;
-            page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
-            page.finish()?;
-            let output = lopdf::Document::load_mem(&doc.finish()?)?;
-            let stream = output
-                .objects
-                .values()
-                .filter_map(|o| o.as_stream().ok())
-                .find(|s| {
-                    s.dict.get(b"Subtype").and_then(Object::as_name).ok()
-                        == Some(b"Form".as_slice())
-                })
-                .unwrap();
-            assert_eq!(
-                stream.get_plain_content()?,
-                b"1 0 0 rg 10 20 40 40 re f \n40 0 0 40 50 20 cm /Im Do"
-            );
+        check_merged_instructions(
+            input,
+            b"1 0 0 rg 10 20 40 40 re f \n40 0 0 40 50 20 cm /Im Do",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn predicted_filter_chain_resumes_at_row_boundaries() -> Test {
+    // 10,922 encoded rows fit per block. Vary the previous row at each
+    // boundary and use every PNG method, including Average and Paeth.
+    let prefix = b"%abc\n%123\n%xyz\n".repeat(17000);
+    let input = predicted_content(15, &prefix);
+    let expected = [
+        b"1 0 0 rg 10 20 40 40 re f \n".as_slice(),
+        &prefix,
+        b"40 0 0 40 50 20 cm /Im Do",
+    ]
+    .concat();
+    check_merged_instructions(input, &expected)
+}
+
+fn check_merged_instructions(input: lopdf::Document, expected: &[u8]) -> Test {
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
         }
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = match file {
+            #[cfg(feature = "flpdf")]
+            true => {
+                let mut bytes = Vec::new();
+                input.clone().save_to(&mut bytes)?;
+                doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
+            }
+            _ => doc.pdf_source(&input, Limits::default())?,
+        };
+        let form = doc.import_page(&mut src, 0)?;
+        let mut page = doc.start_page(40., 80.)?;
+        page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
+        page.finish()?;
+        let output = lopdf::Document::load_mem(&doc.finish()?)?;
+        let stream = output
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .find(|s| {
+                s.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form".as_slice())
+            })
+            .unwrap();
+        assert!(stream.get_plain_content()? == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_predictor_tail_precedes_any_imported_objects() -> Test {
+    use std::io::Write;
+    for tail in [&[2, 1, 2][..], &[5, 0, 0, 0, 0, 0]] {
+        let mut input = source();
+        let page = input.page_iter().next().unwrap();
+        let last = input.get_dictionary(page)?.get(b"Contents")?.as_array()?[1].as_reference()?;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&b"\0%abc\n".repeat(30000))?;
+        z.write_all(tail)?;
+        *input.get_object_mut(last)?.as_stream_mut()? = Stream::new(
+            dictionary! {"Filter"=>"FlateDecode", "DecodeParms"=>dictionary!{"Predictor"=>15,"Columns"=>5}},
+            z.finish()?,
+        );
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(&input, Limits::default())?;
+        let before = doc.stats().objects;
+        assert!(doc.import_page(&mut src, 0).is_err());
+        assert_eq!(doc.stats().objects, before);
+        doc.start_page(10., 10.)?.finish()?;
+        doc.finish()?;
     }
     Ok(())
 }

@@ -158,7 +158,7 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_shading(shape, stops, None, space)
     }
 
@@ -171,7 +171,7 @@ impl<W: Write> Document<W> {
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_spread(shape, stops, spread, bounds, space)
     }
 
@@ -183,19 +183,19 @@ impl<W: Write> Document<W> {
         interval: std::ops::Range<f32>,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_shading(shape, stops, Some(periods(shape, interval, false)?), space)
     }
 
     fn gradient_profile(
         &self,
         profile: IccProfileId,
-        stops: &[(f32, Color)],
+        first: Option<Color>,
     ) -> Result<Option<Override>> {
         let id = self.icc_profile_ref(profile)?;
         let channels = usize::from(profile.channels());
         // shading_key checks the remaining stops against the first one.
-        if stops.first().is_none_or(|s| samples(s.1).1 != channels) {
+        if first.is_none_or(|color| samples(color).1 != channels) {
             return Err(invalid("ICC profile does not match gradient stops"));
         }
         Ok((self.colors.profile(channels) != Some(id)).then_some(Override::Profile(id)))

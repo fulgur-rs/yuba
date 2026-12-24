@@ -144,3 +144,159 @@ fn gray_defaults_do_not_change_coverage() -> Result<(), Box<dyn std::error::Erro
         5,
     )
 }
+
+#[test]
+fn profiled_groups_validate_and_share_shadings() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let rgb = doc.register_icc_profile(yuba::SRGB)?;
+    let gray = doc.register_icc_profile(yuba::SGRAY)?;
+    let foreign = Document::new(Vec::new())?.register_spot(yuba::Colorant::All, RED)?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Test Ink"), RED)?;
+    let id = doc.icc_profile_ref(rgb)?.get();
+    let tint = [(0., 255, 0), (1., 255, 255)];
+    let mut page = doc.start_page(120., 40.)?;
+    let spread = GradientSpread::Pad;
+    assert!(
+        page.create_icc_gradient_group(gray, AXIS, &FADE, spread, row(0.))
+            .is_err()
+    );
+    assert!(
+        page.create_spot_gradient_group(&foreign, AXIS, &tint, spread, row(0.))
+            .is_err()
+    );
+    let a = page.create_icc_gradient_group(rgb, AXIS, &FADE, spread, row(0.))?;
+    page.draw_group(&a)?;
+    page.flush_content()?;
+    let b = page.create_spot_gradient_group(&ink, AXIS, &tint, spread, row(0.))?;
+    page.draw_group(&b)?;
+    page.finish()?;
+    doc.clear_paint_cache();
+    let mut page = doc.start_page(120., 40.)?;
+    page.draw_group(&a)?;
+    page.draw_group(&b)?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(
+        pdf.matches(&format!("/ColorSpace [/ICCBased {id} 0 R]"))
+            .count(),
+        1
+    );
+    assert_eq!(pdf.matches("/Separation /Test#20Ink").count(), 1);
+    // Two color ramps share one opacity shading.
+    assert_eq!(pdf.matches("/ShadingType 2").count(), 3);
+    assert_eq!(pdf.matches("/ColorSpace /DeviceGray").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript with a98.icc"]
+fn profiled_opacity_matches_solid_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let wide = doc.register_icc_profile(&std::fs::read(
+        "/usr/share/ghostscript/iccprofiles/a98.icc",
+    )?)?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), RED)?;
+    let mut page = doc.start_page(120., 80.)?;
+    let green = Color::Rgb(80, 150, 70);
+    let group = page.create_icc_gradient_group(
+        wide,
+        AXIS,
+        &[(0., green, 0), (1., green, 255)],
+        GradientSpread::Pad,
+        row(40.),
+    )?;
+    page.draw_group(&group)?;
+    let spot = page.create_spot_gradient_group(
+        &ink,
+        AXIS,
+        &[(0., 255, 0), (1., 0, 255)],
+        GradientSpread::Pad,
+        row(0.),
+    )?;
+    page.draw_group(&spot)?;
+    for x in [30, 60, 90] {
+        page.content()
+            .set_fill_rgb(1., 1., 1.)
+            .rect(x as f32 - 10., 40., 20., 20.)
+            .fill_nonzero();
+        page.with_transparency(Transparency::opacity(x as f32 / 120.), |p| {
+            p.set_fill_icc(wide, green)?;
+            p.content()
+                .rect(x as f32 - 10., 40., 20., 20.)
+                .fill_nonzero();
+            Ok(())
+        })?;
+    }
+    page.finish()?;
+    common::check_first_page(doc.finish()?, 120, 80, 1, |name, data| {
+        let pixel = |x: usize, y: usize| &data[(y * 120 + x) * 3..(y * 120 + x) * 3 + 3];
+        // On paper, the applied ink fraction is opacity * (1 - opacity).
+        for (x, value) in [(30, 207u8), (60, 191), (90, 207)] {
+            let a = pixel(x, 10);
+            let b = pixel(x, 30);
+            assert!(
+                a.iter().zip(b).all(|(c, d)| c.abs_diff(*d) <= 5),
+                "{name} {x} {a:?} vs {b:?}"
+            );
+            let spot = pixel(x, 60);
+            assert!(
+                spot[0] >= 250 && spot[1].abs_diff(value) <= 5 && spot[2].abs_diff(value) <= 5,
+                "{name} {x} {spot:?}"
+            );
+        }
+    })
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn profiled_groups_in_tagged_archive() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{
+        ArtifactType, Metadata, Role, Tag,
+        validation::{Mode, PdfA, Targets, VeraPdf},
+    };
+    let targets = Targets {
+        archive: Some(PdfA::A2a),
+        ua1: true,
+    };
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier)?;
+    doc.tag(None, Tag::new(Role::Document))?;
+    let gray = doc.register_icc_profile(yuba::SGRAY)?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), RED)?;
+    let mut page = doc.start_page(120., 80.)?;
+    let a = page.create_icc_gradient_group(
+        gray,
+        AXIS,
+        &[(0., Color::Gray(0), 255), (1., Color::Gray(255), 0)],
+        GradientSpread::Pad,
+        row(40.),
+    )?;
+    let b = page.create_spot_gradient_group(
+        &ink,
+        AXIS,
+        &[(0., 255, 0), (1., 0, 255)],
+        GradientSpread::Pad,
+        row(0.),
+    )?;
+    let draw = |mut page: yuba::Page<'_, _>| -> std::io::Result<()> {
+        page.begin_artifact(ArtifactType::Layout)?;
+        page.draw_group(&a)?;
+        page.draw_group(&b)?;
+        page.end_mark()?;
+        page.finish()?;
+        Ok(())
+    };
+    draw(page)?;
+    draw(doc.start_page(120., 80.)?)?;
+    let meta = Metadata {
+        title: Some("Gradient"),
+        language: Some("en"),
+        created: Some("2026-02-01".parse()?),
+        ..Default::default()
+    };
+    let (_, errors) = doc.finish_checked(&meta, Mode::Strict, |_| {})?;
+    assert!(errors.is_empty());
+    Ok(())
+}

@@ -1,6 +1,6 @@
 use super::{Color, FillRule, Gradient, GradientSpread, Page};
 use crate::{
-    Group, GroupOptions, MaskType, PageBox, PageSettings, Transparency,
+    Group, GroupOptions, IccProfileId, MaskType, PageBox, PageSettings, SpotColor, Transparency,
     geom::{PathBuilder, Rect},
     writer::invalid,
 };
@@ -21,6 +21,51 @@ impl<W: Write> Page<'_, W> {
         spread: GradientSpread,
         bounds: Rect,
     ) -> Result<Group> {
+        self.gradient_group(shape, stops, spread, bounds, |color| color, None)
+    }
+
+    /// Create a [gradient group](Self::create_gradient_group) whose color
+    /// stops use a registered ICC profile. Opacity is independent of the
+    /// profile and ranges from 0 (transparent) to 255 (opaque).
+    pub fn create_icc_gradient_group(
+        &mut self,
+        profile: IccProfileId,
+        shape: Gradient,
+        stops: &[(f32, Color, u8)],
+        spread: GradientSpread,
+        bounds: Rect,
+    ) -> Result<Group> {
+        let space = self
+            .doc
+            .gradient_profile(profile, stops.first().map(|s| s.1))?;
+        self.gradient_group(shape, stops, spread, bounds, |color| color, space)
+    }
+
+    /// Create a [gradient group](Self::create_gradient_group) in a single
+    /// separation. Each stop is (position, tint, opacity). Tint ranges from
+    /// 0 (paper) to 255 (full ink) independently of opacity.
+    pub fn create_spot_gradient_group(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        stops: &[(f32, u8, u8)],
+        spread: GradientSpread,
+        bounds: Rect,
+    ) -> Result<Group> {
+        let space = super::Override::Ink(ink.reference(self.doc)?);
+        // A tint uses a single sample. The override supplies the separation.
+        self.gradient_group(shape, stops, spread, bounds, Color::Gray, Some(space))
+    }
+
+    fn gradient_group<C: Copy>(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, C, u8)],
+        spread: GradientSpread,
+        bounds: Rect,
+        sample: impl Fn(C) -> Color,
+        space: Option<super::Override>,
+    ) -> Result<Group> {
         let settings = PageSettings::new(PageBox::new(
             bounds.left(),
             bounds.top(),
@@ -29,8 +74,13 @@ impl<W: Write> Page<'_, W> {
         ));
         settings.validate()?;
         let &(_, _, alpha) = stops.first().ok_or_else(|| invalid("empty gradient"))?;
-        let mut ramp: Vec<_> = stops.iter().map(|&(pos, color, _)| (pos, color)).collect();
-        let color = self.register_gradient_with_spread(shape, &ramp, spread, bounds)?;
+        let mut ramp: Vec<_> = stops
+            .iter()
+            .map(|&(pos, color, _)| (pos, sample(color)))
+            .collect();
+        let color = self
+            .doc
+            .register_spread(shape, &ramp, spread, bounds, space)?;
         let path = PathBuilder::from_rect(bounds);
         let shading_group = |doc: &mut crate::Document<W>, id, options| {
             let mut layer = Page::new(doc, settings);

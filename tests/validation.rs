@@ -2346,6 +2346,119 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn ua_mcid_slots_gate_claims_across_flushes_and_forms() -> io::Result<()> {
+    use yuba::{Role, Tag};
+    for mode in [Mode::Report, Mode::Strict] {
+        for (raw, form) in [
+            ("0", false), // Reuses the tag in the previous stream.
+            ("2147483647", false),
+            ("0 /MCID 1", false),
+            ("-1", false),
+            ("", false),
+            ("[0]", false),
+            ("1", true), // Page slots are not visible inside the form.
+        ] {
+            let mut out = Vec::new();
+            let mut doc = Document::new_checked(&mut out, Targets::UA1, Accept(io::sink()))?;
+            let root = doc.tag(None, Tag::new(Role::Document))?;
+            let p = doc.tag(Some(&root), Tag::new(Role::P))?;
+            doc.start_page(100., 100.)?.finish()?;
+            let mut page = doc.start_page(100., 100.)?;
+            for _ in 0..2 {
+                page.begin_tag(&p)?;
+                page.content().rect(1., 1., 3., 3.).fill_nonzero();
+                page.end_mark()?;
+                page.flush_content()?;
+            }
+            if form {
+                page.begin_group(pdf_writer::Rect::new(0., 0., 90., 90.))?;
+                page.begin_tag(&p)?;
+                page.content().rect(1., 1., 3., 3.).fill_nonzero();
+                page.end_mark()?;
+            }
+            page.content().op(&format!("/P << /MCID {raw} >> BDC"));
+            page.content()
+                .rect(5., 5., 8., 8.)
+                .stroke()
+                .end_marked_content();
+            if form {
+                let group = page.end_group(Default::default())?;
+                page.draw_group(&group)?;
+            }
+            page.finish()?;
+            let mut seen = Vec::new();
+            let result = doc.finish_checked_with_locations(
+                &Metadata {
+                    title: Some("Slots"),
+                    language: Some("en"),
+                    ..Default::default()
+                },
+                mode,
+                |_| {},
+                |issue, location| {
+                    if issue.rule == "yuba.mcid-parent" {
+                        seen.push(location);
+                    }
+                },
+            );
+            assert_eq!(seen.len(), 1, "{raw}, form={form}");
+            assert_eq!(seen[0].object.is_some(), form);
+            assert_eq!(seen[0].page, (!form).then_some(2));
+            match mode {
+                Mode::Strict => assert!(result.unwrap_err().get_ref().unwrap().is::<Rejected>()),
+                Mode::Report => assert!(result?.0.ends_with(b"%%EOF\n")),
+            }
+            assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ua_mcid_slots_follow_deferred_attachments_and_reset_per_page() -> io::Result<()> {
+    deferred_mcid_slots(Accept(io::sink()))
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_mcid_slots() -> io::Result<()> {
+    deferred_mcid_slots(VeraPdf::new(
+        std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()),
+    )?)
+}
+
+fn deferred_mcid_slots(verifier: impl Verifier) -> io::Result<()> {
+    use yuba::{Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let p = doc.tag(Some(&root), Tag::new(Role::P))?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(100., 100.)?;
+        let content = page.begin_deferred_tag()?;
+        page.flush_content()?;
+        page.content().rect(1., 1., 5., 5.).fill_nonzero();
+        page.end_mark()?;
+        page.flush_content()?;
+        page.begin_tag(&p)?;
+        page.content().rect(8., 8., 5., 5.).stroke();
+        page.end_mark()?;
+        page.finish()?;
+        doc.attach_tag(&p, &content)?;
+    }
+    doc.finish_checked(
+        &Metadata {
+            title: Some("Deferred"),
+            language: Some("en"),
+            ..Default::default()
+        },
+        Mode::Strict,
+        |_| {},
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FormUse {
     Tagged,

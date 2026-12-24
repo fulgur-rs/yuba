@@ -2,6 +2,7 @@
 // contain every instruction, including the tail of the last segment.
 use super::page::resolve;
 use super::*;
+use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
 use std::borrow::Cow;
 mod simple;
 
@@ -73,7 +74,18 @@ pub(super) fn append(
                 };
                 Kind::Compressed(codec, Prediction::parse(pdf, params)?)
             }
-            b"BrotliDecode" => Kind::bytes(brotli),
+            b"BrotliDecode" => Kind::Compressed(
+                Codec::Brotli {
+                    decoder: Box::new(BrotliState::new_strict(
+                        StandardAlloc::default(),
+                        StandardAlloc::default(),
+                        StandardAlloc::default(),
+                    )),
+                    offset: 0,
+                    total: 0,
+                },
+                Prediction::None,
+            ),
             _ => return Err(invalid("unsupported segmented content filter")),
         };
         let mut decoder = Decoder {
@@ -303,27 +315,6 @@ fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Decode straight into the reusable segment buffer. Read once more at the
-// exact budget to distinguish a valid end marker from truncation or overflow.
-fn brotli(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    mut remaining: usize,
-    _batch: usize,
-) -> Result<Option<usize>> {
-    use std::io::Read;
-    let mut decoder = brotli_decompressor::Decompressor::new(input, 4096);
-    let mut buf = [0; 16384];
-    loop {
-        let capacity = buf.len().min(remaining.saturating_add(1));
-        let n = decoder.read(&mut buf[..capacity]).map_err(malformed)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        emit(out, &mut remaining, &buf[..n])?;
-    }
-}
-
 // Keep offsets into the compressed payload rather than borrowing a file
 // reader's temporary stream across calls to Segments::read.
 pub(super) struct Decoder {
@@ -348,6 +339,11 @@ impl Kind {
 }
 
 enum Codec {
+    Brotli {
+        decoder: Box<BrotliState<StandardAlloc, StandardAlloc, StandardAlloc>>,
+        offset: usize,
+        total: usize,
+    },
     Flate(flate2::Decompress),
     Lzw {
         decoder: weezl::decode::Decoder,
@@ -358,6 +354,41 @@ enum Codec {
 impl Codec {
     fn step(&mut self, input: &[u8], buf: &mut [u8]) -> Result<(usize, bool)> {
         match self {
+            Self::Brotli {
+                decoder,
+                offset,
+                total,
+            } => {
+                // The Brotli bit reader uses 32-bit positions. Pass a fresh
+                // input window so the absolute source offset stays in usize.
+                let rest = &input[*offset..];
+                let window = &rest[..rest.len().min(crate::writer::BATCH_BYTES)];
+                let mut available = window.len();
+                let mut consumed = 0;
+                let mut written = 0;
+                let mut space = buf.len();
+                let status = BrotliDecompressStream(
+                    &mut available,
+                    &mut consumed,
+                    window,
+                    &mut space,
+                    &mut written,
+                    buf,
+                    total,
+                    decoder,
+                );
+                *offset += consumed;
+                match status {
+                    BrotliResult::ResultSuccess if *offset == input.len() => Ok((written, true)),
+                    BrotliResult::ResultSuccess => Err(invalid("trailing Brotli content")),
+                    BrotliResult::ResultFailure => Err(invalid("invalid Brotli content")),
+                    BrotliResult::NeedsMoreInput if *offset == input.len() => {
+                        Err(invalid("incomplete Brotli content"))
+                    }
+                    _ if consumed == 0 && written == 0 => Err(invalid("stalled Brotli decoder")),
+                    _ => Ok((written, false)),
+                }
+            }
             Self::Flate(decoder) => {
                 use flate2::{FlushDecompress, Status};
                 let start = decoder.total_in() as usize;
@@ -460,8 +491,32 @@ mod tests {
         for budget in [0, plain.len() - 1] {
             assert!(append(&pdf, &stream, &mut Vec::new(), budget).is_err());
         }
-        stream.content.pop();
+        stream.content.push(0);
         assert!(append(&pdf, &stream, &mut Vec::new(), plain.len()).is_err());
+        stream.content.truncate(BR.len() - 1);
+        assert!(append(&pdf, &stream, &mut Vec::new(), plain.len()).is_err());
+    }
+
+    #[test]
+    fn brotli_checks_the_tail_after_resuming_across_input_windows() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        // One uncompressed 256 KiB meta-block and an empty final block.
+        let plain: Vec<_> = (0..262144).map(|i| i as u8).collect();
+        let mut bytes = vec![0xaf, 0xff, 0xff, 9];
+        bytes.extend_from_slice(&plain);
+        bytes.push(3);
+        let mut stream = Stream::new(dictionary! {"Filter"=>"BrotliDecode"}, bytes);
+        let decode = |stream: &Stream| -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let decoded = append(&pdf, stream, &mut out, plain.len())?;
+            let mut decoder = decoded.more.unwrap();
+            while !decoder.fill(&stream.content, &mut out, true)? {}
+            Ok(out)
+        };
+        assert!(decode(&stream).unwrap() == plain);
+        stream.content.pop();
+        assert!(decode(&stream).is_err());
     }
 
     #[test]

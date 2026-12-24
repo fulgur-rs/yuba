@@ -61,6 +61,8 @@ struct State {
     square: bool,
     horizontal_scale: f32,
     rise: f32,
+    char_spacing: f32,
+    word_spacing: f32,
 }
 impl Default for State {
     fn default() -> Self {
@@ -73,6 +75,8 @@ impl Default for State {
             square: false,
             horizontal_scale: 1.,
             rise: 0.,
+            char_spacing: 0.,
+            word_spacing: 0.,
         }
     }
 }
@@ -115,6 +119,10 @@ struct TextBounds {
     rect: Rect,
     left: f32,
     right: f32,
+    // Standard fonts advance relative to the previous code. Positioned
+    // glyphs supply their own origins and need no extra gaps here.
+    ordinary_gaps: f32,
+    space_gaps: f32,
 }
 
 #[derive(Default)]
@@ -137,6 +145,24 @@ impl Fit {
     pub(crate) fn begin_text(&mut self) {
         self.text.push_back(None);
     }
+    pub(crate) fn standard_text(
+        &mut self,
+        rect: Rect,
+        left: f32,
+        right: f32,
+        ordinary_gaps: usize,
+        space_gaps: usize,
+    ) -> Result<()> {
+        PageSettings::new(rect).validate()?;
+        self.text.push_back(Some(TextBounds {
+            rect,
+            left,
+            right,
+            ordinary_gaps: ordinary_gaps as f32,
+            space_gaps: space_gaps as f32,
+        }));
+        Ok(())
+    }
     pub(crate) fn glyph(&mut self, rect: Rect, left: f32, right: f32) -> Result<()> {
         PageSettings::new(rect).validate()?;
         let current = self
@@ -148,7 +174,13 @@ impl Fit {
             run.left = run.left.min(left);
             run.right = run.right.max(right);
         } else {
-            *current = Some(TextBounds { rect, left, right });
+            *current = Some(TextBounds {
+                rect,
+                left,
+                right,
+                ordinary_gaps: 0.,
+                space_gaps: 0.,
+            });
         }
         Ok(())
     }
@@ -200,12 +232,32 @@ impl Fit {
             .ok_or_else(|| invalid("use the text API on automatically sized pages"))?
         {
             let delta = self.state.horizontal_scale - 1.;
+            // Bound every prefix even when Tc and Tc + Tw have opposite
+            // signs. Only the two gap counts survive until the BT is scanned.
+            let mut lo = 0.;
+            let mut hi = 0.;
+            for (count, gap) in [
+                (r.ordinary_gaps, self.state.char_spacing),
+                (
+                    r.space_gaps,
+                    self.state.char_spacing + self.state.word_spacing,
+                ),
+            ] {
+                if count != 0. {
+                    let distance = count * gap * self.state.horizontal_scale;
+                    if !distance.is_finite() {
+                        return Err(invalid("text spacing overflow"));
+                    }
+                    lo += distance.min(0.);
+                    hi += distance.max(0.);
+                }
+            }
             let a = delta * r.left;
             let b = delta * r.right;
             let rect = Rect::new(
-                r.rect.x1 + a.min(b),
+                r.rect.x1 + a.min(b) + lo,
                 r.rect.y1 + self.state.rise,
-                r.rect.x2 + a.max(b),
+                r.rect.x2 + a.max(b) + hi,
                 r.rect.y2 + self.state.rise,
             );
             self.paint(mapped(self.state.ctm, rect)?);
@@ -276,7 +328,7 @@ impl Fit {
                 b"cm" | b"c" => 6,
                 b"re" | b"v" | b"y" => 4,
                 b"l" | b"m" => 2,
-                b"w" | b"M" | b"J" | b"j" | b"Tz" | b"Ts" => 1,
+                b"w" | b"M" | b"J" | b"j" | b"Tz" | b"Ts" | b"Tc" | b"Tw" => 1,
                 _ => n,
             };
             if n != count {
@@ -294,6 +346,8 @@ impl Fit {
                 }
                 b"cm" => self.state.ctm = t.pre_concat(Transform::from_row(a, b, c, d, e, f)),
                 b"Tz" => self.state.horizontal_scale = a / 100.,
+                b"Tc" => self.state.char_spacing = a,
+                b"Tw" => self.state.word_spacing = a,
                 b"Ts" => self.state.rise = a,
                 b"w" => self.state.width = a.abs(),
                 b"M" => self.state.miter = a,

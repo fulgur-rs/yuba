@@ -424,3 +424,69 @@ fn inherited_text_scale_and_rise_survive_flush() -> Result<()> {
     assert_eq!(media(doc.finish()?), [10., 20., 80., 45.]);
     Ok(())
 }
+
+#[test]
+fn standard_spacing_survives_flush_and_scales_with_text() -> Result<()> {
+    for text in ["A B", "É B"] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content()
+            .save_state()
+            .set_horizontal_scaling(200.)
+            .set_char_spacing(30.)
+            .set_word_spacing(100.);
+        page.flush_content()?;
+        page.draw_standard_text(yuba::StandardFont::Courier, 10., [30., 20.], text)?;
+        page.content().restore_state();
+        page.draw_standard_codes(yuba::StandardFont::Courier, 10., [30., 20.], b"A B")?;
+        page.finish()?;
+        // Three glyphs, two character gaps and one space. The envelope
+        // before spacing is [10, 140] under 200% horizontal scaling.
+        assert_eq!(media(doc.finish()?), [10., 10., 460., 35.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_standard_spacing_extends_left_without_counting_a_final_space() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .set_char_spacing(-40.)
+        .set_word_spacing(-100.);
+    page.draw_standard_codes(yuba::StandardFont::Courier, 10., [30., 20.], b"A B ")?;
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [-200., 10., 100., 35.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn opposing_spacing_keeps_intermediate_and_final_glyphs_visible()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.compress_content(true);
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .set_char_spacing(100.)
+        .set_word_spacing(-400.);
+    page.flush_content()?;
+    page.draw_standard_text(yuba::StandardFont::Courier, 10., [30., 20.], "AB C")?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert_eq!(media(pdf.clone()), [-280., 10., 300., 35.]);
+    common::check_first_page(pdf, 580, 25, 1, |renderer, pixels| {
+        // Courier advances by 6 pt. Relative to the fitted left edge,
+        // A starts at 310, B at 416, and C moves back to 228.
+        for x in [310, 416, 228] {
+            assert!(
+                pixels
+                    .as_chunks::<{ 580 * 3 }>()
+                    .0
+                    .iter()
+                    .any(|row| row[x * 3..(x + 6) * 3].iter().any(|&c| c < 200)),
+                "{renderer} missing glyph at {x}"
+            );
+        }
+    })
+}

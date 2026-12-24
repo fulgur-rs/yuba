@@ -421,3 +421,63 @@ fn shaping_parses_shared_bytes_once_per_registration() -> std::io::Result<()> {
     assert_eq!(later.advance(), [30., 0.]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Adwaita Sans"]
+fn shared_variable_font_shapes_each_registered_weight() -> std::io::Result<()> {
+    let data = Arc::new(std::fs::read(
+        std::env::var_os("YUBA_TEST_VARIABLE_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf".into()),
+    )?);
+    let mut doc = Document::new(Vec::new())?;
+    let mut advances = Vec::new();
+    for weight in [100., 900., 100.] {
+        let font = doc.register_font(data.clone(), 0, &[(*b"wght", weight)])?;
+        let mut face = ttf_parser::Face::parse(&data, 0).unwrap();
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight)
+            .unwrap();
+        let size = f32::from(face.units_per_em());
+        let width = f32::from(
+            face.glyph_hor_advance(face.glyph_index('H').unwrap())
+                .unwrap(),
+        );
+        let options = TextOptions {
+            script: Some(yuba::text::Script::LATIN),
+            ..Default::default()
+        };
+        // This face kerns punctuation against a following space at heavy
+        // weights. The cached default plan and explicit features must agree
+        // on the instance without leaking custom settings to the next run.
+        if weight == 900. {
+            use yuba::text::{Feature, FeatureTag};
+            let kern_off = [Feature::new(FeatureTag::new(b"kern"), 0, ..)];
+            for text in ["e, ", "e. "] {
+                let default = doc.shape_text(font, size, text, options.clone())?.advance();
+                let unkerned = doc
+                    .shape_text(
+                        font,
+                        size,
+                        text,
+                        TextOptions {
+                            features: &kern_off,
+                            ..options.clone()
+                        },
+                    )?
+                    .advance();
+                assert!(default[0] < unkerned[0]);
+                assert_eq!(
+                    doc.shape_text(font, size, text, options.clone())?.advance(),
+                    default
+                );
+            }
+        }
+        let run = doc.shape_text(font, size, "H", options)?;
+        assert_eq!(run.advance(), [width, 0.]);
+        advances.push(width);
+    }
+    assert_ne!(advances[0], advances[1]);
+    assert_eq!(advances[0], advances[2]);
+    doc.finish_fonts()?;
+    assert_eq!(Arc::strong_count(&data), 1);
+    Ok(())
+}

@@ -16,8 +16,6 @@ use pdf_writer::{
     Name, Rect, Ref, Str,
     types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap},
 };
-#[cfg(feature = "text")]
-use rustybuzz::Face as ShapingFace;
 use std::{
     collections::BTreeMap,
     io::{Result, Write},
@@ -464,20 +462,9 @@ struct VerticalFont {
     key: Box<str>,
 }
 
-// Only the first nonempty shaping request initializes this cell.
-// A shared owner keeps the borrowed tables valid when the font arena moves.
-#[cfg(feature = "text")]
-self_cell::self_cell!(
-    struct ParsedFace {
-        owner: FontData,
-        #[covariant]
-        dependent: ShapingFace,
-    }
-);
-
 pub(crate) struct Font {
     #[cfg(feature = "text")]
-    parsed: std::sync::OnceLock<Option<ParsedFace>>,
+    parsed: std::sync::OnceLock<Option<harfrust::Font>>,
     pub(crate) id: FontId,
     data: FontData,
     index: u32,
@@ -1584,24 +1571,22 @@ impl Font {
         matches!(self.encoding, Encoding::Bitmap { .. })
     }
     #[cfg(feature = "text")]
-    pub(crate) fn shaping_face(&self) -> Result<&rustybuzz::Face<'_>> {
+    pub(crate) fn shaping_face(&self) -> Result<&harfrust::Font> {
         self.parsed
             .get_or_init(|| {
-                ParsedFace::try_new(self.data.clone(), |data| {
-                    let mut face =
-                        rustybuzz::Face::from_slice(data.as_ref().as_ref(), self.index).ok_or(())?;
-                    for (tag, value) in &self.axes {
-                        face.set_variations(&[rustybuzz::Variation {
-                            tag: Tag::from_bytes(tag),
-                            value: *value,
-                        }]);
-                    }
-                    Ok::<_, ()>(face)
-                })
-                .ok()
+                // HarfRust keeps the original shared buffer and caches layout
+                // tables for this face and variation instance.
+                let font = harfrust::Font::new(self.data.clone(), self.index)?;
+                if self.axes.is_empty() {
+                    return Some(font);
+                }
+                let axes = self
+                    .axes
+                    .iter()
+                    .map(|(tag, value)| (harfrust::Tag::new(tag), *value));
+                Some(font.instance_builder().variations(axes).build())
             })
             .as_ref()
-            .map(ParsedFace::borrow_dependent)
             .ok_or_else(|| invalid("cannot shape this face"))
     }
 }

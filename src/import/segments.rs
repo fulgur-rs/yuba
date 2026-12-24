@@ -127,7 +127,7 @@ impl Segments<'_> {
             self.pos = 0;
             self.newline = false;
             self.scratch.clear();
-            if decoder.fill(input, &mut self.scratch, true)? {
+            if decoder.fill(input, &mut self.scratch)? {
                 self.pending = None;
             }
             self.remaining -= self.scratch.len();
@@ -156,15 +156,11 @@ impl Segments<'_> {
                 self.scratch.clear();
                 let decoded =
                     decode::append(&self.input.page, &source, &mut self.scratch, self.remaining)?;
-                if let Some(mut decoder) = decoded.more {
+                if let Some(decoder) = decoded.more {
                     self.cached = None;
-                    let bytes = if let Some(stage) = decoder.intermediate.take() {
-                        Cow::Owned(stage)
-                    } else {
-                        match source {
-                            Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
-                            Cow::Owned(raw) => Cow::Owned(raw.content),
-                        }
+                    let bytes = match source {
+                        Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
+                        Cow::Owned(raw) => Cow::Owned(raw.content),
                     };
                     self.pending = Some((bytes, decoder));
                 } else {

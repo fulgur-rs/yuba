@@ -3,7 +3,7 @@
 use super::page::resolve;
 use super::*;
 use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
-use std::borrow::Cow;
+
 mod simple;
 
 pub(super) struct Decoded {
@@ -38,8 +38,7 @@ pub(super) fn append(
         Some(p @ Object::Dictionary(_)) if filters.len() == 1 => Some(std::slice::from_ref(p)),
         _ => return Err(invalid("invalid content filter parameters")),
     };
-    let mut input = Cow::Borrowed(stream.content.as_slice());
-    let mut window = None;
+    let mut windows = Vec::new();
     for (i, filter) in filters.iter().enumerate() {
         let name = resolve(pdf, filter)?.as_name().map_err(malformed)?;
         let params = parms
@@ -50,12 +49,23 @@ pub(super) fn append(
             .transpose()
             .map_err(malformed)?;
         let last = i + 1 == filters.len();
-        let mut intermediate = Vec::new();
+        let mut intermediate = if last {
+            Vec::new()
+        } else {
+            Vec::with_capacity(
+                stream
+                    .content
+                    .len()
+                    .clamp(128, crate::writer::BATCH_BYTES)
+                    .next_power_of_two()
+                    .min(remaining),
+            )
+        };
         let target = if last { &mut *out } else { &mut intermediate };
         let kind = match name {
-            b"ASCIIHexDecode" => Kind::bytes(simple::hex),
-            b"ASCII85Decode" => Kind::bytes(simple::ascii85),
-            b"RunLengthDecode" => Kind::bytes(simple::run_length),
+            b"ASCIIHexDecode" => Kind::bytes(simple::Filter::HEX),
+            b"ASCII85Decode" => Kind::bytes(simple::Filter::ASCII85),
+            b"RunLengthDecode" => Kind::bytes(simple::Filter::RUN_LENGTH),
             b"FlateDecode" | b"LZWDecode" => {
                 let codec = if name == b"FlateDecode" {
                     Codec::Flate(flate2::Decompress::new(true))
@@ -90,53 +100,35 @@ pub(super) fn append(
             _ => return Err(invalid("unsupported segmented content filter")),
         };
         let stage = Stage { kind, remaining };
-        if i + 2 == filters.len()
-            && matches!(
-                resolve(pdf, &filters[i + 1])?
-                    .as_name()
-                    .map_err(malformed)?,
-                b"FlateDecode" | b"LZWDecode" | b"BrotliDecode"
-            )
-        {
-            window = Some(Window {
-                stage,
-                done: false,
-                // RunLength packets can add up to 128 bytes at once.
-                // Start on a power of two so growth fits the block.
-                data: Vec::with_capacity(
-                    input
-                        .len()
-                        .clamp(128, crate::writer::BATCH_BYTES)
-                        .next_power_of_two()
-                        .min(remaining),
-                ),
-                base: 0,
-            });
-            continue;
-        }
-        let mut decoder = Decoder {
-            window: window.take(),
-            stage,
-            intermediate: None,
-        };
-        // Earlier filters supply contiguous input to the next stage.
-        let done = decoder.fill(&input, target, last)?;
+        // Pull one block before allocating the next codec. A completed
+        // prefix can be replaced by its last block, even for deep chains.
+        let mut decoder = Decoder { windows, stage };
+        let done = decoder.fill(&stream.content, target)?;
         peak = peak.max(remaining - decoder.stage.remaining);
-        if let Some(w) = &decoder.window {
-            peak = peak.max(remaining - w.stage.remaining);
-        }
-        if !done {
-            if let Cow::Owned(stage) = input {
-                decoder.intermediate = Some(stage);
+        if last {
+            for w in &decoder.windows {
+                peak = peak.max(remaining - w.stage.remaining);
             }
             return Ok(Decoded {
                 peak,
-                more: Some(Box::new(decoder)),
+                more: (!done).then(|| Box::new(decoder)),
             });
         }
-        input = Cow::Owned(intermediate);
+        windows = decoder.windows;
+        if done {
+            for w in &windows {
+                peak = peak.max(remaining - w.stage.remaining);
+            }
+            windows.clear();
+        }
+        windows.push(Window {
+            stage: decoder.stage,
+            done,
+            data: intermediate,
+            base: 0,
+        });
     }
-    Ok(Decoded { peak, more: None })
+    unreachable!("empty filter list rejected above")
 }
 
 enum Prediction {
@@ -348,9 +340,7 @@ fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
 // reader's temporary stream across calls to Segments::read.
 pub(super) struct Decoder {
     stage: Stage,
-    window: Option<Window>,
-    // A resumed filter may consume the preceding filter’s output.
-    pub(super) intermediate: Option<Vec<u8>>,
+    windows: Vec<Window>,
 }
 
 struct Stage {
@@ -368,39 +358,10 @@ struct Window {
     base: usize,
 }
 
-impl Window {
-    fn refill(&mut self, input: &[u8]) -> Result<()> {
-        if !self.done {
-            self.base += self.data.len();
-            self.data.clear();
-            self.done = self.stage.fill(input, &mut self.data, true, |codec, buf| {
-                codec.step(&input[codec.consumed()..], buf, true)
-            })?;
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, codec: &mut Codec, input: &[u8], buf: &mut [u8]) -> Result<(usize, bool)> {
-        if codec.consumed() == self.base + self.data.len() {
-            self.refill(input)?;
-        }
-        let unread = &self.data[codec.consumed() - self.base..];
-        let (n, done) = codec.step(unread, buf, self.done)?;
-        if done {
-            // The codec may finish before the wrapper's end marker. Still
-            // enforce the wrapper's syntax and budget, including its tail.
-            while !self.done {
-                self.refill(input)?;
-                if matches!(codec, Codec::Brotli { .. }) && !self.data.is_empty() {
-                    return Err(invalid("trailing Brotli content"));
-                }
-            }
-        }
-        Ok((n, done))
-    }
-}
-
 enum Kind {
+    Drain {
+        strict: bool,
+    },
     Bytes {
         filter: simple::Filter,
         offset: usize,
@@ -497,71 +458,129 @@ impl Codec {
     }
 }
 impl Decoder {
-    pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, chunked: bool) -> Result<bool> {
-        self.stage.fill(input, out, chunked, |codec, target| {
-            match &mut self.window {
-                Some(w) => w.step(codec, input, target),
-                None => codec.step(&input[codec.consumed()..], target, true),
+    // Walk upstream only when a stage needs input. Each window is either
+    // being filled (possibly a partial predictor row) or available to the
+    // next stage. The depth of the filter list never affects stack depth.
+    pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        let start = out.len();
+        let mut i = self.windows.len();
+        loop {
+            let (before, after) = self.windows.split_at_mut(i);
+            let (bytes, base, last) = match before.last() {
+                Some(w) => (w.data.as_slice(), w.base, w.done),
+                None => (input, 0, true),
+            };
+            let status = if let Some(w) = after.first_mut() {
+                w.stage.pump(bytes, base, last, &mut w.data, 0)?
+            } else {
+                self.stage.pump(bytes, base, last, out, start)?
+            };
+            match status {
+                Status::NeedInput => {
+                    let w = before
+                        .last_mut()
+                        .expect("only a non-final input can need refilling");
+                    w.base += w.data.len();
+                    w.data.clear();
+                    i -= 1;
+                }
+                Status::Block | Status::Done => {
+                    let done = matches!(status, Status::Done);
+                    let Some(w) = after.first_mut() else {
+                        return Ok(done);
+                    };
+                    w.done = done;
+                    i += 1;
+                }
             }
-        })
+        }
     }
 }
 
+enum Status {
+    NeedInput,
+    Block,
+    Done,
+}
+
 impl Stage {
-    /// Return true only after reading the end marker. At the exact byte
-    /// budget allow one probe byte so overflow cannot look like EOF.
-    fn fill(
+    fn pump(
         &mut self,
         input: &[u8],
+        base: usize,
+        last: bool,
         out: &mut Vec<u8>,
-        chunked: bool,
-        mut step: impl FnMut(&mut Codec, &mut [u8]) -> Result<(usize, bool)>,
-    ) -> Result<bool> {
-        let start = out.len();
-        let (codec, prediction) = match &mut self.kind {
+        start: usize,
+    ) -> Result<Status> {
+        let strict = match &mut self.kind {
+            Kind::Drain { strict } => {
+                if *strict && !input.is_empty() {
+                    return Err(invalid("trailing Brotli content"));
+                }
+                *strict
+            }
             Kind::Bytes { filter, offset } => {
-                let batch = if chunked {
-                    crate::writer::BATCH_BYTES
-                } else {
-                    usize::MAX
-                };
-                let next = filter(&input[*offset..], out, self.remaining, batch)?;
-                self.remaining -= out.len() - start;
+                let batch = crate::writer::BATCH_BYTES - (out.len() - start);
+                let before = out.len();
+                let next =
+                    filter.decode(&input[*offset - base..], out, self.remaining, batch, last)?;
+                self.remaining -= out.len() - before;
                 if let Some(n) = next {
                     *offset += n;
+                    return Ok(
+                        if !last
+                            && *offset - base == input.len()
+                            && out.len() - start < crate::writer::BATCH_BYTES
+                        {
+                            Status::NeedInput
+                        } else {
+                            Status::Block
+                        },
+                    );
                 }
-                return Ok(next.is_none());
+                false
             }
-            Kind::Compressed(codec, prediction) => (codec, prediction),
+            Kind::Compressed(codec, prediction) => {
+                let mut batch = prediction.batch() - (out.len() - start);
+                let mut buf = [0; 16384];
+                loop {
+                    let unread = &input[codec.consumed() - base..];
+                    if unread.is_empty() && !last {
+                        return Ok(Status::NeedInput);
+                    }
+                    // Probe one byte at the budget boundary to distinguish overflow from EOF.
+                    let capacity = buf.len().min(batch).min(self.remaining.saturating_add(1));
+                    let (n, end) = codec.step(unread, &mut buf[..capacity], last)?;
+                    if n > out.capacity() - out.len() && n <= self.remaining {
+                        let growth = (out.len() - start).max(crate::writer::BATCH_BYTES);
+                        out.try_reserve_exact(if end {
+                            n
+                        } else {
+                            batch.min(self.remaining).min(growth)
+                        })
+                        .map_err(io::Error::other)?;
+                    }
+                    emit(out, &mut self.remaining, &buf[..n])?;
+                    batch -= n;
+                    if end || batch == 0 {
+                        prediction.reconstruct(out, start, end)?;
+                        if !end {
+                            return Ok(Status::Block);
+                        }
+                        break;
+                    }
+                }
+                matches!(codec, Codec::Brotli { .. })
+            }
         };
-        let mut batch = if chunked {
-            prediction.batch()
+        // Validate outer end markers and budgets even if an inner filter
+        // finished early. Release codec and predictor storage immediately.
+        self.kind = Kind::Drain { strict };
+        Ok(if last {
+            Status::Done
         } else {
-            usize::MAX
-        };
-        let mut buf = [0; 16384];
-        let mut done = false;
-        while batch != 0 && !done {
-            let capacity = buf.len().min(batch).min(self.remaining.saturating_add(1));
-            let target = &mut buf[..capacity];
-            let (n, end) = step(codec, target)?;
-            // Do not allocate a wide row based on dictionary values alone.
-            // Grow with actual output and stop at the next row boundary.
-            if chunked && n > out.capacity() - out.len() && n <= self.remaining {
-                let growth = (out.len() - start).max(crate::writer::BATCH_BYTES);
-                out.try_reserve_exact(if end {
-                    n
-                } else {
-                    batch.min(self.remaining).min(growth)
-                })
-                .map_err(io::Error::other)?;
-            }
-            emit(out, &mut self.remaining, &buf[..n])?;
-            batch -= n;
-            done = end;
-        }
-        prediction.reconstruct(out, start, done)?;
-        Ok(done)
+            Status::NeedInput
+        })
     }
 }
 
@@ -609,7 +628,7 @@ mod tests {
             let mut out = Vec::new();
             let decoded = append(&pdf, stream, &mut out, plain.len())?;
             let mut decoder = decoded.more.unwrap();
-            while !decoder.fill(&stream.content, &mut out, true)? {}
+            while !decoder.fill(&stream.content, &mut out)? {}
             Ok(out)
         };
         assert!(decode(&stream).unwrap() == plain);
@@ -761,6 +780,126 @@ mod tests {
     }
 
     #[test]
+    fn byte_filters_resume_after_split_literals_and_hex_digits() -> Result<()> {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        let plain = b"q Q ".repeat(50000);
+        let mut hex = b" ".to_vec();
+        hex.extend(b"71205120".repeat(50000));
+        hex.push(b'>');
+        let mut runs = Vec::new();
+        for chunk in hex.chunks(97) {
+            runs.push(chunk.len() as u8 - 1);
+            runs.extend_from_slice(chunk);
+        }
+        runs.push(128);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&runs)?;
+        let stream = Stream::new(
+            dictionary! {"Filter"=>vec!["FlateDecode".into(),"RunLengthDecode".into(),"ASCIIHexDecode".into()]},
+            z.finish()?,
+        );
+        let mut out = Vec::new();
+        let mut decoder = append(&pdf, &stream, &mut out, runs.len())?.more.unwrap();
+        while !decoder.fill(&stream.content, &mut out)? {}
+        assert!(out == plain);
+        Ok(())
+    }
+
+    #[test]
+    fn early_end_still_checks_outer_budget_and_trailer() -> Result<()> {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        let mut runs = vec![2, b'4', b'1', b'>'];
+        for _ in 0..1024 {
+            runs.extend_from_slice(&[129, 32]);
+        }
+        runs.push(128);
+        let mut stream = Stream::new(
+            dictionary! {"Filter"=>vec!["RunLengthDecode".into(),"ASCIIHexDecode".into()]},
+            runs,
+        );
+        let mut out = Vec::new();
+        let limit = 3 + 128 * 1024;
+        let decoded = append(&pdf, &stream, &mut out, limit)?;
+        assert_eq!(out, b"A");
+        assert_eq!(decoded.peak, limit);
+        assert!(decoded.more.is_none());
+        assert!(append(&pdf, &stream, &mut Vec::new(), limit - 1).is_err());
+        stream.content.pop();
+        assert!(append(&pdf, &stream, &mut Vec::new(), limit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deep_filter_lists_resume_and_release_finished_stages() -> Result<()> {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        for (depth, plain) in [(512, b"q Q".to_vec()), (64, b"q Q ".repeat(20000))] {
+            let mut bytes = plain.clone();
+            for _ in 0..depth {
+                let mut z =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+                z.write_all(&bytes)?;
+                bytes = z.finish()?;
+            }
+            let stream = Stream::new(
+                dictionary! {"Filter"=>vec![Object::Name(b"FlateDecode".to_vec());depth]},
+                bytes,
+            );
+            let mut out = Vec::new();
+            let decoded = append(&pdf, &stream, &mut out, stream.content.len())?;
+            assert_eq!(
+                decoded.more.is_some(),
+                plain.len() > crate::writer::BATCH_BYTES
+            );
+            if let Some(mut decoder) = decoded.more {
+                assert_eq!(decoder.windows.len(), depth - 1);
+                while !decoder.fill(&stream.content, &mut out)? {}
+            }
+            assert!(out == plain);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn three_filters_split_ascii85_groups_and_validate_the_outer_trailer() -> Result<()> {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        let plain = b"q Q ".repeat(90000);
+        let mut inner = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        inner.write_all(&plain)?;
+        let mut ascii = Vec::new();
+        crate::stream_data::copy(&mut inner.finish()?.as_slice(), &mut ascii, true, false)?;
+        let mut outer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        outer.write_all(&ascii)?;
+        let mut stream = Stream::new(
+            dictionary! {"Filter"=>vec!["FlateDecode".into(),"ASCII85Decode".into(),"FlateDecode".into()]},
+            outer.finish()?,
+        );
+        let check = |stream: &Stream, budget| -> Result<()> {
+            let mut out = vec![42];
+            let mut decoder = append(&pdf, stream, &mut out, budget)?.more.unwrap();
+            assert_eq!(decoder.windows.len(), 2);
+            assert!(
+                decoder
+                    .windows
+                    .iter()
+                    .all(|w| w.data.capacity() <= crate::writer::BATCH_BYTES)
+            );
+            while !decoder.fill(&stream.content, &mut out)? {}
+            assert_eq!(out[0], 42);
+            assert!(out[1..] == plain);
+            Ok(())
+        };
+        check(&stream, ascii.len())?;
+        assert!(check(&stream, ascii.len() - 1).is_err());
+        stream.content.pop();
+        assert!(check(&stream, ascii.len()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn chained_page_filters_resume_without_a_full_intermediate() -> Result<()> {
         use lopdf::dictionary;
         let pdf = lopdf::Document::new();
@@ -806,16 +945,10 @@ mod tests {
                 let check = |stream: &Stream, budget| -> Result<()> {
                     let mut out = Vec::new();
                     let mut decoder = append(&pdf, stream, &mut out, budget)?.more.unwrap();
-                    assert!(
-                        decoder.intermediate.is_none(),
-                        "retained the full intermediate"
-                    );
+                    assert_eq!(decoder.windows.len(), 1);
                     loop {
-                        assert!(
-                            decoder.window.as_ref().unwrap().data.capacity()
-                                <= crate::writer::BATCH_BYTES
-                        );
-                        if decoder.fill(&stream.content, &mut out, true)? {
+                        assert!(decoder.windows[0].data.capacity() <= crate::writer::BATCH_BYTES);
+                        if decoder.fill(&stream.content, &mut out)? {
                             break;
                         }
                     }

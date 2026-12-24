@@ -105,20 +105,7 @@ fn palette_alpha_foreground_mixed_run_and_extraction() -> Test {
     p.draw_glyph_outlines(b, 100., [Glyph { x: 200., ..GLYPH }])?;
     p.finish()?;
     let bytes = doc.finish()?;
-    let mut child = Command::new("pdftotext")
-        .args(["-", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(&bytes)?;
-    let text = child.wait_with_output()?;
-    assert!(text.status.success());
-    assert_eq!(
-        String::from_utf8(text.stdout)?
-            .split_whitespace()
-            .collect::<String>(),
-        "山川"
-    );
+    check_extraction(&bytes, "山川")?;
     common::check_pixels(
         bytes,
         300,
@@ -944,5 +931,109 @@ fn invisible_bitmap_program_streams_before_the_font_dictionary() -> Test {
     assert_eq!(early.matches(" d0").count(), 1);
     assert!(!early.contains("/Type3"));
     assert_eq!(String::from_utf8_lossy(&pdf).matches(" d0").count(), 1);
+    Ok(())
+}
+
+fn bgra_font(scalable: bool) -> Arc<Vec<u8>> {
+    // Half opaque orange (255, 128, 0), stored as premultiplied BGRA.
+    test_font::bitmap_fixture(1, scalable, 1, &[0, 64, 128, 128].repeat(16), false)
+}
+
+#[test]
+fn cbdt_takes_priority_over_monochrome_strikes() -> Test {
+    let font = test_font::png_strike(1, false, true)?;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font, 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_glyphs(id, 100., &[GLYPH])?;
+    p.finish()?;
+    assert_eq!(doc.stats().images, 1);
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn cbdt_bgra_is_shared_across_pages() -> Test {
+    for scalable in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(bgra_font(scalable), 0, &[])?;
+        for _ in 0..2 {
+            let mut p = doc.start_page(100., 100.)?;
+            p.draw_glyphs(id, 100., &[GLYPH])?;
+            p.finish()?;
+        }
+        assert_eq!(doc.stats().images, 1);
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cbdt_bgra_checks_premultiplication_and_image_limits() -> Test {
+    for (pixel, width, bytes) in [
+        ([0, 0, 1, 0], 4, 64),
+        ([3, 2, 1, 2], 4, 64),
+        ([0, 0, 0, 0], 3, 64),
+        ([0, 0, 0, 0], 4, 63),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(width);
+        limits.max_alloc = Some(bytes);
+        doc.set_glyph_image_limits(limits);
+        let font = test_font::bitmap_fixture(1, false, 1, &pixel.repeat(16), false);
+        let id = doc.register_font(font, 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        assert_eq!(
+            p.draw_glyphs(id, 100., &[GLYPH]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        drop(p);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn cbdt_bgra_composites_and_extracts() -> Test {
+    for scalable in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(bgra_font(scalable), 0, &[])?;
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[GLYPH])?;
+        p.finish()?;
+        let bytes = doc.finish()?;
+        check_extraction(&bytes, "山")?;
+        common::check_pixels(
+            bytes,
+            100,
+            100,
+            &[
+                (10, 70, [255; 3]),
+                (30, 70, [255, 191, 127]),
+                (30, 45, [255; 3]),
+            ],
+            2,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_extraction(bytes: &[u8], expected: &str) -> Test {
+    let mut child = Command::new("pdftotext")
+        .args(["-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(bytes)?;
+    let text = child.wait_with_output()?;
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout)?
+            .split_whitespace()
+            .collect::<String>(),
+        expected
+    );
     Ok(())
 }

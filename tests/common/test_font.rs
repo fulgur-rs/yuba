@@ -76,6 +76,14 @@ pub fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
 }
 
 pub fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
+    png_strike(gid, scalable, false)
+}
+
+pub fn png_strike(
+    gid: u16,
+    scalable: bool,
+    mono: bool,
+) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
     use image::ImageEncoder;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(
@@ -84,32 +92,52 @@ pub fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn st
         4,
         image::ExtendedColorType::Rgb8,
     )?;
-    // One small-metrics PNG strike at (2,1) in a 10 ppem cell.
-    let mut cbdt = words(&[3, 0]);
-    cbdt.extend([4, 4, 2, 5, 10]);
-    cbdt.extend((png.len() as u32).to_be_bytes());
-    cbdt.extend(png);
-    let mut cblc = words(&[3, 0, 0, 1, 0, 56, 0, 24, 0, 1]);
-    cblc.resize(48, 0);
-    cblc.extend(words(&[
-        gid,
-        gid,
-        0x0a0a,
-        0x2001,
-        gid,
-        gid,
-        0,
-        8,
-        1,
-        17,
-        0,
-        4,
-        0,
-        0,
-        0,
-        cbdt.len() as u16 - 4,
-    ]));
-    let mut data = fixture(vec![(b"CBDT", cbdt), (b"CBLC", cblc)]);
+    let mut data = (png.len() as u32).to_be_bytes().to_vec();
+    data.extend(png);
+    Ok(bitmap_fixture(gid, scalable, 17, &data, mono))
+}
+
+pub fn bitmap_fixture(
+    gid: u16,
+    scalable: bool,
+    format: u16,
+    pixels: &[u8],
+    mono: bool,
+) -> Arc<Vec<u8>> {
+    // One small-metrics strike at (2,1) in a 10 ppem cell.
+    let strike = |version, depth: u16, format, pixels: &[u8]| {
+        let mut data = words(&[version, 0]);
+        data.extend([4, 4, 2, 5, 10]);
+        data.extend(pixels);
+        let mut index = words(&[version, 0, 0, 1, 0, 56, 0, 24, 0, 1]);
+        index.resize(48, 0);
+        index.extend(words(&[
+            gid,
+            gid,
+            0x0a0a,
+            depth << 8 | 1,
+            gid,
+            gid,
+            0,
+            8,
+            1,
+            format,
+            0,
+            4,
+            0,
+            0,
+            0,
+            data.len() as u16 - 4,
+        ]));
+        (data, index)
+    };
+    let (cbdt, cblc) = strike(3, 32, format, pixels);
+    let mut tables = vec![(b"CBDT", cbdt), (b"CBLC", cblc)];
+    if mono {
+        let (ebdt, eblc) = strike(2, 1, 1, &[0xf0; 4]);
+        tables.extend([(b"EBDT", ebdt), (b"EBLC", eblc)]);
+    }
+    let mut data = fixture(tables);
     if !scalable {
         // Hide the outline table without changing directory order.
         let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
@@ -121,5 +149,5 @@ pub fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn st
             .unwrap();
         record[..4].copy_from_slice(b"gzzz");
     }
-    Ok(data)
+    data
 }

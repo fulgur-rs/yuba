@@ -42,6 +42,25 @@ pub(super) fn bank_ref(banks: &[Bank], cid: u16) -> Option<Ref> {
         .and_then(|bank| bank.visible.or(bank.invisible))
 }
 
+// CBDT stores premultiplied sRGB. PDF soft masks require straight RGB.
+// Round to nearest and reject impossible channels before converting to u8.
+fn straight_rgba(bgra: &[u8]) -> Result<Vec<u8>> {
+    let mut rgba = Vec::with_capacity(bgra.len());
+    let (pixels, tail) = bgra.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(invalid("incomplete BGRA pixel"));
+    }
+    for &[b, g, r, a] in pixels {
+        if r.max(g).max(b) > a {
+            return Err(invalid("invalid premultiplied bitmap glyph"));
+        }
+        let alpha = u16::from(a.max(1));
+        let straight = |c: u8| ((u16::from(c) * 255 + alpha / 2) / alpha) as u8;
+        rgba.extend([straight(r), straight(g), straight(b), a]);
+    }
+    Ok(rgba)
+}
+
 impl<W: Write> Document<W> {
     /// Configure decoder limits for subsequent bitmap glyphs (CBDT and sbix).
     /// Cached glyphs are not decoded again. Image dimensions are strict,
@@ -55,15 +74,29 @@ impl<W: Write> Document<W> {
         raster: ttf_parser::RasterGlyphImage<'_>,
         units: f32,
     ) -> Result<(crate::ImageId, [f32; 4])> {
-        if raster.format != RasterImageFormat::PNG
-            || raster.pixels_per_em == 0
-            || !raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
-            || raster.data.get(16..20) != Some(&u32::from(raster.width).to_be_bytes())
-            || raster.data.get(20..24) != Some(&u32::from(raster.height).to_be_bytes())
-        {
-            return Err(invalid("invalid or unsupported bitmap glyph"));
+        if raster.pixels_per_em == 0 || raster.width == 0 || raster.height == 0 {
+            return Err(invalid("invalid bitmap glyph dimensions"));
         }
-        let key = self.register_image(raster.data, self.glyph_image_limits.clone())?;
+        let (w, h) = (u32::from(raster.width), u32::from(raster.height));
+        let key = match raster.format {
+            RasterImageFormat::PNG
+                if raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
+                    && raster.data.get(16..20) == Some(&w.to_be_bytes())
+                    && raster.data.get(20..24) == Some(&h.to_be_bytes()) =>
+            {
+                self.register_image(raster.data, self.glyph_image_limits.clone())?
+            }
+            RasterImageFormat::BitmapPremulBgra32 => {
+                let mut limits = self.glyph_image_limits.clone();
+                limits
+                    .check_dimensions(w, h)
+                    .and_then(|_| limits.reserve_usize(raster.data.len()))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let rgba = straight_rgba(raster.data)?;
+                self.register_pixels(w, h, crate::PixelFormat::Rgba, &rgba)?
+            }
+            _ => return Err(invalid("invalid or unsupported bitmap glyph")),
+        };
         let scale = units / f32::from(raster.pixels_per_em);
         let x = f32::from(raster.x) * scale;
         let y = f32::from(raster.y) * scale;
@@ -131,7 +164,14 @@ impl<W: Write> Document<W> {
         let mut content = pdf_writer::Content::new();
         content.start_color_glyph(width);
         let mut bounds = [0.; 4];
-        let image = if let Some(raster) = face.glyph_raster_image(glyph, u16::MAX) {
+        // Generic lookup may select a monochrome EBDT strike first.
+        let tables = face.tables();
+        let raster = tables
+            .sbix
+            .and_then(|table| table.best_strike(u16::MAX))
+            .and_then(|strike| strike.get(glyph))
+            .or_else(|| tables.cbdt?.get(glyph, u16::MAX));
+        let image = if let Some(raster) = raster {
             let (key, [x, y, w, h]) = self.cbdt_image(raster, 1000.)?;
             bounds = [x, y, x + w, y + h];
             content

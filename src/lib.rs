@@ -338,7 +338,7 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
-        settings.validate()?;
+        settings.validate_version(self.version())?;
         self.colors_locked = true;
         self.open = true;
         Ok(Page::new(self, settings))

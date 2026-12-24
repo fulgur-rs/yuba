@@ -4,6 +4,8 @@
 
 ## Pages and shapes
 
+For PDF 1.6 and later, `PageSettings::with_user_unit(2.0)` makes each user unit two points wide and high. Set coordinates, page boxes and annotation rectangles in the same unscaled user space. Use `visible_size()?` to get the physical size in points after cropping and rotation. With automatic fitting, this reports the size before fitting. The user unit applies to pages only.
+
 Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
 
 Use `page.with_transform` and `page.with_clip_path` to apply the same graphics state to text, images, paths and forms. Both use PDF coordinates. You can flush complete operators inside a page callback. Returning an error restores the previous graphics state while keeping marks already drawn. Close any groups you open before leaving the callback.

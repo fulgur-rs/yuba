@@ -1142,6 +1142,58 @@ fn predicted_filter_chain_resumes_at_row_boundaries() -> Test {
     check_merged_instructions(input, &expected)
 }
 
+#[test]
+fn outer_prediction_resumes_before_inner_flate_and_counts_row_markers() -> Test {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let mut input = source();
+    let page = input.page_iter().next().unwrap();
+    let contents = input.get_dictionary(page)?.get(b"Contents")?.as_array()?;
+    let first = contents[0].as_reference()?;
+    let mut plain = b"%abc\n".repeat(40000);
+    plain.extend_from_slice(b"1 0 0 rg 10 20 40 40 re f ");
+    let mut inner = ZlibEncoder::new(Vec::new(), Compression::none());
+    inner.write_all(&plain)?;
+    let compressed = inner.finish()?;
+    // One PNG Up row per byte. Across refills the codec consumes half
+    // as many bytes as the outer filter charges to the decode budget.
+    let mut rows = Vec::new();
+    let mut previous = 0;
+    for &v in &compressed {
+        rows.extend([2, v.wrapping_sub(previous)]);
+        previous = v;
+    }
+    let mut outer = ZlibEncoder::new(Vec::new(), Compression::fast());
+    outer.write_all(&rows)?;
+    *input.get_object_mut(first)?.as_stream_mut()? = Stream::new(
+        dictionary! {
+            "Filter" => vec!["FlateDecode".into(), "FlateDecode".into()],
+            "DecodeParms" => vec![dictionary!{"Predictor"=>15,"Columns"=>1}.into(), Object::Null]
+        },
+        outer.finish()?,
+    );
+    for size in [rows.len() - 1, rows.len()] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(
+            &input,
+            Limits {
+                max_decoded_bytes: Some(size),
+                ..Default::default()
+            },
+        )?;
+        let before = doc.stats().objects;
+        let result = doc.import_page(&mut src, 0);
+        if size == rows.len() {
+            result?;
+        } else {
+            assert!(result.is_err());
+            assert_eq!(doc.stats().objects, before);
+        }
+    }
+    plain.extend_from_slice(b"\n40 0 0 40 50 20 cm /Im Do");
+    check_merged_instructions(input, &plain)
+}
+
 fn check_merged_instructions(input: lopdf::Document, expected: &[u8]) -> Test {
     for file in [false, true] {
         if file && !cfg!(feature = "flpdf") {

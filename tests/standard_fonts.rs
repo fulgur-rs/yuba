@@ -51,7 +51,9 @@ fn invalid_runs_do_not_write_partial_text() -> std::io::Result<()> {
                 .is_err()
         );
     }
-    assert!(page.draw_standard_text(Symbol, 10., [0., 0.], "A").is_err());
+    for (font, text) in [(Symbol, "αβγA"), (ZapfDingbats, "✓3"), (Symbol, "ΔΩμ")] {
+        assert!(page.draw_standard_text(font, 10., [0., 0.], text).is_err());
+    }
     assert!(
         page.draw_standard_codes(Courier, 0., [0., 0.], b"A")
             .is_err()
@@ -99,8 +101,8 @@ fn extract_winansi_and_symbol() -> Result<(), Box<dyn std::error::Error>> {
         [15., 160.],
         "“Café” € — Œuvre",
     )?;
-    page.draw_standard_codes(StandardFont::Symbol, 16., [15., 120.], b"abg")?;
-    page.draw_standard_codes(StandardFont::ZapfDingbats, 16., [15., 80.], b"3")?;
+    page.draw_standard_text(StandardFont::Symbol, 16., [15., 120.], "αβγ")?;
+    page.draw_standard_text(StandardFont::ZapfDingbats, 16., [15., 80.], "✓")?;
     page.finish()?;
     let bytes = doc.finish()?;
     let mut command = Command::new("pdftotext")
@@ -120,5 +122,76 @@ fn extract_winansi_and_symbol() -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new("qpdf").arg("--check").arg(&path).status();
     std::fs::remove_file(path)?;
     assert!(status?.success());
+    Ok(())
+}
+
+#[test]
+fn unicode_symbolic_runs_match_native_codes() -> std::io::Result<()> {
+    use StandardFont::*;
+    let render = |unicode: bool| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(300., 200.)?;
+        page.stream_text();
+        for (font, text, codes) in [
+            (
+                Symbol,
+                "αβγ ∀∃ ∑≤∞",
+                b"abg \x22\x24 \xe5\xa3\xa5".as_slice(),
+            ),
+            (ZapfDingbats, "✓✂➜", b"3\x22\xdc".as_slice()),
+        ] {
+            if unicode {
+                page.draw_standard_text(font, 12., [5., 50.], &text.repeat(400))?;
+            } else {
+                page.draw_standard_codes(font, 12., [5., 50.], &codes.repeat(400))?;
+            }
+        }
+        page.finish()?;
+        doc.finish()
+    };
+    assert!(render(true)? == render(false)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler"]
+fn extract_native_symbol_repertoires() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let mut expected = Vec::new();
+    for (font, count) in [
+        (StandardFont::Symbol, 159),
+        (StandardFont::ZapfDingbats, 188),
+    ] {
+        let mut seen = [false; 256];
+        for c in char::MIN..=char::MAX {
+            let Some(code) = font.encode(c) else { continue };
+            assert!(!seen[code as usize], "{font:?} duplicate code {code}");
+            seen[code as usize] = true;
+            if c == ' ' {
+                assert_eq!(code, 32);
+                continue;
+            }
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_standard_text(font, 16., [20., 20.], c.encode_utf8(&mut [0; 4]))?;
+            page.finish()?;
+            expected.push(c.to_string());
+        }
+        assert_eq!(seen.iter().filter(|&&v| v).count(), count);
+    }
+    let mut child = Command::new("pdftotext")
+        .args(["-raw", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&doc.finish()?)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout)?;
+    let result: Vec<_> = text.split_terminator('\u{c}').map(str::trim).collect();
+    assert_eq!(result, expected);
     Ok(())
 }

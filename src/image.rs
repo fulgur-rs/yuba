@@ -1,4 +1,5 @@
 mod png_source;
+mod stencil;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::{Name, Ref};
@@ -419,22 +420,9 @@ impl ImagePlane {
     fn write_stencil<W: Write>(
         &self,
         writer: &mut crate::writer::Writer<W>,
-        mut packed: impl Read,
+        packed: impl Read,
     ) -> Result<Mask> {
-        let ascii = writer.ascii;
-        let (id, ()) = writer.stream(
-            |dict| {
-                dict.pair(Name(b"Type"), Name(b"XObject"))
-                    .pair(Name(b"Subtype"), Name(b"Image"))
-                    .pair(Name(b"Width"), self.width as i32)
-                    .pair(Name(b"Height"), self.height as i32)
-                    .pair(Name(b"BitsPerComponent"), 1)
-                    .pair(Name(b"ImageMask"), true);
-                crate::stream_data::filters(dict, ascii, Some(Name(b"FlateDecode")));
-            },
-            |out| crate::stream_data::copy(&mut packed, out, ascii, true),
-        )?;
-        Ok(Mask::Stencil(id))
+        stencil::write(writer, self.width, self.height, packed).map(Mask::Stencil)
     }
 
     fn write<W: Write>(

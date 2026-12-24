@@ -2071,6 +2071,7 @@ enum Paint {
     Path,
     Text,
     Image,
+    Inline,
 }
 
 fn ua_paint(
@@ -2118,6 +2119,9 @@ fn ua_paint(
                 "日",
             )?,
             Paint::Image => page.draw_image(image, PageBox::new(30., 30., 50., 50.))?,
+            Paint::Inline => {
+                page.content().op("BI /W 1 /H 1 /CS /G /BPC 8 ID x EI");
+            }
         }
         if n == 2 {
             page.flush_content()?;
@@ -2147,7 +2151,7 @@ fn ua_paint(
 #[test]
 fn ua_unmarked_paint_across_content_streams() -> io::Result<()> {
     let data = test_font::fixture(vec![]);
-    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
         for marked in [true, false] {
             let issues = ua_paint(Accept(io::sink()), paint, marked, data.clone(), 1)?;
             if marked {
@@ -2175,7 +2179,7 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
         .glyph_index('日')
         .unwrap()
         .0;
-    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
         for marked in [true, false] {
             let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
             let issues = ua_paint(v, paint, marked, data.clone(), gid)?;

@@ -333,7 +333,7 @@ impl<'a> LinkArea<'a> {
 
     /// Set the border width in points and its device color. A zero width
     /// removes the border. Negative and non-finite widths are invalid.
-    /// PDF 1.4 expands gray to RGB and does not support CMYK borders.
+    /// PDF 1.4 through 1.6 expand gray to RGB and do not support CMYK borders.
     /// PDF/A-1 requires an RGB [output intent](crate::Document::set_output_intent)
     /// when an annotation specifies a color, including gray.
     pub fn with_border(mut self, width: f32, color: Color) -> Self {
@@ -342,13 +342,13 @@ impl<'a> LinkArea<'a> {
     }
 
     fn for_version(mut self, version: (u8, u8)) -> Result<Self> {
-        // PDF 1.4 annotation colors must be DeviceRGB triples.
-        if version == (1, 4)
+        // PDF 1.4 through 1.6 annotation colors must be DeviceRGB triples.
+        if version < (1, 7)
             && let Some((_, color)) = &mut self.border
         {
             *color = match *color {
                 Color::Gray(v) => Color::Rgb(v, v, v),
-                Color::Cmyk(..) => return Err(invalid("CMYK link borders require PDF 1.5")),
+                Color::Cmyk(..) => return Err(invalid("CMYK link borders require PDF 1.7")),
                 rgb => rgb,
             };
         }

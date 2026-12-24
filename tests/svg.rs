@@ -622,3 +622,85 @@ fn inline_solid_svg_groups_keep_transforms_local() -> Result<(), Box<dyn std::er
         2,
     )
 }
+
+#[test]
+fn filter_budget_counts_each_primitive_and_merge_input_per_use()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+          <filter id="shadow">
+            <feOffset dx="1" dy="1" result="shift"/>
+            <feMerge><feMergeNode in="shift"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+          <rect width="10" height="10" filter="url(#shadow)"/>
+          <rect x="20" width="10" height="10" filter="url(#shadow)"/>
+        </svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let render = |max_nodes| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(40., 20.)?;
+        page.draw_svg(
+            &tree,
+            PageBox::new(0., 0., 40., 20.),
+            &Options {
+                max_nodes,
+                filter_scale: Some(1.),
+                ..Default::default()
+            },
+        )?;
+        page.finish()?;
+        doc.finish()
+    };
+    // Each use visits a group, a path, two primitives and two merge inputs.
+    assert_eq!(
+        render(Some(11))
+            .err()
+            .expect("node limit must reject the filter")
+            .to_string(),
+        "SVG node budget exhausted"
+    );
+    assert_eq!(render(Some(12))?, render(None)?);
+    Ok(())
+}
+
+#[test]
+fn filter_depth_counts_groups_and_referenced_roots() -> Result<(), Box<dyn std::error::Error>> {
+    for (tag, attr) in [("mask", "mask"), ("clipPath", "clip-path")] {
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+          <filter id="fx"><feOffset dx="1"/></filter>
+          <{tag} id="inner"><rect width="20" height="20" fill="white"/></{tag}>
+          <{tag} id="outer" {attr}="url(#inner)"><rect width="20" height="20" fill="white"/></{tag}>
+          <g filter="url(#fx)">
+            <g opacity=".5" {attr}="url(#outer)"><rect width="10" height="10"/></g>
+            <g opacity=".5"><rect x="20" width="10" height="10"/></g>
+          </g>
+        </svg>"#
+        );
+        let tree = usvg::Tree::from_str(&source, &usvg::Options::default())?;
+        let render = |max_filter_depth| -> std::io::Result<Vec<u8>> {
+            let mut doc = Document::new(Vec::new())?;
+            let mut page = doc.start_page(40., 20.)?;
+            page.register_svg(
+                &tree,
+                &Options {
+                    max_filter_depth,
+                    filter_scale: Some(1.),
+                    ..Default::default()
+                },
+            )?;
+            page.finish()?;
+            doc.finish()
+        };
+        // Filtered group, child group and two linked mask or clip roots.
+        for depth in [0, 3] {
+            let error = render(Some(depth))
+                .err()
+                .expect("depth limit must reject the filter");
+            assert_eq!(error.to_string(), "SVG filter depth limit exceeded");
+        }
+        assert_eq!(render(Some(4))?, render(None)?);
+    }
+    Ok(())
+}

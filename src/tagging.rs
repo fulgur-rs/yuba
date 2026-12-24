@@ -429,7 +429,7 @@ impl Element {
                     }
                 }
             }
-            if self.children.len() != 0 {
+            if self.children.entry_count() != 0 {
                 let common_page = compact.then(|| self.children.common_page()).flatten();
                 if let Some(page) = common_page {
                     node.page(page);
@@ -440,15 +440,20 @@ impl Element {
                         Child::Element(id) => {
                             kids.struct_element(id);
                         }
-                        Child::Content { mcid, .. } if common_page.is_some() => {
-                            kids.marked_content_id(mcid);
-                        }
-                        Child::Content { page, stream, mcid } => {
-                            let mut mcr = kids.marked_content_ref();
-                            mcr.page(page).marked_content_id(mcid);
-                            if let Some(id) = stream {
-                                mcr.stream(id);
+                        Child::Page { page, first, last } => {
+                            for mcid in first..=last {
+                                if common_page.is_some() {
+                                    kids.marked_content_id(mcid);
+                                } else {
+                                    kids.marked_content_ref().page(page).marked_content_id(mcid);
+                                }
                             }
+                        }
+                        Child::Form { page, stream, mcid } => {
+                            kids.marked_content_ref()
+                                .page(page)
+                                .marked_content_id(mcid)
+                                .stream(stream);
                         }
                         Child::Object { page, object } => {
                             kids.object_ref().page(page).object(object);
@@ -884,7 +889,7 @@ impl<W: Write> Document<W> {
                 table,
                 tag,
                 layout: None,
-                trailing_annotations: children.len(),
+                trailing_annotations: children.entry_count(),
                 children,
             },
         );
@@ -919,7 +924,7 @@ impl<W: Write> Document<W> {
             .get_mut(&tag.id)
             .unwrap()
             .children
-            .push(Child::Content { page, stream, mcid }, &mut tree.child_bytes);
+            .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
         if parents.complete() {
             tree.parent_bytes -= parents.bytes();
             tree.pending
@@ -1187,7 +1192,7 @@ impl<W: Write> Page<'_, W> {
         let tree = self.doc.tags.as_mut().unwrap();
         let node = tree.open.get_mut(&tag.id).unwrap();
         node.children
-            .push(Child::Content { page, stream, mcid }, &mut tree.child_bytes);
+            .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
         marks.parents.push(tag.id);
         let name = if span.is_some() {
             Name(b"Span")

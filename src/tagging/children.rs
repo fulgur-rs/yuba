@@ -4,15 +4,22 @@ use pdf_writer::Ref;
 #[derive(Clone, Copy)]
 pub(super) enum Child {
     Element(Ref),
-    Content {
-        page: Ref,
-        stream: Option<Ref>,
-        mcid: i32,
-    },
-    Object {
-        page: Ref,
-        object: Ref,
-    },
+    Page { page: Ref, first: i32, last: i32 },
+    Form { page: Ref, stream: Ref, mcid: i32 },
+    Object { page: Ref, object: Ref },
+}
+
+impl Child {
+    pub fn content(page: Ref, stream: Option<Ref>, mcid: i32) -> Self {
+        match stream {
+            Some(stream) => Self::Form { page, stream, mcid },
+            None => Self::Page {
+                page,
+                first: mcid,
+                last: mcid,
+            },
+        }
+    }
 }
 
 // Most paragraphs have one MCID. Long-lived parents usually hold only
@@ -35,7 +42,8 @@ pub(super) struct Split {
 }
 
 impl Children {
-    pub fn len(&self) -> usize {
+    // Reserved annotations are counted before any page runs are inserted.
+    pub fn entry_count(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::One(_) => 1,
@@ -49,9 +57,7 @@ impl Children {
     /// use them when every child is marked content in that page's streams.
     pub fn common_page(&self) -> Option<Ref> {
         let page_of = |child: &Child| match *child {
-            Child::Content {
-                page, stream: None, ..
-            } => Some(page),
+            Child::Page { page, .. } => Some(page),
             _ => None,
         };
         match self {
@@ -85,6 +91,27 @@ impl Children {
     }
 
     pub fn push(&mut self, child: Child, total: &mut usize) {
+        // Only merge adjacent IDs in reading order. A deferred mark can
+        // arrive out of order and a new page restarts numbering at zero.
+        if let Child::Page { page, first, last } = child {
+            let tail = match self {
+                Self::One(item) => Some(item),
+                Self::Mixed(items) => items.last_mut(),
+                Self::Split(list) => list.rest.last_mut(),
+                _ => None,
+            };
+            if let Some(Child::Page {
+                page: previous,
+                last: end,
+                ..
+            }) = tail
+                && *previous == page
+                && end.checked_add(1) == Some(first)
+            {
+                *end = last;
+                return;
+            }
+        }
         let before = self.bytes();
         match self {
             Self::Empty => *self = Self::One(child),

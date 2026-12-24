@@ -2,7 +2,7 @@ use super::{FieldGroup, Handle, State, widget_bounds};
 use crate::{Document, Page, PageSettings, StandardFont, TagId, invalid};
 use pdf_writer::{
     Content, Name, Rect, Ref, Str, TextStr,
-    types::{AnnotationFlags, AnnotationType, FieldType},
+    types::{AnnotationFlags, AnnotationType, FieldFlags, FieldType},
     writers::Field,
 };
 use std::{
@@ -13,6 +13,25 @@ use std::{
 /// Single-line field with one or more widgets.
 #[derive(Clone, Debug)]
 pub struct TextField(Handle, Arc<Spec>);
+
+/// Single-line field values and editing policy. The widget initially
+/// displays `value`. Borrowed strings are needed only during registration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextFieldOptions<'a> {
+    pub value: &'a str,
+    /// Reset to the initial value when omitted. Use `Some("")` to clear.
+    /// Embedded subsets require the reset and initial values to match.
+    pub default_value: Option<&'a str>,
+    /// Optional name for exporting form data.
+    pub mapping_name: Option<&'a str>,
+    /// Positive PDF integer. Both values must fit, counting Unicode scalars.
+    pub max_len: Option<u32>,
+    pub required: bool,
+    pub read_only: bool,
+    pub no_export: bool,
+    pub no_spellcheck: bool,
+    pub no_scroll: bool,
+}
 
 /// Select the appearance and editing capabilities of a text field.
 #[derive(Clone, Copy, Debug)]
@@ -54,15 +73,30 @@ pub(super) fn appearance(f: &mut Field<'_>, key: &str, size: f32) {
 }
 
 impl Spec {
-    fn write(&self, f: &mut Field<'_>, label: &str) {
+    fn write(&self, f: &mut Field<'_>, label: &str, options: TextFieldOptions<'_>) {
         appearance(f, &self.key, self.size);
         f.field_type(FieldType::Text)
             .alternate_name(TextStr(label))
             .text_value(TextStr(&self.value))
-            .text_default_value(TextStr(&self.value));
+            .text_default_value(TextStr(options.default_value.unwrap_or(&self.value)));
+        if let Some(name) = options.mapping_name {
+            f.mapping_name(TextStr(name));
+        }
+        if let Some(len) = options.max_len {
+            f.text_max_len(len as i32);
+        }
+        let mut flags = FieldFlags::empty();
+        flags.set(FieldFlags::READ_ONLY, options.read_only);
+        flags.set(FieldFlags::REQUIRED, options.required);
+        flags.set(FieldFlags::NO_EXPORT, options.no_export);
+        flags.set(FieldFlags::DO_NOT_SPELL_CHECK, options.no_spellcheck);
+        flags.set(FieldFlags::DO_NOT_SCROLL, options.no_scroll);
         #[cfg(feature = "text")]
         if matches!(self.font, FieldFont::Embedded(_)) {
-            f.field_flags(pdf_writer::types::FieldFlags::READ_ONLY);
+            flags |= FieldFlags::READ_ONLY;
+        }
+        if !flags.is_empty() {
+            f.field_flags(flags);
         }
     }
 }
@@ -79,23 +113,61 @@ impl<W: Write> Document<W> {
         font: FieldFont,
         size: f32,
     ) -> Result<TextField> {
+        self.text_field_with_options(
+            parent,
+            name,
+            label,
+            font,
+            size,
+            TextFieldOptions {
+                value,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Define a single-line field with an optional reset value and input limits.
+    /// Validate both values before reserving the field name or writing the dictionary.
+    pub fn text_field_with_options(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        label: &str,
+        font: FieldFont,
+        size: f32,
+        options: TextFieldOptions<'_>,
+    ) -> Result<TextField> {
+        let value = options.value;
         if label.trim().is_empty()
-            || value
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
             || !size.is_finite()
             || size <= 0.
+            || options
+                .max_len
+                .is_some_and(|n| n == 0 || n > i32::MAX as u32)
         {
             return Err(invalid("invalid single-line field"));
+        }
+        for line in std::iter::once(value).chain(options.default_value) {
+            if line
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                || options
+                    .max_len
+                    .is_some_and(|n| line.chars().count() > n as usize)
+            {
+                return Err(invalid("invalid single-line value"));
+            }
+            if matches!(font, FieldFont::Standard(_))
+                && line.chars().any(|c| crate::standard::encode(c).is_none())
+            {
+                return Err(invalid("editable field requires WinAnsi text"));
+            }
         }
         #[cfg(feature = "text")]
         let mut run = None;
         let key = match font {
             FieldFont::Standard(face) => {
-                if self.version().0 != 1
-                    || !face.win_ansi()
-                    || value.chars().any(|c| crate::standard::encode(c).is_none())
-                {
+                if self.version().0 != 1 || !face.win_ansi() {
                     return Err(invalid(
                         "editable field requires PDF 1.x and a WinAnsi font and value",
                     ));
@@ -104,6 +176,9 @@ impl<W: Write> Document<W> {
             }
             #[cfg(feature = "text")]
             FieldFont::Embedded(id) => {
+                if options.default_value.is_some_and(|v| v != value) {
+                    return Err(invalid("embedded field cannot change on reset"));
+                }
                 if value.is_empty() {
                     return Err(invalid("read-only field requires a value"));
                 }
@@ -133,7 +208,7 @@ impl<W: Write> Document<W> {
             #[cfg(feature = "text")]
             run,
         };
-        let handle = self.field(parent, name, |field| spec.write(field, label))?;
+        let handle = self.field(parent, name, |field| spec.write(field, label, options))?;
         Ok(TextField(handle, Arc::new(spec)))
     }
 }

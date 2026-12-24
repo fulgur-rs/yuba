@@ -37,7 +37,7 @@ pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;
 pub use forms::{
     Checkbox, ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, FieldFont,
-    FieldGroup, RadioGroup, RadioOptions, TextField,
+    FieldGroup, RadioGroup, RadioOptions, TextField, TextFieldOptions,
 };
 mod metadata;
 pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};

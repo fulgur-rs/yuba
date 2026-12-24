@@ -14,7 +14,7 @@ use std::{
     io::{Result, Write},
     sync::Arc,
 };
-pub use text::{FieldFont, TextField};
+pub use text::{FieldFont, TextField, TextFieldOptions};
 
 #[derive(Clone, Debug)]
 struct Handle {

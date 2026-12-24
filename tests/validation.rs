@@ -129,9 +129,26 @@ mod external {
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
             let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            if matches!(archive, A1a | A1b) {
+                let rgb = doc.register_icc_profile(yuba::SRGB)?;
+                doc.set_output_intent(
+                    rgb,
+                    yuba::OutputIntentSubtype::PDFA,
+                    "sRGB IEC61966-2.1",
+                    Some("sRGB"),
+                )?;
+            }
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;
             let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+            doc.set_tag_layout(
+                &para,
+                &yuba::layout::Layout {
+                    placement: Some(yuba::layout::Placement::Block),
+                    text_align: Some(yuba::layout::TextAlign::Start),
+                    ..Default::default()
+                },
+            )?;
             let link = doc.tag(Some(&para), Tag::new(Role::Link))?;
             for (i, line) in ["渡り鳥の観察記録", "飛び立つ鶴"].into_iter().enumerate()
             {
@@ -175,7 +192,8 @@ mod external {
                 page.end_mark()?;
                 if i == 0 {
                     page.link(
-                        yuba::PageBox::new(24., 126., 144., 145.),
+                        yuba::LinkArea::from(yuba::PageBox::new(24., 126., 144., 145.))
+                            .with_border(1., yuba::paint::Color::Rgb(0, 60, 180)),
                         yuba::LinkTarget::Named("鶴"),
                         Some(line),
                         Some(&link),
@@ -213,7 +231,15 @@ mod external {
                         value: "鶴 & Crane",
                     }],
                 }],
-                created: Some("2026-02-01".parse()?),
+                created: Some(
+                    match archive {
+                        A1a | A3a => "2026-02-01T12:00:00+09:00",
+                        A1b | A3b => "2026-02-01T01:00:00-03:30",
+                        A2a | A4f => "2026-02-01T00:15:00-00:30",
+                        _ => "2026-02-01",
+                    }
+                    .parse()?,
+                ),
                 language: Some("ja"),
                 ..Default::default()
             };
@@ -1135,8 +1161,13 @@ fn ua_links(verifier: impl Verifier, wrong_owner: bool, missing_text: bool) -> V
         None,
     )
     .unwrap();
-    page.link(rect, LinkTarget::Named("next"), text, &mut owner)
-        .unwrap();
+    page.link(
+        yuba::LinkArea::from(rect).with_border(1., yuba::paint::Color::Gray(0)),
+        LinkTarget::Named("next"),
+        text,
+        &mut owner,
+    )
+    .unwrap();
     page.finish().unwrap();
     let mut page = doc.start_page(100., 100.).unwrap();
     page.destination("next", yuba::Destination::Fit).unwrap();
@@ -1371,7 +1402,7 @@ fn checked_font_rules_follow_profile_and_final_mappings() {
             targets,
             &[
                 (0, "?", None),
-                (1, "", Some("山")),
+                (1, "", None),
                 (2, "ab\u{fffe}", None),
                 (3, "\0", None),
             ],
@@ -1402,6 +1433,22 @@ fn checked_font_rules_follow_profile_and_final_mappings() {
                 "{profile:?}"
             );
         }
+    }
+    // PDF/A-1 writes the replacement directly into ToUnicode. In newer
+    // versions a marked-content replacement leaves the glyph unmapped.
+    for archive in [A1a, A2a] {
+        let issues = check(
+            Targets {
+                archive: Some(archive),
+                ua1: false,
+            },
+            &[(1, "", Some("山"))],
+        );
+        assert_eq!(
+            issues.iter().any(|d| d.rule == "yuba.missing-unicode"),
+            archive == A2a,
+            "{issues:?}"
+        );
     }
     let valid = check(
         Targets::UA1,
@@ -2024,6 +2071,7 @@ enum Paint {
     Path,
     Text,
     Image,
+    Inline,
 }
 
 fn ua_paint(
@@ -2071,6 +2119,9 @@ fn ua_paint(
                 "日",
             )?,
             Paint::Image => page.draw_image(image, PageBox::new(30., 30., 50., 50.))?,
+            Paint::Inline => {
+                page.content().op("BI /W 1 /H 1 /CS /G /BPC 8 ID x EI");
+            }
         }
         if n == 2 {
             page.flush_content()?;
@@ -2100,7 +2151,7 @@ fn ua_paint(
 #[test]
 fn ua_unmarked_paint_across_content_streams() -> io::Result<()> {
     let data = test_font::fixture(vec![]);
-    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
         for marked in [true, false] {
             let issues = ua_paint(Accept(io::sink()), paint, marked, data.clone(), 1)?;
             if marked {
@@ -2128,7 +2179,7 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
         .glyph_index('日')
         .unwrap()
         .0;
-    for paint in [Paint::Path, Paint::Text, Paint::Image] {
+    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
         for marked in [true, false] {
             let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
             let issues = ua_paint(v, paint, marked, data.clone(), gid)?;
@@ -2644,5 +2695,190 @@ fn mixed_writing_diagnostics_identify_the_font_that_introduced_the_issue() -> io
             }
         }
     }
+    Ok(())
+}
+
+fn check_span_language(verifier: impl Verifier, language: &str) -> io::Result<Vec<Diagnostic>> {
+    use yuba::{Role, Span, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let p = doc.tag(Some(&root), Tag::new(Role::P))?;
+    for i in 1..=3 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.set_source(SourceId::new(100 + i));
+        let span = Span {
+            language: Some(if i == 1 { "ja" } else { language }),
+            expanded: Some("Portable Document Format"),
+            ..Default::default()
+        };
+        let pending = if i == 2 {
+            Some(page.begin_deferred_span(span)?)
+        } else {
+            page.begin_span(&p, span)?;
+            None
+        };
+        page.content().rect(0., 0., 10., 5.).fill_nonzero();
+        page.end_mark()?;
+        page.finish()?;
+        if let Some(id) = pending {
+            doc.attach_tag(&p, &id)?;
+        }
+    }
+    doc.close_tag(&p)?;
+    doc.set_source(None);
+    let metadata = Metadata {
+        title: Some("PDF"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let mut sites = Vec::new();
+    let (pdf, issues) = doc.finish_checked_with_locations(
+        &metadata,
+        Mode::Report,
+        |_| {},
+        |issue, location| {
+            if issue.rule == "yuba.span-language" {
+                sites.push(location);
+            }
+        },
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&pdf).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    if language == "en_US" {
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].source, SourceId::new(102));
+        assert_eq!(sites[0].page, Some(2));
+        assert!(sites[0].object.is_some());
+    }
+    Ok(issues)
+}
+
+#[test]
+fn span_language_diagnostics_survive_deferred_attachment() -> io::Result<()> {
+    assert!(check_span_language(Accept(io::sink()), "es-419")?.is_empty());
+    let issues = check_span_language(Accept(io::sink()), "en_US")?;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].rule, "yuba.span-language");
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_span_language_diagnostics() -> io::Result<()> {
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let issues = check_span_language(verifier, "es-419")?;
+    assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}
+
+#[test]
+fn pdfa1_colored_link_checks_the_final_intent() -> io::Result<()> {
+    use yuba::{LinkArea, LinkTarget, OutputIntentSubtype, PageBox, paint::Color};
+    for (archive, intent, width, rejected) in [
+        (PdfA::A1b, None, 1., true),
+        (PdfA::A1b, None, 0., false),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFX, yuba::SRGB)),
+            1.,
+            true,
+        ),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFA, yuba::SGRAY)),
+            1.,
+            true,
+        ),
+        (
+            PdfA::A1b,
+            Some((OutputIntentSubtype::PDFA, yuba::SRGB)),
+            1.,
+            false,
+        ),
+        (PdfA::A2b, None, 1., false),
+    ] {
+        let targets = Targets {
+            archive: Some(archive),
+            ua1: false,
+        };
+        let mut doc = Document::new_checked(Vec::new(), targets, Accept(io::sink()))?;
+        let area =
+            LinkArea::from(PageBox::new(10., 10., 50., 30.)).with_border(width, Color::Gray(0));
+        let mut page = doc.start_page(100., 100.)?;
+        let mut list = page.defer_annotations()?;
+        page.finish()?;
+        doc.flush()?;
+        doc.set_source(SourceId::new(1));
+        let first = doc.deferred_link(&mut list, None, area, None, None, |a| {
+            a.pair(pdf_writer::Name(b"Dest"), pdf_writer::TextStr("next"));
+        })?;
+        doc.finish_annotations(list)?;
+        doc.set_source(SourceId::new(2));
+        let mut page = doc.start_page(100., 100.)?;
+        page.destination("next", yuba::Destination::Fit)?;
+        page.link(area, LinkTarget::Named("next"), None, None)?;
+        page.finish()?;
+        if let Some((kind, bytes)) = intent {
+            let profile = doc.register_icc_profile(bytes)?;
+            doc.set_output_intent(profile, kind, "Custom", None)?;
+        }
+        let mut sites = Vec::new();
+        let (pdf, issues) = doc.finish_checked_with_locations(
+            &Metadata::default(),
+            Mode::Report,
+            |_| {},
+            |d, site| {
+                if d.rule == "yuba.link-color-intent" {
+                    sites.push(site);
+                }
+            },
+        )?;
+        assert_eq!(issues.len(), usize::from(rejected), "{issues:?}");
+        assert_eq!(sites.len(), issues.len());
+        if rejected {
+            assert_eq!(sites[0].object, Some(first));
+            assert_eq!(sites[0].source, SourceId::new(1));
+            assert!(!String::from_utf8_lossy(&pdf).contains("pdfaid:part"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_invisible_bitmap_text() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Glyph, Role, Tag};
+    let targets = Targets {
+        archive: Some(PdfA::A2u),
+        ua1: true,
+    };
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier)?;
+    let font = doc.register_font(test_font::cbdt_fixture(1, false)?, 0, &[])?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_tag(&para)?;
+    let glyph = Glyph {
+        id: 1,
+        x: 10.,
+        y: 40.,
+        text: "😀",
+    };
+    page.draw_glyph_outlines(font, 40., [glyph])?;
+    page.draw_invisible_clustered_glyphs(font, 40., [(0, glyph)])?;
+    page.end_mark()?;
+    page.finish()?;
+    let metadata = Metadata {
+        title: Some("Emoji"),
+        language: Some("ja"),
+        ..Default::default()
+    };
+    let (_, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
     Ok(())
 }

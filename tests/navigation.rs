@@ -158,3 +158,135 @@ fn invalid_quads_leave_no_annotation_or_pending_target() -> std::io::Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn borders_work_on_immediate_and_deferred_links() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{LinkArea, paint::Color};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let rect = PageBox::new(1., 5., 31., 12.);
+    let uri = LinkTarget::Uri("https://example.org");
+    for width in [f32::NAN, f32::INFINITY, -1.] {
+        assert!(
+            page.link(
+                LinkArea::from(rect).with_border(width, Color::Gray(0)),
+                LinkTarget::Named("missing"),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+    page.link(
+        LinkArea::from(rect).with_border(1.5, Color::Rgb(255, 0, 51)),
+        uri,
+        None,
+        None,
+    )?;
+    let quads = [[[2., 30.], [15., 30.], [15., 40.], [2., 40.]]];
+    let area = LinkArea::quads(&quads);
+    page.link(
+        area.with_border(2., Color::Gray(102)),
+        LinkTarget::Named("next"),
+        None,
+        None,
+    )?;
+    page.finish()?;
+    let mut page = doc.start_page(100., 100.)?;
+    let mut list = page.defer_annotations()?;
+    let slot = list.reserve_slot();
+    page.finish()?;
+    doc.flush()?;
+    let mut page = doc.start_page(100., 100.)?;
+    let destination = page.destination("next", Destination::Fit)?;
+    page.finish()?;
+    for bad in [LinkArea::quads(&[]), area.with_border(-1., Color::Gray(0))] {
+        assert!(
+            doc.deferred_link(&mut list, Some(&slot), bad, None, None, |_| panic!())
+                .is_err()
+        );
+    }
+    doc.deferred_link(
+        &mut list,
+        Some(&slot),
+        area.with_border(3., Color::Cmyk(0, 255, 0, 51)),
+        Some("Next"),
+        None,
+        |a| {
+            a.pair(pdf_writer::Name(b"Dest"), destination);
+        },
+    )?;
+    doc.finish_annotations(list)?;
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches("/Subtype /Link").count(), 3);
+    assert_eq!(s.matches("/QuadPoints [2 30 15 30 15 40 2 40]").count(), 2);
+    assert_eq!(s.matches("/Rect [2 30 15 40]").count(), 2);
+    let fields = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for pair in ["1.5] /C [1 0 0.2]", "2] /C [0.4]", "3] /C [0 1 0 0.2]"] {
+        assert!(fields.contains(&format!("/Border [0 0 {pair}")), "{s}");
+    }
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 3);
+    pdf.get_all_objects()?;
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+mod common;
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn colored_border_and_borderless_link_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{LinkArea, paint::Color};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    for (left, width) in [(10., 4.), (60., 0.)] {
+        let area = LinkArea::from(PageBox::new(left, 20., left + 30., 80.));
+        page.link(
+            area.with_border(width, Color::Rgb(255, 0, 0)),
+            LinkTarget::Uri("https://example.org"),
+            None,
+            None,
+        )?;
+    }
+    page.finish()?;
+    let bytes = doc.finish()?;
+    common::check_pixels(
+        bytes,
+        100,
+        100,
+        &[
+            (11, 50, [255, 0, 0]),
+            (25, 50, [255; 3]),
+            (61, 50, [255; 3]),
+        ],
+        1,
+    )
+}
+
+#[test]
+fn legacy_link_colors_are_rgb() -> std::io::Result<()> {
+    use yuba::{LinkArea, paint::Color};
+    for minor in 4..=6 {
+        let mut doc = Document::with_header(Vec::new(), (1, minor), false)?;
+        let mut page = doc.start_page(100., 100.)?;
+        let area = LinkArea::from(PageBox::new(1., 1., 20., 20.));
+        let link = |color| area.with_border(1., color);
+        let target = || LinkTarget::Uri("https://example.org/");
+        assert!(
+            page.link(link(Color::Cmyk(0, 0, 0, 0)), target(), None, None)
+                .is_err()
+        );
+        page.link(link(Color::Gray(102)), target(), None, None)?;
+        page.finish()?;
+        assert!(String::from_utf8_lossy(&doc.finish()?).contains("/C [0.4 0.4 0.4]"));
+    }
+    Ok(())
+}

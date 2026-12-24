@@ -225,3 +225,156 @@ with pymupdf.open(sys.argv[1]) as doc:
     assert!(pdf.windows(11).any(|w| w == b"/Identity-V"));
     Ok(())
 }
+
+#[path = "common/test_font.rs"]
+#[allow(dead_code)]
+mod test_font;
+
+fn latin_fixture() -> Arc<Vec<u8>> {
+    let cmap = test_font::words(&[0, 1, 3, 1, 0, 12, 6, 14, 0, 65, 2, 1, 2]);
+    test_font::fixture(vec![(b"cmap", cmap)])
+}
+
+#[test]
+fn reuse_one_run_across_pages_without_retaining_the_font() -> std::io::Result<()> {
+    use yuba::{GlyphPaint, paint::Stroke};
+    let data = latin_fixture();
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data.clone(), 0, &[])?;
+    let run = doc.shape_text(font, 12., "AB", TextOptions::default())?;
+    assert_eq!(run.advance(), [24., 0.]);
+    assert_eq!(doc.stats().glyphs, 0);
+    let stroke = Stroke::default();
+    let mut page = doc.start_page(100., 100.)?;
+    assert_eq!(page.font_units_per_em(font), Some(1000));
+    assert!(
+        run.draw(&mut page, [f32::NAN, 0.], GlyphPaint::Fill)
+            .is_err()
+    );
+    assert_eq!(run.draw_outlines(&mut page, [1., 10.])?, [25., 10.]);
+    page.finish()?;
+    doc.flush()?;
+    assert_eq!(doc.stats().glyphs, 0);
+    let mut page = doc.start_page(100., 100.)?;
+    let empty = page.shape_text(font, 10., "", TextOptions::default())?;
+    assert_eq!(empty.draw(&mut page, [2., 3.], GlyphPaint::Fill)?, [2., 3.]);
+    assert_eq!(
+        run.draw(&mut page, [3., 40.], GlyphPaint::FillStroke(&stroke))?,
+        [27., 40.]
+    );
+    run.draw(&mut page, [5., 60.], GlyphPaint::Stroke(&stroke))?;
+    page.finish()?;
+    assert_eq!(doc.stats().glyphs, 2);
+    doc.finish_fonts()?;
+    assert_eq!(Arc::strong_count(&data), 1);
+    assert_eq!(doc.font_units_per_em(font), None);
+    let next = doc.register_font(data, 0, &[])?;
+    assert_ne!(next, font);
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(run.draw(&mut page, [0., 0.], GlyphPaint::Fill).is_err());
+    assert!(run.draw_outlines(&mut page, [0., 0.]).is_err());
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let s = String::from_utf8_lossy(&bytes);
+    assert_eq!(s.matches("/FontFile2").count(), 1);
+    assert!(s.contains("2 Tr") && s.contains("1 Tr"));
+    Ok(())
+}
+
+#[test]
+fn shaped_run_rejects_another_document_and_overflow() -> std::io::Result<()> {
+    use yuba::GlyphPaint;
+    let data = latin_fixture();
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data.clone(), 0, &[])?;
+    assert!(
+        doc.shape_text(font, f32::MAX, "AB", Default::default())
+            .is_err()
+    );
+    assert!(doc.shape_text(font, 10., "Z", Default::default()).is_err());
+    let run = doc.shape_text(font, f32::MAX, "A", Default::default())?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        run.draw(&mut page, [f32::MAX, 0.], GlyphPaint::Fill)
+            .is_err()
+    );
+    page.finish()?;
+    doc.finish()?;
+    let mut other = Document::new(Vec::new())?;
+    other.register_font(data, 0, &[])?;
+    let mut page = other.start_page(100., 100.)?;
+    assert!(run.draw(&mut page, [0., 0.], GlyphPaint::Fill).is_err());
+    page.finish()?;
+    other.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP and pdftotext"]
+fn vertical_outlines_and_invisible_copy_extract_once_per_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{GlyphPaint, paint::Stroke};
+    let data = std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(Arc::new(data), 0, &[])?;
+    let mut page = doc.start_page(200., 300.)?;
+    let run = page.shape_text(
+        font,
+        20.,
+        "日本語",
+        TextOptions {
+            direction: Some(Direction::TopToBottom),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(run.advance(), [0., -60.]);
+    let origin = [140., 250.];
+    run.stroke_outlines(&mut page, origin, &Stroke::default(), false)?;
+    run.draw_outlines(&mut page, origin)?;
+    assert_eq!(
+        run.draw(&mut page, origin, GlyphPaint::Invisible)?,
+        [140., 190.]
+    );
+    page.finish()?;
+    doc.flush()?;
+    let mut page = doc.start_page(200., 300.)?;
+    assert_eq!(
+        run.draw(&mut page, [80., 200.], GlyphPaint::Fill)?,
+        [80., 140.]
+    );
+    page.draw_text(font, 20., [20., 30.], "鶴")?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let s = String::from_utf8_lossy(&pdf);
+    assert_eq!(s.matches("/FontFile3").count(), 1);
+    assert!(s.contains("/Identity-V") && s.contains("3 Tr"));
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reused-columns.pdf");
+    std::fs::write(&file, &pdf)?;
+    let out = Command::new("pdftotext")
+        .arg("-raw")
+        .arg(&file)
+        .arg("-")
+        .output()?;
+    std::fs::remove_file(file)?;
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout)?
+            .split_whitespace()
+            .collect::<String>(),
+        "日本語日本語鶴"
+    );
+    let mut parsed = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(pdf),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 2);
+    parsed.get_all_objects()?;
+    assert!(!parsed.any_warnings());
+    Ok(())
+}

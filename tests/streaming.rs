@@ -306,7 +306,15 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
     let mut marks = Vec::new();
     for line in ["日の出", "鶴の群れ"] {
         let mut page = doc.start_page(200., 100.).unwrap();
-        marks.push(page.begin_deferred_tag().unwrap());
+        let mark = if marks.is_empty() {
+            page.begin_deferred_span(yuba::Span {
+                language: Some("ja"),
+                ..Default::default()
+            })
+        } else {
+            page.begin_deferred_tag()
+        };
+        marks.push(mark.unwrap());
         page.draw_text(font, 15., [20., 60.], line).unwrap();
         page.end_mark().unwrap();
         page.begin_artifact(ArtifactType::Pagination).unwrap();
@@ -315,6 +323,7 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
         page.finish().unwrap();
         let bytes = data.borrow();
         let prefix = String::from_utf8_lossy(&bytes);
+        assert_eq!(prefix.matches("/Lang (ja)").count(), 1);
         assert!(prefix.contains("/MCID 0") && prefix.contains(" Tj"));
         assert!(!prefix.contains("/StructTreeRoot") && !prefix.contains("%%EOF"));
     }
@@ -405,5 +414,119 @@ fn typed_versions_match_headers_and_validation_targets() -> io::Result<()> {
         assert_eq!(targets.pdf_version()?, expected);
         assert_eq!(targets.version()?, expected.numbers());
     }
+    Ok(())
+}
+
+#[test]
+fn large_pages_groups_and_tiles_stream_without_a_full_payload_write() -> io::Result<()> {
+    use yuba::{GroupOptions, geom::Transform};
+    #[derive(Default)]
+    struct Bounded(Vec<u8>);
+    impl Write for Bounded {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(buf.len() <= 65536, "oversized write of {} bytes", buf.len());
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Bounded::default(), (1, 7))?
+            } else {
+                Document::new(Bounded::default())?
+            };
+            doc.compress_content(compress);
+            for kind in 0..3 {
+                let mut page = doc.start_page(100., 100.)?;
+                for i in 0..6000 {
+                    page.content()
+                        .rect((i % 90) as f32, (i / 90) as f32, 1., 1.)
+                        .fill_nonzero();
+                }
+                match kind {
+                    0 => {
+                        page.finish_as_pattern(100., 100., Transform::identity())?;
+                    }
+                    1 => {
+                        page.finish_as_group(GroupOptions::default())?;
+                    }
+                    _ => page.finish()?,
+                }
+            }
+            let bytes = doc.finish()?.0;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = strict(bytes).unwrap();
+            let mut count = 0;
+            for obj in pdf.get_all_objects().unwrap() {
+                if obj.type_name().unwrap() == "stream" {
+                    let data = obj
+                        .get_stream_data(flpdf::DecodeLevel::Generalized)
+                        .unwrap();
+                    assert_eq!(data.windows(3).filter(|s| *s == b" re").count(), 6000);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 3);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_large_stream_error_prevents_a_trailer() -> io::Result<()> {
+    let pipe = Pipe {
+        limit: Some(32 * 1024),
+        ..Default::default()
+    };
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe)?;
+    doc.compress_content(false);
+    let mut page = doc.start_page(100., 100.)?;
+    for _ in 0..6000 {
+        page.content().rect(1., 1., 10., 10.).fill_nonzero();
+    }
+    assert_eq!(page.finish().unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let stopped = data.borrow().len();
+    assert!(doc.finish().is_err());
+    assert_eq!(data.borrow().len(), stopped);
+    assert!(!data.borrow().windows(9).any(|s| s == b"endstream"));
+    Ok(())
+}
+
+#[test]
+fn explicit_link_reaches_pipe_before_destination_page() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Destination, LinkTarget, PageBox};
+    let pipe = Pipe::default();
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe)?;
+    let mut page = doc.start_page(100., 100.)?;
+    let next = page.reserve_destination()?;
+    page.content().rect(2., 3., 10., 20.).fill_nonzero();
+    page.link(
+        PageBox::new(2., 3., 12., 23.),
+        LinkTarget::Direct(&next),
+        None,
+        None,
+    )?;
+    page.finish()?;
+    doc.flush()?;
+    {
+        let bytes = data.borrow();
+        let prefix = String::from_utf8_lossy(&bytes);
+        assert!(prefix.contains("2 3 10 20 re"));
+        assert!(prefix.contains("/Subtype /Link") && prefix.contains("/Dest "));
+        assert!(!prefix.contains("/Fit"));
+    }
+    let mut page = doc.start_page(100., 100.)?;
+    page.resolve_destination(&next.clone(), Destination::Fit)?;
+    page.finish()?;
+    doc.finish()?;
+    let mut pdf = strict(data.take())?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
     Ok(())
 }

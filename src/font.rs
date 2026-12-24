@@ -4,6 +4,7 @@ mod cluster;
 use cluster::{Cluster, Mapping};
 mod color;
 mod outline;
+mod pdf14;
 mod sbix;
 #[cfg(feature = "svg")]
 mod svg;
@@ -86,7 +87,7 @@ pub enum WritingMode {
     Vertical,
 }
 
-/// Paint for selectable, positioned text. Bitmap-only fonts require [Self::Fill].
+/// Paint for selectable, positioned text. Bitmap-only fonts support [Self::Fill] and [Self::Invisible].
 #[derive(Clone, Copy, Debug, Default)]
 pub enum GlyphPaint<'a> {
     /// Use the current nonstroking color.
@@ -130,6 +131,7 @@ enum Encoding {
     Bitmap {
         codes: std::collections::HashMap<u16, u16>,
         banks: Vec<bitmap::Bank>,
+        blanks: BTreeMap<u32, Ref>,
     },
 }
 
@@ -394,9 +396,11 @@ pub(crate) struct Font {
     index: u32,
     axes: Vec<([u8; 4], f32)>,
     count: u16,
+    units_per_em: u16,
     pub key: String,
     reference: Option<Ref>,
     vertical: Option<VerticalFont>,
+    aliases: Option<Box<pdf14::Aliases>>,
     encoding: Encoding,
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
@@ -504,10 +508,12 @@ impl<W: Write> Document<W> {
             .ok_or_else(|| invalid("font name space exhausted"))?;
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
+        let units_per_em = face.units_per_em();
         let encoding = if bitmap::supported(&face) {
             Encoding::Bitmap {
                 codes: Default::default(),
                 banks: Vec::new(),
+                blanks: BTreeMap::new(),
             }
         } else {
             Encoding::Outline(GlyphRemapper::new())
@@ -522,9 +528,11 @@ impl<W: Write> Document<W> {
             index,
             axes: axes.to_vec(),
             count,
+            units_per_em,
             key: format!("F{number}"),
             reference: None,
             vertical: None,
+            aliases: None,
             notdef: None,
             text: BTreeMap::new(),
         });
@@ -622,6 +630,15 @@ impl<W: Write> Document<W> {
             .map(|f| f.count)
     }
 
+    /// Design units per em of the registered face. Returns None for a
+    /// foreign or retired handle. A design unit spans size / units_per_em points.
+    pub fn font_units_per_em(&self, font: FontId) -> Option<u16> {
+        self.fonts
+            .get(font.slot)
+            .filter(|f| f.id == font)
+            .map(|f| f.units_per_em)
+    }
+
     pub fn font_bytes(&self, font: FontId) -> Option<&[u8]> {
         Some(
             self.fonts
@@ -662,6 +679,11 @@ impl<W: Write> Page<'_, W> {
     /// See [Document::font_glyph_count].
     pub fn font_glyph_count(&self, font: FontId) -> Option<u16> {
         self.doc.font_glyph_count(font)
+    }
+
+    /// See [Document::font_units_per_em].
+    pub fn font_units_per_em(&self, font: FontId) -> Option<u16> {
+        self.doc.font_units_per_em(font)
     }
 
     /// Combine adjacent glyphs and use relative positioning (default).
@@ -720,6 +742,11 @@ impl<W: Write> Page<'_, W> {
     /// an empty glyph string when there is no independent mapping.
     ///
     /// Empty runs emit nothing. The replacement can span content streams.
+    ///
+    /// PDF 1.4 assigns one scalar and its variation selectors to each glyph
+    /// through ToUnicode. The last glyph receives the remaining text. Too
+    /// little text returns an Unsupported error and invalidates the document.
+    /// Use PDF 1.5 or later for arbitrary replacements.
     pub fn draw_glyphs_with_actual_text<'t>(
         &mut self,
         id: FontId,
@@ -745,6 +772,9 @@ impl<W: Write> Page<'_, W> {
     /// Explicit single-glyph mappings take precedence, even on later pages.
     /// Unresolved codes remain unmapped and can fail conformance checks.
     /// A single glyph, including a ligature, uses its ordinary ToUnicode map.
+    ///
+    /// In PDF 1.4, each multi-glyph cluster uses the same ToUnicode rules
+    /// and limitations as [Self::draw_glyphs_with_actual_text].
     pub fn draw_clustered_glyphs<'t>(
         &mut self,
         id: FontId,
@@ -768,7 +798,7 @@ impl<W: Write> Page<'_, W> {
     /// Stroke selectable glyphs, optionally filling them first with the
     /// current fill color. The text mode and stroke style are scoped to this run.
     /// In mixed fonts, color glyphs retain their artwork in place of a
-    /// stroked base outline. Bitmap-only fonts require filled text.
+    /// stroked base outline. Bitmap-only fonts cannot be stroked.
     pub fn stroke_clustered_glyphs<'t>(
         &mut self,
         id: FontId,
@@ -841,6 +871,10 @@ impl<W: Write> Page<'_, W> {
         mode: GlyphPaint<'_>,
         writing: WritingMode,
     ) -> Result<()> {
+        let legacy = self.doc.version() == (1, 4);
+        let mut replacement = if legacy { actual_text } else { None };
+        let actual_text = if legacy { None } else { actual_text };
+        let mut cluster_text = None;
         let mut glyphs = glyphs.peekable();
         let font = self
             .doc
@@ -860,8 +894,17 @@ impl<W: Write> Page<'_, W> {
         let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, GlyphPaint::Invisible);
         let special_paint = !matches!(mode, GlyphPaint::Fill);
-        if bitmap && special_paint {
-            return Err(invalid("bitmap fonts require filled text"));
+        // Parse only on fitted pages. Retain the shared source across mutable
+        // font operations, including a flush in the middle of a text object.
+        let source_data =
+            (self.drawing.fit.is_some() && !bitmap && !matches!(mode, GlyphPaint::Invisible))
+                .then(|| font.data.clone());
+        let measure = source_data
+            .as_ref()
+            .map(|data| face_instance(data.as_ref().as_ref(), font.index, &font.axes).map(Box::new))
+            .transpose()?;
+        if bitmap && matches!(mode, GlyphPaint::Stroke(_) | GlyphPaint::FillStroke(_)) {
+            return Err(invalid("bitmap fonts cannot be stroked"));
         }
         let vertical = writing == WritingMode::Vertical && !bitmap;
         if vertical && !(2. * size).is_finite() {
@@ -887,6 +930,10 @@ impl<W: Write> Page<'_, W> {
         } else {
             None
         };
+        // A marked Span can replace several runs at once. Nested replacements
+        // would split its extraction range. Keep recording ToUnicode below.
+        let outer_text = self.drawing.marks.actual_text;
+        let actual_text = actual_text.filter(|_| !outer_text);
         if let Some(text) = actual_text {
             self.drawing
                 .content
@@ -912,6 +959,9 @@ impl<W: Write> Page<'_, W> {
         }
         let mut in_text = !layered;
         if in_text {
+            if let Some(fit) = &mut self.drawing.fit {
+                fit.begin_text();
+            }
             self.drawing.content.begin_text();
         }
         if !bitmap && !layered {
@@ -946,26 +996,37 @@ impl<W: Write> Page<'_, W> {
         let mut pending = GlyphString::new(size, vertical);
         while let Some((key, g)) = first.take().or_else(|| glyphs.next()) {
             let continues = key.is_some() && glyphs.peek().is_some_and(|(next, _)| *next == key);
+            let text = if let Some(rest) = &mut replacement {
+                pdf14::part(rest, glyphs.peek().is_some())
+                    .inspect_err(|_| self.doc.writer.invalidate())?
+            } else if legacy && (continues || cluster_text.is_some()) {
+                let rest = cluster_text.get_or_insert(g.text);
+                let part =
+                    pdf14::part(rest, continues).inspect_err(|_| self.doc.writer.invalidate())?;
+                if !continues {
+                    cluster_text = None;
+                }
+                part
+            } else {
+                g.text
+            };
+            let continues = continues && !legacy;
             if self.drawing.segment_glyphs == Some(SEGMENT_GLYPHS) {
                 pending.flush(&mut self.drawing.content);
             }
             self.before_glyph(&g, count)?;
             let cid = self.doc.fonts[id.slot].encoding.remap(g.id);
             let mut code = cid.to_be_bytes();
-            if bitmap {
+            let mut bank_ref = if bitmap {
                 let (bank, byte) = self
                     .doc
-                    .bitmap_glyph(id, g.id, cid)
+                    .bitmap_glyph(id, g.id, cid, matches!(mode, GlyphPaint::Invisible))
                     .inspect_err(|_| self.doc.writer.invalidate())?;
                 code[1] = byte;
-                if active_bank != Some(bank) {
-                    self.drawing.bitmap_fonts.insert(bank);
-                    self.drawing
-                        .content
-                        .set_font(Name(format!("B{}", bank.get()).as_bytes()), size);
-                    active_bank = Some(bank);
-                }
-            }
+                Some(bank)
+            } else {
+                None
+            };
             let artwork = if layered {
                 self.color_glyph(id, g.id)
                     .inspect_err(|_| self.doc.writer.invalidate())?
@@ -982,17 +1043,17 @@ impl<W: Write> Page<'_, W> {
                 font.notdef
                     .get_or_insert(crate::validation::Site { id, source });
             }
-            let alternate = if in_cluster || continues {
+            let mut alternate = if in_cluster || continues {
                 if !in_cluster {
                     cluster.start(g.text);
                 }
                 cluster.record(font, cid, g.id, source, vertical);
                 false
-            } else if !g.text.is_empty() {
+            } else if !text.is_empty() {
                 font.text
                     .entry(cid)
                     .or_default()
-                    .set_explicit(g.text, source, vertical)
+                    .set_explicit(text, source, vertical)
                     && actual_text.is_none()
             } else {
                 if checked {
@@ -1002,10 +1063,23 @@ impl<W: Write> Page<'_, W> {
                 }
                 false
             };
+            if alternate && legacy {
+                bank_ref = Some(
+                    font.alias(
+                        &mut self.doc.writer,
+                        cid,
+                        text,
+                        pdf14::Kind::new(vertical, bitmap && matches!(mode, GlyphPaint::Invisible)),
+                        self.doc.compress_fonts,
+                    )
+                    .inspect_err(|_| self.doc.writer.invalidate())?,
+                );
+                alternate = false;
+            }
             // A cluster may include both text and Form XObjects. Keep
             // its BDC/EMC pair outside all the constituent text objects.
-            let open_mark = alternate || (continues && !in_cluster);
-            let close_mark = alternate || (in_cluster && !continues);
+            let open_mark = !outer_text && (alternate || (continues && !in_cluster));
+            let close_mark = !outer_text && (alternate || (in_cluster && !continues));
             if open_mark {
                 pending.flush(content);
                 if layered && in_text {
@@ -1017,14 +1091,70 @@ impl<W: Write> Page<'_, W> {
                     .properties()
                     .actual_text(pdf_writer::TextStr(g.text));
             }
-            if !in_text {
-                content
-                    .begin_text()
-                    .set_font(font.resource_name(vertical), size);
-                if vertical {
+            if !in_text || bank_ref != active_bank {
+                pending.flush(content);
+                if !in_text {
+                    if let Some(fit) = &mut self.drawing.fit {
+                        fit.begin_text();
+                    }
+                    content.begin_text();
+                }
+                if let Some(r) = bank_ref {
+                    self.drawing.auxiliary_fonts.insert(r);
+                    content.set_font(Name(format!("B{}", r.get()).as_bytes()), size);
+                } else {
+                    content.set_font(font.resource_name(vertical), size);
+                }
+                if !in_text && vertical {
                     content.set_char_spacing(-2. * size);
                 }
+                active_bank = bank_ref;
                 in_text = true;
+            }
+            if let Some(fit) = &mut self.drawing.fit
+                && artwork.is_none()
+                && !matches!(mode, GlyphPaint::Invisible)
+            {
+                let bounds = if let Some(face) = &measure {
+                    face.glyph_bounding_box(GlyphId(g.id)).map(|r| {
+                        (
+                            [
+                                r.x_min as f32,
+                                r.y_min as f32,
+                                r.x_max as f32,
+                                r.y_max as f32,
+                            ],
+                            size / f32::from(face.units_per_em()),
+                        )
+                    })
+                } else if let Encoding::Bitmap { banks, .. } = &font.encoding {
+                    Some((bitmap::extent(banks, cid), size / 1000.))
+                } else {
+                    None
+                };
+                if let Some(([l, b, r, t], scale)) = bounds
+                    && r > l
+                    && t > b
+                {
+                    let pad = match mode {
+                        GlyphPaint::Stroke(s) | GlyphPaint::FillStroke(s) => {
+                            0.5 * s.width * s.miter_limit.max(std::f32::consts::SQRT_2)
+                        }
+                        _ => 0.,
+                    };
+                    let origin = if vertical { 0.5 * size } else { 0. };
+                    fit.glyph(
+                        Rect::new(
+                            g.x + l * scale - pad,
+                            g.y + b * scale - pad,
+                            g.x + r * scale + pad,
+                            g.y + t * scale + pad,
+                        ),
+                        l * scale - origin,
+                        r * scale - origin,
+                    )
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                }
             }
             if artwork.is_some() {
                 content.set_text_rendering_mode(TextRenderingMode::Invisible);
@@ -1135,7 +1265,9 @@ impl Font {
 
     pub fn embed(self, w: &mut Writer<impl Write>, compress: bool) -> Result<()> {
         let map = match self.encoding {
-            Encoding::Bitmap { banks, .. } => return bitmap::embed(banks, self.text, w),
+            Encoding::Bitmap { banks, blanks, .. } => {
+                return bitmap::embed(banks, blanks, self.text, w);
+            }
             Encoding::Outline(map) => map,
         };
         let vertical = self.vertical.map(|v| v.reference);
@@ -1162,36 +1294,16 @@ impl Font {
             b.x_max as f32 * scale,
             b.y_max as f32 * scale,
         );
-        let cid = w.reserve()?;
+        let (cid, label) = match self.aliases.and_then(|a| a.descendant) {
+            Some(pair) => pair,
+            None => (
+                w.reserve()?,
+                subset_name(&self.data, self.index, &self.key, root)?,
+            ),
+        };
         let descriptor = w.reserve()?;
         let data = w.reserve()?;
         let unicode = w.reserve()?;
-        let mut tag = [b'A'; 6];
-        let mut n = root.get();
-        for t in tag.iter_mut().rev() {
-            *t += (n % 26) as u8;
-            n /= 26;
-        }
-        // Read the original face because the subset may omit the name table.
-        // Leave room for the six-letter tag and '+' in a 127-byte PDF name.
-        let original = Face::parse(self.data.as_ref().as_ref(), self.index)
-            .map_err(|_| invalid("invalid font face"))?;
-        let postscript = original
-            .names()
-            .into_iter()
-            .filter(|n| {
-                n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
-                    && n.name.len() <= 240
-                    && n.name.len().is_multiple_of(2)
-            })
-            .filter_map(|n| n.to_string())
-            .find(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
-            })
-            .unwrap_or_else(|| format!("Yuba{}", self.key));
-        let label = format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap());
         let name = Name(label.as_bytes());
         let info = SystemInfo {
             registry: Str(b"Adobe"),
@@ -1295,6 +1407,36 @@ impl Font {
             }
         })
     }
+}
+
+fn subset_name(data: &FontData, index: u32, key: &str, root: Ref) -> Result<String> {
+    let mut tag = [b'A'; 6];
+    let mut n = root.get();
+    for t in tag.iter_mut().rev() {
+        *t += (n % 26) as u8;
+        n /= 26;
+    }
+    // Read the original face because the subset may omit the name table.
+    // Leave room for the six-letter tag and '+' in a 127-byte PDF name.
+    let original =
+        Face::parse(data.as_ref().as_ref(), index).map_err(|_| invalid("invalid font face"))?;
+    let postscript = original
+        .names()
+        .into_iter()
+        .filter(|n| {
+            n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                && n.name.len() <= 240
+                && n.name.len().is_multiple_of(2)
+        })
+        .filter_map(|n| n.to_string())
+        .find(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
+        })
+        .unwrap_or_else(|| format!("Yuba{key}"));
+    let label = format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap());
+    Ok(label)
 }
 
 fn write_font_stream(

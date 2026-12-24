@@ -99,6 +99,12 @@ impl<W: Write> Page<'_, W> {
         let id = svg.form.reference(self.doc)?;
         let matrix = placement(svg.size, area)?;
         self.bind_xobject(&svg.name, id)?;
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.form(
+                id,
+                PageBox::new(0., 0., svg.size.width(), svg.size.height()),
+            )?;
+        }
         self.content()
             .save_state()
             .transform(matrix)

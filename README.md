@@ -119,13 +119,19 @@ Include stroke width in the returned bounds. Returning `Ok(None)` discards any c
 
 SVG glyphs support embedded PNG and JPEG images, gradients, clipping and masks. External files and nested SVG images are disabled. Yuba rejects markers, filters and URL references in style elements before expansion. Set parsing and drawing budgets with `doc.set_svg_glyph_limits(limits)`. The defaults in `svg::GlyphLimits` allow 8 MiB each for decompressed XML and reference/style expansion, 65,536 nodes and a depth of 64 including references. Expansion counts inherited paints and styles plus the entire stylesheet per element. These budgets do not cap total memory.
 
-Outline-free CBDT fonts such as Noto Color Emoji support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Bitmap strokes and invisible text are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
+Outline-free CBDT fonts such as Noto Color Emoji support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Invisible text shares the Unicode map and uses width-only glyph programs. Images are decoded only on visible use. Bitmap strokes are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
 ### Text shaping and extraction
 
 
 With the default `text` feature, call `page.draw_text(font, 18., [40., 530.], "日本語")?` with a pen position in PDF coordinates. The return value gives the final position. `draw_text_with` accepts direction, language, script and OpenType features. `Direction::TopToBottom` uses vertical substitutions and advances, keeping Latin letters upright. Use one font, direction and script per call. Handle line breaking, bidirectional runs and font fallback in your application. Missing glyphs return an error.
 
+For a repeating heading, shape it once with `let run = doc.shape_text(font, 18., "日本語", Default::default())?;`. Use `run.advance()` for the pen displacement in points and `run.draw(&mut page, [40., 530.], yuba::GlyphPaint::Fill)?` on each page. `page.shape_text` also works while a page is open. The run borrows the string and owns its glyph positions. Drop it when you no longer need it. It keeps no font bytes alive, and drawing requires the original document and an active font handle. Use `doc.font_units_per_em(font)` for the face's design scale.
+
+`run.draw_outlines(&mut page, origin)?` paints a copy with no extractable text. For a stroked outline followed by a selectable fill, use `run.stroke_outlines(&mut page, origin, &stroke, false)?` before `run.draw`. Pass `true` for a stroke-only copy to paint color glyphs.
+
 Pass shaped glyphs to `draw_glyphs` or `draw_glyphs_iter`. For consecutive glyphs with the same key, `draw_clustered_glyphs` assigns the first extraction string once. Use `draw_glyphs_with_actual_text` to provide text for a whole range. When a line spans pages, use `draw_glyph_outlines` on all but the page responsible for extraction to avoid duplicates. These APIs work with `default-features = false`.
+
+PDF 1.4 (including PDF/A-1) uses `ToUnicode` for replacement text. When the same glyph needs a different mapping, Yuba shares its embedded program across font dictionaries. Each glyph in a cluster or replacement run needs at least one Unicode scalar, with variation selectors kept alongside the preceding scalar. For shorter replacements, select PDF 1.5 or later to use marked-content `ActualText`.
 
 Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Yuba uses `TJ` to adjust spacing within a batch. Changes of baseline and `ActualText` boundaries start a new batch. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
 
@@ -135,7 +141,7 @@ Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Sco
 
 Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs share the same subset and Unicode mapping. For already positioned vertical columns, use `Page::draw_vertical_clustered_glyphs` with absolute outline origins. Yuba separates the first glyph from the rest of each vertical batch so PDFium keeps aligned columns in source order. The remaining glyphs share a string, with positioning adjustments where needed. Viewer selection and whitespace handling vary. In particular, Chromium can still choose the selection endpoint by the horizontal position within the last glyph.
 
-Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts support filled text in their existing Type 3 encoding.
+Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts use Type 3 encoding for filled and invisible text.
 
 The [vertical and horizontal text example](examples/text.rs) takes a Japanese font path.
 
@@ -152,6 +158,10 @@ Standard fonts depend on the viewer, so appearance and advances may vary. Regist
 ## Pages and shapes
 
 Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
+
+Use `settings.fit_media_to_content()` to set the final MediaBox from the drawing. The initial box still anchors the surface and supplies the blank-page size. The output coordinates stay unchanged, so the new lower-left corner can be negative. Explicit print boxes and rotation stay as supplied. Calling `page.flush_content()?` releases the current stream without fixing the page extent.
+
+Fitting uses conservative bounds for curves, clips, joins, text and groups. Viewer-supplied standard fonts use estimated dimensions. Images, registered SVGs, imported pages, links and widgets contribute their placement rectangles. For a forward form, use `page.draw_bounded_deferred_form(name, &form, bounds)?`. For deferred annotations or custom page entries, call `page.include_page_bounds(rect)?` before finishing. Inline images occupy the transformed unit square. Keep each inline image in one content chunk. Fitting supports image masks and device gray, RGB and CMYK samples with no filter or a single ASCIIHex or ASCII85 filter. Use registered images for other encodings. Raw text objects, unsupported inline images, forms without known bounds and shading without a clip return an error during output. Use fixed boxes for custom graphics state that changes text or line metrics outside these APIs.
 
 ## Gradients
 
@@ -227,6 +237,12 @@ Use `page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` for a 5
 
 `Document::register_pixels` borrows 8-bit Gray, GrayAlpha, RGB, RGBA or CMYK pixels in top-to-bottom row order. Use straight alpha. During drawing, register pixels with `page.register_pixels_with_options(width, height, format, data, options)?`. Release the source after registration and reuse the `ImageId` throughout the document. `Page::draw_image` takes a rectangle in PDF coordinates. See the [three-page transparent image example](examples/pixels.rs).
 
+For a reusable one-bit mask, call `doc.register_stencil(width, height, bits)?` or the same method on a page. Pack rows from top to bottom, most significant bit first, starting each row on a byte boundary. A one paints the current fill color and a zero leaves the background untouched. For example, `doc.register_stencil(2, 2, &[0x80, 0x40])?` paints the upper left and lower right. Change the fill color between `draw_image` calls to reuse the same mask. Unused low bits in each row are cleared before embedding and ignored for deduplication.
+
+In PDF 1.5 and later, use `doc.register_pixels16_be(width, height, format, data, options)?` or the same method on a page for 16-bit channels. Pass the high byte first for each sample, including alpha. For example, a half-transparent red pixel in `PixelFormat::Rgba` is `[0xff, 0xff, 0, 0, 0, 0, 0x80, 0]`. Pass `ImageOptions::default()` to use the document's profiles.
+
+If the color and opacity buffers are already separate, pass both to `doc.register_pixel_planes(planes, options)?` or the same method on a page. Use `PixelPlanes` with `PixelFormat::Gray`, `Rgb` or `Cmyk`. Both slices use the same `SampleDepth` and row order. Matching grayscale or RGB pixels with alpha share one image across separate buffers, interleaved samples and decoded PNGs. When caching is enabled, separate planes use an 8 KiB scratch buffer for hashing.
+
 To position an encoded image by pixel dimensions, use `let (id, width, height) = page.register_sized_image(data, limits, options)?;`. Before starting a page, use `doc.register_sized_image`.
 
 For PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque images omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
@@ -239,7 +255,7 @@ For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to sk
 
 `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
-`Document::register_image` accepts JPEG, PNG, GIF and WebP. Decoding supports 8-bit samples and only the first animation frame.
+`Document::register_image` accepts JPEG, PNG, GIF and WebP. Yuba preserves 16-bit PNG samples, including alpha, and rejects them in PDF 1.4. Animated images use the first frame.
 
 Yuba reads embedded ICC profiles from JPEG, PNG and WebP and profiles preceding the first GIF frame. `ImageOptions::profile` takes precedence over embedded profiles, followed by document defaults. JPEG profile chunks are reassembled in sequence number order. Profiles incompatible with the component count or PDF version return an error.
 
@@ -249,7 +265,7 @@ Yuba embeds 8-bit gray and YCbCr JPEGs directly after checking headers and the e
 
 `ImageLimits` strictly enforces width and height. Decoder memory limits depend on decoder support. Reuse the registered ID to avoid decoding again.
 
-Yuba streams large color and alpha buffers separately, omits opaque soft masks and writes large passthrough JPEGs in chunks. For non-interlaced, 8-bit gray or RGB static PNGs without transparency, it checks decompressed length, checksums and pixels row by row before embedding the original compressed data. Repeating the last passthrough PNG with identical settings can skip decompression. Other PNGs, GIFs and WebP images require decoded pixel buffers.
+Yuba streams large color and alpha buffers separately, omits opaque soft masks and writes large passthrough JPEGs in chunks. For non-interlaced 8-bit or 16-bit gray or RGB static PNGs without transparency, it checks decompressed length, checksums and pixels row by row before embedding the original compressed data. For static non-interlaced gray-alpha and RGBA PNGs with at least 64 KiB of decoded samples, Yuba validates the image by row and decodes it again for each required plane. The decoded size still counts against the image budget. Repeating the last row-processed PNG with identical settings can skip decompression. Other PNGs, GIFs and WebP images require decoded pixel buffers.
 
 ## Importing PDF pages
 
@@ -273,12 +289,16 @@ With `defer_annotations` enabled, finalize the returned list with `Document::fin
 `Page::draw_pdf_page` scales each axis independently to fit the rectangle.
 Once imported, the form remains usable after you release the source PDF.
 
-Output streams incrementally. With `pdf_source`, keep the parsed input in memory during import.
+Yuba copies large image and content streams to the output in chunks, including when adding an ASCII85 filter.
+With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
 With this feature enabled, `Source` is single-threaded for both input types.
-Combining multiple content streams into a form requires extra memory for page decompression.
+When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
+It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+Filtered segments reuse one decode buffer, plus intermediate filter storage. The last decoded segment can be reused for repeated references. Distinct filtered segments may require two decoding passes.
+A single large compressed segment in a split page can still require its full decoded size in memory.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
 These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85 or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
@@ -296,7 +316,7 @@ Support for SVG start radii uses public types from usvg 0.48 and tiny-skia-path 
 cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > target/svg.pdf
 ```
 
-- Register fonts with `usvg::Options::fontdb_mut` before building the tree. Font binaries are shared. Variable fonts honor SVG weight, width, explicit axes and automatic optical sizing. Matching sources and axis settings share subsets across pages. Simple solid text uses PDF text. Stroked and other complex text uses outlines with invisible selectable text. Set `outline_text` for outlines only. Bitmap-only fonts are excluded from extraction.
+- Register fonts with `usvg::Options::fontdb_mut` before building the tree. Font binaries are shared. Variable fonts honor SVG weight, width, explicit axes and automatic optical sizing. Matching sources and axis settings share subsets across pages. Simple solid text uses PDF text. Stroked and other complex text uses outlines with invisible selectable text. Set `outline_text` for outlines only. Bitmap-only emoji retain their image and selectable text.
 - Paths, gradients, tiles, clips, masks and transparency groups remain vectors. For `miter-clip` joins, Yuba expands dashes and corners to outlines and reports an error if expansion fails. Radial gradients honor the start radius `fr`. Vector output skips fills and strokes when the start and end circles coincide.
 - `svg::Options::max_nodes` limits drawing nodes. `image_limits` sets image dimensions and a decoder memory budget. Control SVG parsing and external file resolution in your application. The example disables loading images by filename.
 - Filters return errors by default. For trusted input, `filter_scale: Some(2.0)` rasterizes only filtered groups at two pixels per SVG unit. Text in filtered groups stays selectable at its original position unless you set `outline_text`. Effects may move or cover the visible letters while the source text remains extractable. Do not use filters for redaction. Filtered rendering follows resvg, so coincident radial circles may produce visible color. `image_limits` applies to the output image and excludes resvg working buffers and recursion depth.
@@ -304,6 +324,8 @@ cargo run --features svg --example svg -- /usr/share/fonts/noto-cjk/NotoSansCJK-
 ## Large pages and resource usage
 
 For text-heavy pages, `page.stream_text()` streams chunks as the glyph count exceeds 1,024. `draw_glyphs_iter` accepts positioned glyphs directly from an iterator. Text objects stay open across chunk boundaries. For shapes, call `page.flush_content()?` between drawing commands to continue on the same page. Neither chunking method works inside Form XObjects.
+
+When a page content stream, form or tiling pattern reaches 64 KiB, Yuba writes its payload through the compression and ASCII85 filters directly to the output as needed. It writes the final length as a separate PDF object. The current drawing commands still occupy memory until you flush or finish them.
 
 Chunking reduces working buffer size. Yuba imposes no additional fixed page count or output size limit. Total memory still depends on text per glyph, shapes, images and fonts. Each stream retains a reference and an index entry.
 
@@ -313,15 +335,45 @@ Chunking reduces working buffer size. Yuba imposes no additional fixed page coun
 
 Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add children in reading order with `doc.tag(Some(&parent), tag)`. Wrap each continuous run in `page.begin_tag(&id)?` and `page.end_mark()?`. Reuse the ID on each page of a multi-page paragraph. Wrap page numbers and decorations in `begin_artifact` and `end_mark`.
 
+Use `begin_artifact_with(Artifact { ... })` for a bounding box, a subtype or page edge attachments. PDF 1.7 backgrounds require explicit bounds in PDF page coordinates. PDF 2.0 also supports inline line numbers and redactions. A redaction artifact only labels the drawing. Remove sensitive content before generating the PDF. See [the tagged example](examples/tagged.rs) for a footer that stays outside the reading order.
+
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.
 
-Use `Tag::new(Role::Note)` for footnotes and endnotes. Each note receives a unique document ID in the same `IDTree` as table headers. The index retains one object reference per note after closing its tag. Check the count with `doc.stats().note_ids`.
+Use `Document::set_tag_layout` or `Page::set_tag_layout` once per open tag to describe reflow, text orientation, decoration, ruby annotations or table geometry. For example, a paragraph with vertical Japanese text can carry the following reading direction.
+
+```rust
+use yuba::{Document, Role, Tag, layout::{Layout, WritingMode}};
+
+fn vertical_paragraph(
+    doc: &mut Document<impl std::io::Write>,
+    parent: &yuba::TagId,
+) -> std::io::Result<yuba::TagId> {
+    let paragraph = doc.tag(Some(parent), Tag::new(Role::P))?;
+    doc.set_tag_layout(&paragraph, &Layout {
+        writing_mode: Some(WritingMode::TtbRtl),
+        ..Default::default()
+    })?;
+    Ok(paragraph)
+}
+```
+
+These attributes describe the logical content. Set the writing mode for drawing separately. Yuba serializes the layout dictionary at the time of the call and keeps one reference until the tag closes. Pass the returned handle to `doc.reuse_tag_layout(&another_tag, &layout_id)?` to share it across elements and pages, even after closing the first tag. A layout can coexist with table, list or print field attributes. Use PDF 1.5 or later for decoration and ruby, 1.6 for columns and 2.0 for text position.
+
+For a short language change or abbreviation inside a paragraph, call `page.begin_span(&paragraph, Span { language: Some("en"), expanded: Some("Portable Document Format"), ..Default::default() })?`, draw “PDF”, then call `page.end_mark()?`. Use `begin_deferred_span` when the parent is still unknown. The span borrows its strings only until the call returns. It uses one MCID and shares the paragraph’s structure element.
+
+A span supports `language` from PDF 1.4 and `alt`, `expanded` and `actual_text` from PDF 1.5. A span’s `actual_text` replaces all enclosed glyph runs once, even across content stream boundaries. Prefer `expanded` for abbreviations when copied text should preserve the short form.
+
+Use `tag.identifier = Some(yuba::StructureId::new(b"chapter-2"));` to give an element a persistent ID. Input bytes must be unique across explicit identifiers in the document, including closed elements. `StructureId::as_bytes()` returns the serialized key with a prefix that separates it from table header IDs and automatic note IDs. The index retains one shared key per identifier. Check `doc.stats().structure_ids` and `structure_id_bytes` for the count and total serialized key length.
+
+Use `Tag::new(Role::Note)` for footnotes and endnotes. A note without an explicit identifier gets an automatic ID. The index retains one object reference per automatic ID. Check the count with `doc.stats().note_ids`.
+
+For an abbreviation such as PDF, set `tag.expanded = Some("Portable Document Format".into());` on its span in PDF 1.5 or later. This provides the full term to assistive technology while preserving the visible abbreviation for extraction.
 
 In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { id, headers }))`. Each header cell (`TH`) needs a unique, nonempty document-wide `id`. For header and data cells (`TD`), list same-table header IDs in reading order in `headers`. Forward references across pages are allowed. Unresolved IDs fail at finalization. After closing cells, Yuba retains table and header references per ID and writes the `IDTree` at finalization. In `doc.stats()`, `table_header_ids` counts distinct IDs, `table_header_id_bytes` counts key bytes and `pending_table_headers` counts unresolved IDs. Key bytes exclude index overhead and open tag attributes.
 
-`page.tag` adds children during drawing. Children and content follow insertion order. `close_tag` writes attributes and child references and releases memory. Open parents retain child references. `doc.stats().open_tags` counts unfinished elements. Yuba writes ParentTree chunks as pages and annotations become final.
+`page.tag` adds children during drawing. Children and content follow insertion order. `close_tag` writes attributes and child references and releases memory. Open parents store a single child inline. Lists of structure elements retain one object number per child until the parent closes. When marked content or annotations follow a list of elements, only subsequent entries use the larger mixed representation. `doc.stats().open_tags` counts unfinished elements. `open_tag_child_bytes` reports the allocated capacity of their child lists. Yuba writes ParentTree chunks as pages and annotations become final.
 
-If reading order is unknown, create the root, obtain a content ID with `page.begin_deferred_tag()?` and close the run with `page.end_mark()?`. After finishing the page, call `doc.attach_tag(&parent, &id)?` in logical order. Until the first assignment per page or form, Yuba stores only a count. It then allocates a parent reference array and writes and frees it after the last assignment. `doc.stats().pending_tag_pages` counts unresolved pages. `pending_tag_parent_bytes` tracks allocated parent array bytes for completed pages and forms. Missing assignments fail document finalization.
+If reading order is unknown, create the root, obtain a content ID with `page.begin_deferred_tag()?` and close the run with `page.end_mark()?`. After finishing the page, call `doc.attach_tag(&parent, &id)?` in logical order. For each page or form, Yuba keeps a count of unassigned marks and can store a single contiguous range of marks with the same parent inline. A gap between assigned marks or a second parent requires a reference array. Yuba writes the reverse index and releases its storage as soon as all marks have parents. `doc.stats().pending_tag_pages` counts unresolved pages. `pending_tag_parent_bytes` tracks allocated parent array bytes for completed pages and forms. Missing assignments fail document finalization.
 
 Tags inside transparency groups use group-local MCIDs and reference both page and form. Place tagged groups exactly once in their immediate parent. Use untagged groups for soft masks or repeated drawing.
 
@@ -346,6 +398,8 @@ pdfinfo -struct-text target/tagged.pdf
 
 `finish_with_metadata` uses the final page count and writes the information dictionary and optional XMP directly at the end. PDF 2.0 stores title and author only in XMP. Call `doc.enable_content_ids()?` immediately after document creation to compute unspecified XMP identifiers incrementally from emitted objects and metadata. Missing date components default to January, the first day of the month and midnight UTC.
 
+Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
+
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 
 For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 * 1024))`. Before generating XML, Yuba counts namespace declarations, opening and closing tags, escaped values and descriptions. Standard properties are excluded. Only descriptions count for PDF/A extension schemas. There is no user limit by default. Existing exhaustive `Metadata` literals need `xmp_schemas: &[]` or `..Default::default()`.
@@ -353,6 +407,8 @@ For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 
 ## Named destinations and links
 
 Create a forward link with `page.link(rect, yuba::LinkTarget::Named("Chapter 2"), Some("Go to Chapter 2"), None)?` and call `page.destination("Chapter 2", yuba::Destination::Fit)?` on a later page. Duplicate destinations fail at registration and unresolved destinations fail at finalization. `LinkTarget::Uri` supports HTTP, HTTPS and mailto. Pass a link structure element as the final argument to associate the annotation. Attachments and named destinations share a `Names` dictionary.
+
+Links have no border by default. Pass `yuba::LinkArea::from(rect).with_border(1.5, yuba::paint::Color::Rgb(0, 60, 180))` in place of the rectangle to request a solid border in points. For multiple or rotated regions in PDF 1.6 or later, use `yuba::LinkArea::quads(&quads)` with the same optional border. Both `page.link` and `doc.deferred_link` accept these areas. The viewer draws the border as part of the annotation. For PDF/A-1, set an RGB output intent with `OutputIntentSubtype::PDFA` before finalization whenever a link specifies a color, including gray.
 
 ## Forms
 
@@ -485,6 +541,8 @@ Yuba writes initial values and labels at definition time. Drop `TextField` and i
 
 Get a completed page reference with `let id = page.finish_with(|_| {})?;` and add bookmarks in reading order with `doc.bookmark(1, "Chapter 1", false, id, yuba::Destination::Fit)?;`. The parent is the most recent preceding bookmark with a smaller level. Pass `true` as the third argument to collapse children. Yuba retains only unfinished branches and emits completed items incrementally. Use references from the same document. Yuba manages the catalog's `Outlines` entry when bookmarks are present.
 
+For internal jumps that need no public name, reserve a destination with `let target = doc.reserve_destination()?;` or `page.reserve_destination()?`. Share it across links with `LinkTarget::Direct(&target)` and bookmarks with `doc.bookmark_to(1, "Chapter 2", false, &target)?;`. Call `page.resolve_destination(&target, yuba::Destination::Fit)?;` exactly once. You can drop the handle after its last use. No name tree entry is retained.
+
 Add a bookmark before writing its target with `doc.bookmark_named(1, "Chapter 2", false, "chapter-2")?;`. Call `page.destination("chapter-2", yuba::Destination::Fit)?;` on a later page. Bookmarks targeting the same name share a destination array. Use `doc.named_destination_ref("chapter-2")?` to reference that array through the low-level API.
 
 ## Attachments
@@ -511,7 +569,7 @@ Yuba's diagnostics follow the verifier's diagnostics.
 
 - Profiles requiring tags must have a structure tree.
 - For PDF/UA-1, Yuba checks the XMP title, the document language needed for default XMP text and the display document title setting. For figures and formulas lacking both `Alt` and `ActualText`, Yuba reports the first object number per type. Empty `Alt` does not qualify.
-- For PDF/UA-1, text, painted paths, shading and registered images outside both an MCID tag and an `Artifact` trigger `yuba.unmarked-content` on the first affected page. Tags persist across `flush_content`. `ActualText` alone does not associate content with the structure tree. Use the external verifier for content from inline images onward and for directly supplied streams.
+- For PDF/UA-1, text, painted paths, shading, registered images and inline images outside both an MCID tag and an `Artifact` trigger `yuba.unmarked-content` on the first affected page. Tags persist across `flush_content`. `ActualText` alone does not associate content with the structure tree. After an inline image whose boundary cannot be determined, Yuba leaves the rest of that page or form to the external verifier. The verifier also checks directly supplied streams.
 - Yuba checks generated Form XObjects and transparency groups in their placement context, including tags and `Artifact` marks. Nesting artifacts inside tags or tagged drawing inside artifacts triggers `yuba.nested-artifact`. The diagnostic identifies the first offending placement page even for deferred forms. The external verifier checks imported form contents.
 - For PDF/UA-1, document and element languages must follow RFC 3066 syntax. `ja-JP` is valid and `ja_JP` fails. Yuba reports the first element violation. It does not check language registration or correspondence with content.
 - For PDF/UA-1, associate each visible field or button placement with a separate `Form` tag, even across pages. Yuba checks parent tags. Without a `PrintField` type, a `Form` must have exactly one object reference as its child. The external verifier checks annotation types created by low-level callbacks.

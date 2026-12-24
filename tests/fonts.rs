@@ -931,3 +931,32 @@ fn compressed_font_streams_round_trip() -> Result<(), Box<dyn std::error::Error>
     }
     Ok(())
 }
+
+#[test]
+fn outline_culling_keeps_crossing_and_touching_glyphs() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(200., 200.)?;
+    let bounds = yuba::geom::Rect::from_xywh(50., 50., 50., 50.).unwrap();
+    // Glyph 1 is a full em square.
+    let glyphs = [
+        (30., 60.),
+        (101., 60.),
+        (55., 39.),
+        (55., 101.),
+        (41., 55.),
+        (55., 40.),
+        (60., 60.),
+    ]
+    .map(|(x, y)| Glyph {
+        id: 1,
+        x,
+        y,
+        text: "",
+    });
+    page.draw_glyph_outlines_in(font, 10., glyphs, bounds)?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert_eq!(pdf.windows(3).filter(|s| *s == b" m\n").count(), 3);
+    Ok(())
+}

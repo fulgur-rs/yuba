@@ -31,7 +31,7 @@ enum ColorPass {
 }
 
 enum OutlinePaint<'a> {
-    Fill,
+    Fill(Option<crate::geom::Rect>),
     Stroke(GlyphStroke<'a>),
     Expanded(&'a crate::geom::Stroke, f32),
 }
@@ -48,7 +48,27 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         glyphs: impl IntoIterator<Item = Glyph<'t>>,
     ) -> Result<()> {
-        self.outlines(id, size, glyphs, OutlinePaint::Fill, ColorPass::Paint)
+        self.outlines(id, size, glyphs, OutlinePaint::Fill(None), ColorPass::Paint)
+    }
+
+    /// Like [Self::draw_glyph_outlines], omitting monochrome outlines wholly
+    /// outside an existing clip's bounds in local glyph coordinates. Supply
+    /// a conservative enclosure of the clip. This does not install a clip:
+    /// intersecting outlines, color layers and bitmaps are emitted in full.
+    pub fn draw_glyph_outlines_in<'t>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl IntoIterator<Item = Glyph<'t>>,
+        bounds: crate::geom::Rect,
+    ) -> Result<()> {
+        self.outlines(
+            id,
+            size,
+            glyphs,
+            OutlinePaint::Fill(Some(bounds)),
+            ColorPass::Paint,
+        )
     }
 
     /// Stroke only the outlines, leaving extraction to a subsequent text pass.
@@ -143,7 +163,7 @@ impl<W: Write> Page<'_, W> {
             return Err(invalid("invalid font size"));
         }
         if font.bitmap_only() {
-            if !matches!(paint, OutlinePaint::Fill) {
+            if !matches!(paint, OutlinePaint::Fill(_)) {
                 return Err(invalid("cannot stroke bitmap glyphs"));
             }
             return self.bitmap_copy(id, size, glyphs);
@@ -179,6 +199,17 @@ impl<W: Write> Page<'_, W> {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid transformed glyph outline"));
             };
+            if let OutlinePaint::Fill(Some(clip)) = paint {
+                let ink = path.bounds();
+                if ink.right() < clip.left()
+                    || ink.left() > clip.right()
+                    || ink.bottom() < clip.top()
+                    || ink.top() > clip.bottom()
+                {
+                    outline.0 = path.clear();
+                    continue;
+                }
+            }
             let expanded;
             let shape = if let OutlinePaint::Expanded(style, scale) = paint {
                 expanded = crate::geom::expand_stroke(&path, style, scale)

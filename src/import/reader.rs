@@ -12,6 +12,7 @@ use std::{
 pub(super) trait ReadSource {
     fn page(&mut self, id: ObjectId, form: bool) -> Result<lopdf::Document>;
     fn resource(&mut self, id: ObjectId) -> Result<Object>;
+    fn segment(&mut self, id: ObjectId) -> Result<Stream>;
 }
 
 // Some flpdf stream operations turn I/O failures into generic PDF errors.
@@ -57,11 +58,17 @@ impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
     fn resource(&mut self, id: ObjectId) -> Result<Object> {
         checked(&self.1, self.0.resource(id))
     }
+
+    fn segment(&mut self, id: ObjectId) -> Result<Stream> {
+        checked(&self.1, self.0.segment(id))
+    }
 }
 
 impl<W: Write> Document<W> {
     /// Open a trusted seekable input with flpdf, without cross-reference repair.
     /// This takes ownership of the reader. Output still requires only [Write].
+    /// Keep the input unchanged. Large split forms may reread individual
+    /// streams after validation to bound memory use.
     /// The parser keeps its index and object cache until the source is dropped.
     /// [Limits] apply to copying, not parsing. Encrypted inputs are rejected.
     pub fn open_pdf_source<R: Read + Seek + 'static>(
@@ -94,7 +101,7 @@ impl<W: Write> Document<W> {
         })();
         let (pdf, pages) = checked(&failure, result)?;
         Ok(Source {
-            input: Input::File(Box::new(Checked(pdf, failure))),
+            input: Input::File(Box::new(std::cell::RefCell::new(Checked(pdf, failure)))),
             pages,
             owner: self.owner.clone(),
             limits,
@@ -289,6 +296,14 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         Ok(obj)
     }
 
+    fn segment(&mut self, key: ObjectId) -> Result<Stream> {
+        let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
+        let mut content = stream(&h, true)?;
+        resolve_parameters(self, &mut content)?;
+        check(self)?;
+        Ok(content)
+    }
+
     fn page(&mut self, key: ObjectId, form: bool) -> Result<lopdf::Document> {
         // Keep just the page attributes used by the shared importer. Never
         // follow annotations, other pages, or document-level actions.
@@ -340,10 +355,8 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                             if let std::collections::btree_map::Entry::Vacant(entry) =
                                 input.objects.entry(r)
                             {
-                                let mut content = stream(&item, form)?;
-                                if segmented {
-                                    resolve_parameters(self, &mut content)?;
-                                }
+                                // Split forms fetch each payload during validation.
+                                let content = stream(&item, form && !segmented)?;
                                 entry.insert(Object::Stream(content));
                             }
                             refs.push(Object::Reference(r));

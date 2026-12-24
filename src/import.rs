@@ -25,13 +25,13 @@ mod reader;
 enum Input<'a> {
     Parsed(&'a lopdf::Document),
     #[cfg(feature = "flpdf")]
-    File(Box<dyn reader::ReadSource>),
+    File(Box<std::cell::RefCell<dyn reader::ReadSource>>),
 }
 
 struct Loaded<'a> {
     page: std::borrow::Cow<'a, lopdf::Document>,
     #[cfg(feature = "flpdf")]
-    reader: Option<&'a mut dyn reader::ReadSource>,
+    reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
 
 impl Input<'_> {
@@ -45,14 +45,15 @@ impl Input<'_> {
             }),
             #[cfg(feature = "flpdf")]
             Self::File(pdf) => Ok(Loaded {
-                page: Cow::Owned(pdf.page(_id, _form)?),
-                reader: Some(pdf.as_mut()),
+                page: Cow::Owned(pdf.get_mut().page(_id, _form)?),
+                reader: Some(pdf),
             }),
         }
     }
 }
 mod decode;
 mod page;
+mod segments;
 use page::Data;
 
 fn malformed(err: impl std::fmt::Display) -> io::Error {
@@ -166,16 +167,10 @@ impl<W: Write> Document<W> {
         let data = Data::get(&input.page, old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
-        let contents = data.form_data(&input.page, source.limits)?;
-        let contents = match contents {
-            std::borrow::Cow::Owned(bytes) => {
-                std::borrow::Cow::Owned(crate::page::encode(bytes, self.compress)?)
-            }
-            borrowed => borrowed,
-        };
-        let encoded = self.writer.stream_data(&contents)?;
+        let contents = data.form_data(&input, source.limits, self.writer.ascii && !compress)?;
         let single = data.single();
-        let ascii = encoded.ascii_encoded();
+        // Only an existing filter chain needs its references collected.
+        let ascii = self.writer.ascii && single.is_some_and(|s| !s.content.is_ascii());
         let id = match reserved {
             Some(id) => id,
             None => self.reserve()?,
@@ -189,16 +184,27 @@ impl<W: Write> Document<W> {
                 limits: source.limits,
             };
             graph.copy(self, &data, graph::Target::Form { ascii })?;
-            self.object(id, |c| {
-                let mut form = c.form_xobject(id, encoded.bytes());
-                form.bbox(data.crop).matrix(matrix);
-                graph.resources(&mut form, &data);
-                if let Some(s) = single {
-                    graph.filters(&mut form, s, ascii)
-                } else {
-                    encoded.filters(&mut form, compress.then_some(Name(b"FlateDecode")));
-                }
-            })?;
+            contents.write(
+                &mut self.writer,
+                id,
+                single.is_none() && compress,
+                |form, ascii| {
+                    form.pair(Name(b"Type"), Name(b"XObject"));
+                    form.pair(Name(b"Subtype"), Name(b"Form"));
+                    form.pair(Name(b"BBox"), data.crop);
+                    form.insert(Name(b"Matrix")).array().items(matrix);
+                    graph.resources(form, &data);
+                    if let Some(s) = single {
+                        graph.filters(form, s, ascii)
+                    } else {
+                        crate::stream_data::filters(
+                            form,
+                            ascii,
+                            compress.then_some(Name(b"FlateDecode")),
+                        );
+                    }
+                },
+            )?;
             self.writer.drain()
         })();
         result.inspect_err(|_| self.writer.invalidate())?;
@@ -232,6 +238,9 @@ impl<W: Write> Page<'_, W> {
         }
         let key = format!("Pdf{}", form.id.get());
         self.bind_xobject(&key, form.id)?;
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.form(form.id, PageBox::new(0., 0., form.size[0], form.size[1]))?;
+        }
         self.content()
             .save_state()
             .transform([sx, 0., 0., sy, bounds.x1, bounds.y1])

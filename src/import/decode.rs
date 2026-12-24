@@ -5,12 +5,15 @@ use super::*;
 use std::borrow::Cow;
 mod simple;
 
+/// Return the largest decoded stage so repeated references can reuse the
+/// bytes without bypassing a smaller remaining budget.
 pub(super) fn append(
     pdf: &lopdf::Document,
     stream: &Stream,
     out: &mut Vec<u8>,
     remaining: usize,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut peak = 0;
     let filters = resolve(pdf, stream.dict.get(b"Filter").map_err(malformed)?)?;
     let filters = match filters {
         Object::Array(a) => a.as_slice(),
@@ -60,6 +63,8 @@ pub(super) fn append(
                         .unwrap_or(1);
                     lzw(&input, target, remaining, early)?;
                 }
+                // PNG row markers disappear during reconstruction.
+                peak = peak.max(target.len() - start);
                 unfilter(pdf, params, target, start)?;
             }
             b"BrotliDecode" => {
@@ -71,6 +76,7 @@ pub(super) fn append(
                     Stream::new(dict, input.into_owned()).decompressed_content_with_limit(remaining)
                 }
                 .map_err(malformed)?;
+                peak = peak.max(decoded.len());
                 if last {
                     out.extend_from_slice(&decoded);
                 }
@@ -79,9 +85,10 @@ pub(super) fn append(
             }
             _ => return Err(invalid("unsupported segmented content filter")),
         }
+        peak = peak.max(target.len() - start);
         input = Cow::Owned(intermediate);
     }
-    Ok(())
+    Ok(peak)
 }
 
 // Reconstruct each row over its own encoded bytes. No allocation depends
@@ -284,7 +291,7 @@ mod tests {
             let mut target = vec![42];
             let result = append(&pdf, &stream, &mut target, rows.len());
             if method == 4 {
-                result.unwrap();
+                assert_eq!(result.unwrap(), rows.len());
                 assert_eq!(target, [42, 255, 20, 30, 1, 25, 36, 0, 22, 33, 1, 27, 39]);
                 assert!(append(&pdf, &stream, &mut Vec::new(), rows.len() - 1).is_err());
             } else {

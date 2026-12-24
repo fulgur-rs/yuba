@@ -3,7 +3,7 @@
 use crate::{
     AnnotationParent, Page, name_tree,
     paint::Color,
-    writer::{Writer, invalid},
+    writer::{Writer, encodable_coordinate, invalid},
 };
 use pdf_writer::{
     Name, Rect, Ref, Str, TextStr,
@@ -251,7 +251,9 @@ impl<W: Write> Page<'_, W> {
 impl Destination {
     pub(crate) fn check(self) -> Result<()> {
         if let Destination::Position { x, y, zoom } = self
-            && (!x.is_finite() || !y.is_finite() || zoom.is_some_and(|v| !v.is_finite() || v <= 0.))
+            && (!encodable_coordinate(x)
+                || !encodable_coordinate(y)
+                || zoom.is_some_and(|v| !encodable_coordinate(v) || v <= 0.))
         {
             return Err(invalid("invalid destination coordinates"));
         }
@@ -285,12 +287,7 @@ impl<W: Write> crate::Document<W> {
 }
 
 fn validate_area(area: Rect) -> Result<()> {
-    if ![area.x1, area.y1, area.x2, area.y2]
-        .into_iter()
-        .all(f32::is_finite)
-        || area.x1 >= area.x2
-        || area.y1 >= area.y2
-    {
+    if !crate::writer::encodable_rect(area) || area.x1 >= area.x2 || area.y1 >= area.y2 {
         return Err(invalid("invalid link rectangle"));
     }
 
@@ -356,7 +353,10 @@ impl<'a> LinkArea<'a> {
     }
 
     fn bounds(self, version: (u8, u8)) -> Result<Rect> {
-        if self.border.is_some_and(|(w, _)| !w.is_finite() || w < 0.) {
+        if self
+            .border
+            .is_some_and(|(w, _)| !encodable_coordinate(w) || w < 0.)
+        {
             return Err(invalid("invalid link border width"));
         }
         let quads = match self.shape {
@@ -380,7 +380,7 @@ impl<'a> LinkArea<'a> {
                 let [bx, by] = quad[(i + 1) % 4].map(f64::from);
                 let [cx, cy] = quad[(i + 2) % 4].map(f64::from);
                 let cross = (bx - f64::from(x)) * (cy - by) - (by - f64::from(y)) * (cx - bx);
-                if !x.is_finite() || !y.is_finite() || cross <= 0. {
+                if !encodable_coordinate(x) || !encodable_coordinate(y) || cross <= 0. {
                     return Err(invalid("invalid link quadrilateral"));
                 }
                 area.x1 = area.x1.min(x);

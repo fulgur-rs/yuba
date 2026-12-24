@@ -259,7 +259,8 @@ impl<W: Write> Document<W> {
         let items = options.items;
         if label.trim().is_empty()
             || size <= 0.
-            || !(size * 1.25).is_finite()
+            || !crate::writer::encodable_coordinate(size)
+            || !crate::writer::encodable_coordinate(size * 1.25)
             || items.is_empty()
             || i32::try_from(items.len()).is_err()
         {

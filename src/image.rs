@@ -969,8 +969,11 @@ impl<W: Write> Document<W> {
         self.register_image_with_options(data, limits, ImageOptions::default())
     }
     /// Register an encoded image with an explicit profile for the decoded
-    /// channels. Supported JPEGs and static non-interlaced 8-bit or 16-bit RGB and
-    /// grayscale PNGs without transparency retain their compressed payloads.
+    /// channels. Supported JPEGs retain their compressed payloads. Static,
+    /// non-interlaced PNGs without transparency retain their compression for
+    /// RGB and grayscale at all supported depths, including packed grayscale.
+    /// Palette PNGs also retain their compressed indices when interpolation
+    /// is off. The decoded budget counts three bytes per indexed pixel.
     /// Adobe CMYK and YCCK JPEGs retain four channels with an embedded CMYK
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.

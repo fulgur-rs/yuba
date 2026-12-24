@@ -12,6 +12,11 @@ use std::{
 };
 use xmp_writer::{Namespace, RenditionClass, XmpWriter};
 
+pub(crate) fn xmp_dictionary(dict: &mut pdf_writer::Dict<'_>) {
+    dict.pair(Name(b"Type"), Name(b"Metadata"))
+        .pair(Name(b"Subtype"), Name(b"XML"));
+}
+
 /// A local date and time with a signed UTC offset in minutes.
 ///
 /// Accepts YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDThh:mm:ss optionally
@@ -252,14 +257,9 @@ impl<W: Write> Document<W> {
         metadata.validate_schemas(self.custom_xmp_limit)?;
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
-        let xmp = include_xmp
-            .then(|| metadata.xmp(self.version(), self.pages, self.properties.as_deref()));
-        let generate = include_xmp && metadata.instance_id.is_none() && self.writer.hashing();
-        let seed = generate.then(|| {
-            metadata
-                .xmp(self.version(), self.pages, self.properties.as_deref())
-                .finish(None)
-        });
+        let version = self.version();
+        let pages = self.pages;
+        let properties = self.properties.take();
         let root = self.catalog;
         let mut writer = self.prepare_catalog(|catalog| {
             if let Some(id) = packet {
@@ -270,18 +270,26 @@ impl<W: Write> Document<W> {
             }
             extra(catalog);
         })?;
-        if let (Some(id), Some(mut xml)) = (packet, xmp) {
-            // Include deferred fonts, structure and catalog in the ID.
-            if let Some(urn) = seed.and_then(|s| writer.content_id(s.as_bytes())) {
+        if let Some(id) = packet {
+            let build = || metadata.xmp(version, pages, properties.as_deref());
+            // Hash deferred objects and the catalog first. Drop the seed
+            // packet before allocating the final XML with its generated ID.
+            let urn = if metadata.instance_id.is_none() && writer.hashing() {
+                writer.content_id(build().finish(None).as_bytes())
+            } else {
+                None
+            };
+            let mut xml = build();
+            if let Some(urn) = urn {
                 xml.instance_id(&urn);
                 if metadata.document_id.is_none() {
                     xml.document_id(&urn);
                 }
             }
             let bytes = xml.finish(None);
-            let data = writer.stream_data(bytes.as_bytes())?;
-            writer.object(id, |c| {
-                data.filters(&mut c.metadata(id, data.bytes()), None);
+            writer.write_payload(id, bytes.as_bytes(), false, |dict, ascii| {
+                xmp_dictionary(dict);
+                crate::stream_data::filters(dict, ascii, None);
             })?;
         }
         writer.finish(root, info)

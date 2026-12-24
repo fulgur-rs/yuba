@@ -287,16 +287,25 @@ mod external {
                 doc.bookmark(i as i32, line, false, page_id, yuba::Destination::Fit)?;
                 doc.flush()?;
             }
+            // Exercise the large packet path for both PDF/A and combined PDF/A + UA.
+            let notes = matches!(archive, A2a | A4f).then(|| "観察メモ".repeat(8192));
             let meta = Metadata {
                 title: Some("観察記録"),
                 xmp_schemas: &[yuba::XmpSchema {
                     prefix: "obs",
                     uri: "https://example.org/observations/",
-                    properties: &[yuba::XmpProperty {
-                        name: "species",
-                        description: "Species name",
-                        value: "鶴 & Crane",
-                    }],
+                    properties: &[
+                        yuba::XmpProperty {
+                            name: "species",
+                            description: "Species name",
+                            value: "鶴 & Crane",
+                        },
+                        yuba::XmpProperty {
+                            name: "notes",
+                            description: "Field notes",
+                            value: notes.as_deref().unwrap_or("記録"),
+                        },
+                    ],
                 }],
                 created: Some(
                     match archive {
@@ -321,6 +330,9 @@ mod external {
             let (bytes, errors) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
             let xml = String::from_utf8_lossy(&bytes);
             assert!(xml.contains("<obs:species>鶴 &amp; Crane</obs:species>"));
+            if let Some(notes) = notes {
+                assert!(xml.contains(&notes));
+            }
             if targets.version()? != (2, 0) && errors.is_empty() {
                 assert!(xml.contains("<pdfaProperty:name>species</pdfaProperty:name>"));
             }

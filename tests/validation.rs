@@ -2082,13 +2082,25 @@ fn external_ua_widgets() {
     }
 }
 
+#[path = "common/inline.rs"]
+mod inline;
+
 #[derive(Clone, Copy, Debug)]
 enum Paint {
     Path,
     Text,
     Image,
     Inline,
+    AfterInline,
 }
+
+const PAINT_CASES: [Paint; 5] = [
+    Paint::Path,
+    Paint::Text,
+    Paint::Image,
+    Paint::Inline,
+    Paint::AfterInline,
+];
 
 fn ua_paint(
     verifier: impl Verifier,
@@ -2114,13 +2126,18 @@ fn ua_paint(
             .rect(0., 0., 90., 90.)
             .clip_nonzero()
             .end_path();
+        if matches!(paint, Paint::AfterInline) {
+            page.begin_artifact(ArtifactType::Layout)?;
+            inline::red_pixel(page.content(), inline::FILTERS[n - 1])?;
+            page.end_mark()?;
+        }
         let covered = marked || n == 1;
         if covered {
             page.begin_artifact(ArtifactType::Layout)?;
         }
         page.flush_content()?;
         match paint {
-            Paint::Path => {
+            Paint::Path | Paint::AfterInline => {
                 page.content().rect(8., 8., 10., 10.).stroke();
             }
             Paint::Text => page.draw_glyphs_with_actual_text(
@@ -2167,7 +2184,7 @@ fn ua_paint(
 #[test]
 fn ua_unmarked_paint_across_content_streams() -> io::Result<()> {
     let data = test_font::fixture(vec![]);
-    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
+    for paint in PAINT_CASES {
         for marked in [true, false] {
             let issues = ua_paint(Accept(io::sink()), paint, marked, data.clone(), 1)?;
             if marked {
@@ -2195,7 +2212,7 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
         .glyph_index('日')
         .unwrap()
         .0;
-    for paint in [Paint::Path, Paint::Text, Paint::Image, Paint::Inline] {
+    for paint in PAINT_CASES {
         for marked in [true, false] {
             let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
             let issues = ua_paint(v, paint, marked, data.clone(), gid)?;

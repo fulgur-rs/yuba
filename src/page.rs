@@ -120,7 +120,8 @@ impl PageSettings {
     /// strokes use conservative bounds. Supply extents for raw forms via
     /// [Page::draw_bounded_form]. Use the text API for text objects.
     /// Inline masks and device color images must fit in one content chunk
-    /// and use raw samples, ASCIIHex or ASCII85. Register other images.
+    /// and use raw samples or a single ASCIIHex, ASCII85, RunLength or
+    /// Flate filter without decode parameters. Register other images.
     /// Unbounded shading requires a clip.
     #[must_use]
     pub fn fit_media_to_content(mut self) -> Self {

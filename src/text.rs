@@ -2,7 +2,7 @@
 //! For paragraph layout, bidirectional itemization, fallback or sideways
 //! glyphs, position runs externally and use [Page::draw_glyphs].
 use crate::{Document, FontId, Glyph, GlyphPaint, GlyphStroke, Page, WritingMode, writer::invalid};
-pub use rustybuzz::{Direction, Feature, Language, Script};
+pub use harfrust::{Direction, Feature, Language, Script, Tag as FeatureTag};
 use std::{
     io::{Result, Write},
     sync::{Arc, Mutex},
@@ -206,7 +206,7 @@ struct Plan {
     direction: Direction,
     script: Option<Script>,
     language: Option<Language>,
-    compiled: rustybuzz::ShapePlan,
+    compiled: harfrust::ShapePlan,
 }
 
 impl Plans {
@@ -222,20 +222,9 @@ impl Plans {
         }
     }
 
-    fn get(
-        &self,
-        font: FontId,
-        face: &rustybuzz::Face<'_>,
-        buffer: &rustybuzz::UnicodeBuffer,
-        explicit: Option<Script>,
-    ) -> Arc<Plan> {
+    fn get(&self, font: FontId, face: &harfrust::Font, buffer: &harfrust::Buffer) -> Arc<Plan> {
         let direction = buffer.direction();
-        // The getter maps an absent script (e.g. digits) to UNKNOWN. Preserve
-        // the difference between that and an explicit UNKNOWN script.
-        let script = explicit.or_else(|| {
-            let guessed = buffer.script();
-            (guessed != rustybuzz::script::UNKNOWN).then_some(guessed)
-        });
+        let script = buffer.script();
         let language = buffer.language();
         {
             let mut slots = self.0.lock().unwrap();
@@ -244,7 +233,7 @@ impl Plans {
                     p.font == font
                         && p.direction == direction
                         && p.script == script
-                        && p.language == language
+                        && p.language.as_ref() == language
                 })
             }) {
                 slots.swap(0, i);
@@ -257,8 +246,8 @@ impl Plans {
             font,
             direction,
             script,
-            compiled: rustybuzz::ShapePlan::new(face, direction, script, language.as_ref(), &[]),
-            language,
+            compiled: harfrust::ShapePlan::new(face, direction, script, language, &[]),
+            language: language.cloned(),
         });
         let mut slots = self.0.lock().unwrap();
         slots[1] = slots[0].replace(plan.clone());
@@ -270,7 +259,7 @@ impl Plans {
 /// Cluster offsets refer to the original UTF-8 string.
 #[derive(Debug)]
 pub(crate) struct ShapedRun {
-    shaped: rustybuzz::GlyphBuffer,
+    shaped: harfrust::Buffer,
     scale: f64,
     reverse: bool,
     advance: [f64; 2],
@@ -287,28 +276,33 @@ impl ShapedRun {
         u32::try_from(text.len()).map_err(|_| invalid("text exceeds shaping cluster range"))?;
         let face = registered.shaping_face()?;
         let scale = f64::from(size) / f64::from(face.units_per_em());
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         if let Some(d) = options.direction {
             buffer.set_direction(d);
         }
-        if let Some(s) = options.script {
-            buffer.set_script(s);
-        }
-        if let Some(l) = options.language {
-            buffer.set_language(l);
-        }
+        buffer.set_script(options.script);
+        buffer.set_language(options.language);
         buffer.guess_segment_properties();
         let reverse = matches!(
             buffer.direction(),
             Direction::RightToLeft | Direction::BottomToTop
         );
-        let shaped = if options.features.is_empty() {
-            let plan = plans.get(registered.id, face, &buffer, options.script);
-            rustybuzz::shape_with_plan(face, &plan.compiled, buffer)
-        } else {
-            rustybuzz::shape(face, options.features, buffer)
-        };
+        let plan = options
+            .features
+            .is_empty()
+            .then(|| plans.get(registered.id, face, &buffer));
+        let settings = harfrust::ShapeOptions::default()
+            .features(options.features)
+            .plan(plan.as_ref().map(|p| &p.compiled));
+        harfrust::shape(&harfrust::ShaperFont::new(face), &mut buffer, settings)
+            .map_err(|_| invalid("cannot shape text run"))?;
+        // HarfRust reports exhausted shaping budgets separately from API
+        // errors. Never turn a partial run into a successful PDF operation.
+        if !buffer.allocation_successful() {
+            return Err(invalid("text shaping buffer exhausted"));
+        }
+        let shaped = buffer;
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
         let mut advance = [0.; 2];
@@ -448,7 +442,7 @@ mod tests {
         doc.shape_text(shared, 10., "A", options.clone())?;
         let localized = latest(&doc);
         assert!(!latin.ptr_eq(&localized));
-        options.script = Some(rustybuzz::script::HAN);
+        options.script = Some(Script::HAN);
         doc.shape_text(shared, 10., "A", options.clone())?;
         let han = latest(&doc);
         assert!(!localized.ptr_eq(&han));

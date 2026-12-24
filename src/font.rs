@@ -1142,12 +1142,17 @@ impl<W: Write> Page<'_, W> {
                         }
                         _ => 0.,
                     };
-                    fit.glyph(Rect::new(
-                        g.x + l * scale - pad,
-                        g.y + b * scale - pad,
-                        g.x + r * scale + pad,
-                        g.y + t * scale + pad,
-                    ))
+                    let origin = if vertical { 0.5 * size } else { 0. };
+                    fit.glyph(
+                        Rect::new(
+                            g.x + l * scale - pad,
+                            g.y + b * scale - pad,
+                            g.x + r * scale + pad,
+                            g.y + t * scale + pad,
+                        ),
+                        l * scale - origin,
+                        r * scale - origin,
+                    )
                     .inspect_err(|_| self.doc.writer.invalidate())?;
                 }
             }

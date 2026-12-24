@@ -270,3 +270,21 @@ fn colored_border_and_borderless_link_pixels() -> Result<(), Box<dyn std::error:
         1,
     )
 }
+
+#[test]
+fn legacy_link_colors_are_rgb() -> std::io::Result<()> {
+    use yuba::{LinkArea, paint::Color};
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+    let mut page = doc.start_page(100., 100.)?;
+    let area = LinkArea::from(PageBox::new(1., 1., 20., 20.));
+    let link = |color| area.with_border(1., color);
+    let target = || LinkTarget::Uri("https://example.org/");
+    assert!(
+        page.link(link(Color::Cmyk(0, 0, 0, 0)), target(), None, None)
+            .is_err()
+    );
+    page.link(link(Color::Gray(102)), target(), None, None)?;
+    page.finish()?;
+    assert!(String::from_utf8_lossy(&doc.finish()?).contains("/C [0.4 0.4 0.4]"));
+    Ok(())
+}

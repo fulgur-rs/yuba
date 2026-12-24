@@ -62,6 +62,7 @@ pub(crate) struct Writer<W> {
     count: usize,
     failed: bool,
     content_hash: Option<Box<blake3::Hasher>>,
+    encoder: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
 }
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
@@ -83,8 +84,23 @@ impl<W: Write> Writer<W> {
             count: 0,
             failed: false,
             content_hash: None,
+            encoder: None,
         })
     }
+    // Reset the dictionary for every PDF stream. Keep only the compressor
+    // workspace, never a completed stream or its output allocation.
+    pub(crate) fn compress_small(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let encoder = self.encoder.get_or_insert_with(|| {
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast())
+        });
+        encoder.write_all(input)?;
+        encoder.reset(Vec::new())
+    }
+
+    pub(crate) fn release_encoder(&mut self) {
+        self.encoder = None;
+    }
+
     // Inspect operators before compression discards their typed limits.
     pub fn finish_content(&mut self, content: pdf_writer::Content) -> Result<Vec<u8>> {
         let buf = content.finish();
@@ -115,6 +131,9 @@ impl<W: Write> Writer<W> {
         self.object(id, write)?;
         self.offsets[id.get() as usize] |= PAGE;
         Ok(())
+    }
+    pub(crate) fn is_reserved(&self, id: Ref) -> bool {
+        self.offsets.get(id.get() as usize) == Some(&0)
     }
     pub fn is_page(&self, id: Ref) -> bool {
         self.offsets
@@ -168,10 +187,26 @@ impl<W: Write> Writer<W> {
         dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
         body: impl FnOnce(&mut dyn Write) -> Result<T>,
     ) -> Result<(Ref, T)> {
-        self.drain()?;
         let id = self.reserve()?;
-        let length = self.reserve()?;
+        self.stream_at(id, dict, body).map(|result| (id, result))
+    }
+
+    /// Write a stream at a previously reserved object number.
+    pub(crate) fn stream_at<T>(
+        &mut self,
+        id: Ref,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
+        body: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<T> {
+        self.drain()?;
         self.failed = true;
+        let slot = self
+            .offsets
+            .get_mut(id.get() as usize)
+            .filter(|v| **v == 0)
+            .ok_or_else(|| invalid("invalid or duplicate stream object"))?;
+        *slot = self.pos;
+        let length = self.reserve()?;
         let mut header = Chunk::new();
         {
             let mut d = header.indirect(id).dict();
@@ -185,7 +220,6 @@ impl<W: Write> Writer<W> {
             .as_bytes()
             .strip_suffix(b"\nendobj\n\n")
             .ok_or_else(|| invalid("unexpected stream dictionary framing"))?;
-        self.offsets[id.get() as usize] = self.pos;
         let mut out = StreamOutput {
             writer: self,
             limit: MAX_OFFSET,
@@ -200,7 +234,7 @@ impl<W: Write> Writer<W> {
         out.write_all(b"\nendstream\nendobj\n\n")?;
         self.failed = false;
         self.object(length, |c| c.indirect(length).primitive(len))?;
-        Ok((id, result))
+        Ok(result)
     }
 
     pub fn enable_content_ids(&mut self) -> Result<()> {
@@ -424,4 +458,47 @@ fn index_failure_never_retries_buffered_bytes_on_drop() {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(out.accepted.len(), 5, "index entries: {count}");
     }
+}
+
+#[test]
+fn reserved_stream_rejects_duplicate_and_unknown_references() -> Result<()> {
+    for duplicate in [false, true] {
+        let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+        let id = if duplicate {
+            w.stream(|_| {}, |_| Ok(()))?.0
+        } else {
+            Ref::new(w.offsets.len() as i32)
+        };
+        assert!(w.stream_at(id, |_| panic!(), |_| Ok(())).is_err());
+        assert!(w.drain().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn compression_scratch_is_lazy_and_streams_are_independent() -> Result<()> {
+    use std::io::Read;
+    let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+    assert!(w.encoder.is_none());
+    let mut noise = vec![0; BATCH_BYTES - 1];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    for data in [
+        b"first".as_slice(),
+        &[42u8; BATCH_BYTES - 1],
+        b"",
+        &noise,
+        b"last",
+    ] {
+        let compressed = w.compress_small(data)?;
+        let mut fresh = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        fresh.write_all(data)?;
+        assert_eq!(compressed, fresh.finish()?);
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed.as_slice()).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, data);
+        assert_eq!(w.encoder.as_ref().unwrap().get_ref().capacity(), 0);
+    }
+    w.release_encoder();
+    assert!(w.encoder.is_none());
+    Ok(())
 }

@@ -30,7 +30,11 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `Page::finish` writes the page content to the output. Call `Document::flush` to flush the underlying writer and `Document::finish` to complete the PDF. Discard the output if a write fails. Yuba does not produce linearized PDFs for viewing before the download finishes.
 
+Call `doc.compress_fonts(true)` to compress embedded outline font subsets and ToUnicode maps as they are written. This setting defaults to off and takes effect when the font is finalized. Use `doc.compress_content(true)` separately for page content.
+
 ## Large pages and resource usage
+
+When a page content stream, form or tiling pattern reaches 64 KiB, Yuba writes its payload through the compression and ASCII85 filters directly to the output as needed. It writes the final length as a separate PDF object. The current drawing commands still occupy memory until you flush or finish them.
 
 For text-heavy pages, `page.stream_text()` streams chunks as the glyph count exceeds 1,024. `draw_glyphs_iter` accepts positioned glyphs directly from an iterator. Text objects stay open across chunk boundaries. For shapes, call `page.flush_content()?` between drawing commands to continue on the same page. Neither chunking method works inside Form XObjects.
 

@@ -118,7 +118,6 @@ impl<W: Write> Document<W> {
                 run = Some(crate::text::ShapedRun::new(
                     face,
                     size,
-                    [0., 0.],
                     value,
                     Default::default(),
                 )?);
@@ -168,7 +167,7 @@ impl<W: Write> Page<'_, W> {
                     *form
                         .drawing
                         .fonts
-                        .get(&id)
+                        .get(&(id, false))
                         .ok_or_else(|| invalid("field requires an outline font"))?
                 }
             };

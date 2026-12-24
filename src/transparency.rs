@@ -13,6 +13,7 @@ pub struct Group {
     pub(crate) id: Ref,
     pub(crate) tagged: bool,
     isolated: bool,
+    bounds: pdf_writer::Rect,
 }
 
 /// Isolated groups start with a transparent RGB backdrop. Nonisolated
@@ -70,6 +71,7 @@ impl<W: Write> Page<'_, W> {
             owner: self.doc.owner.clone(),
             id,
             isolated: options.isolated,
+            bounds: self.drawing.media(),
         };
         self.emit(crate::page::Target::Form(id, Some(options)), |_| {})?;
         Ok(group)
@@ -90,7 +92,7 @@ impl<W: Write> Page<'_, W> {
                 return Err(invalid("tagged group must be drawn once in its parent"));
             }
         }
-        self.draw_form(&format!("G{}", id.get()), id)?;
+        self.draw_bounded_form(&format!("G{}", id.get()), id, group.bounds)?;
         if group.tagged {
             self.drawing.marks.pending_groups.remove(&id);
             self.drawing.marks.tagged_child = true;

@@ -10,11 +10,21 @@ Call `Document::register_font` with an `Arc` containing the original OpenType fo
 
 With the default `text` feature, call `page.draw_text(font, 18., [40., 530.], "日本語")?` with a pen position in PDF coordinates. The return value gives the final position. `draw_text_with` accepts direction, language, script and OpenType features. `Direction::TopToBottom` uses vertical substitutions and advances, keeping Latin letters upright. Use one font, direction and script per call. Handle line breaking, bidirectional runs and font fallback in your application. Missing glyphs return an error.
 
+For a repeating heading, shape it once with `let run = doc.shape_text(font, 18., "日本語", Default::default())?;`. Use `run.advance()` for the pen displacement in points and `run.draw(&mut page, [40., 530.], yuba::GlyphPaint::Fill)?` on each page. `page.shape_text` also works while a page is open. The run borrows the string and owns its glyph positions. Drop it when you no longer need it. It keeps no font bytes alive, and drawing requires the original document and an active font handle. Use `doc.font_units_per_em(font)` for the face's design scale.
+
+`run.draw_outlines(&mut page, origin)?` paints a copy with no extractable text. For a stroked outline followed by a selectable fill, use `run.stroke_outlines(&mut page, origin, &stroke, false)?` before `run.draw`. Pass `true` for a stroke-only copy to paint color glyphs.
+
 Pass shaped glyphs to `draw_glyphs` or `draw_glyphs_iter`. For consecutive glyphs with the same key, `draw_clustered_glyphs` assigns the first extraction string once. Use `draw_glyphs_with_actual_text` to provide text for a whole range. When a line spans pages, use `draw_glyph_outlines` on all but the page responsible for extraction to avoid duplicates. These APIs work with `default-features = false`.
 
-Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Position adjustments and `ActualText` boundaries split batches. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
+PDF 1.4 (including PDF/A-1) uses `ToUnicode` for replacement text. When the same glyph needs a different mapping, Yuba shares its embedded program across font dictionaries. Each glyph in a cluster or replacement run needs at least one Unicode scalar, with variation selectors kept alongside the preceding scalar. For shorter replacements, select PDF 1.5 or later to use marked-content `ActualText`.
+
+Yuba batches horizontal glyphs from static outline fonts when they share a baseline and follow the font advances. Yuba uses `TJ` to adjust spacing within a batch. Changes of baseline and `ActualText` boundaries start a new batch. If low-level commands change character spacing (`Tc`) or horizontal scale (`Tz`), use `page.batch_glyphs(false)` for absolute positioning per glyph. Call `page.batch_glyphs(true)` after restoring defaults.
 
 `stroke_clustered_glyphs` strokes extractable text. Pass `true` as the last argument to fill with the current color before stroking. To stroke first, call `stroke_glyph_outlines` followed by `draw_clustered_glyphs`. Only the fill contributes text for extraction.
+
+Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs share the same subset and Unicode mapping. For already positioned vertical columns, use `Page::draw_vertical_clustered_glyphs` with absolute outline origins. Yuba separates the first glyph from the rest of each vertical batch so PDFium keeps aligned columns in source order. The remaining glyphs share a string, with positioning adjustments where needed. Viewer selection and whitespace handling vary. In particular, Chromium can still choose the selection endpoint by the horizontal position within the last glyph.
+
+Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts use Type 3 encoding for filled and invisible text.
 
 Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
 
@@ -73,7 +83,7 @@ Use `doc.set_glyph_image_limits(limits)` to set `ImageLimits` for subsequent CBD
 
 For fonts with both outlines and CBDT, Yuba looks for a PNG per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, then CBDT.
 
-Outline-free CBDT fonts such as Noto Color Emoji support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Bitmap strokes and invisible text are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
+Outline-free CBDT fonts such as Noto Color Emoji support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Invisible text shares the Unicode map and uses width-only glyph programs. Images are decoded only on visible use. Bitmap strokes are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
 
 ## SVG glyphs
 

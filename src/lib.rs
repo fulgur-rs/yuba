@@ -5,7 +5,7 @@ mod name_tree;
 mod navigation;
 mod outline;
 pub use attachment::{AssociationKind, Attachment};
-pub use navigation::{Destination, LinkTarget};
+pub use navigation::{Destination, DestinationId, LinkArea, LinkTarget};
 mod color;
 pub use color::{IccProfileId, OutputIntentSubtype, SGRAY, SRGB};
 mod font;
@@ -15,21 +15,25 @@ mod gradient;
 mod image;
 #[cfg(feature = "pdf")]
 pub mod import;
+mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{
-    ImageId, ImageOptions, JpegMetadata, PixelFormat, gif_icc_bytes, image_orientation,
-    jpeg_metadata,
+    ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, SampleDepth, gif_icc_bytes,
+    image_orientation, jpeg_metadata,
 };
 mod labels;
+pub mod layout;
 mod number_tree;
 mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
+pub use tagging::Span;
 pub use tagging::{
     AnnotationParent, AnnotationSlot, AnnotationTag, ArtifactSubtype, ArtifactType, ContentId,
-    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, TableHeaderScope,
-    TableHeaders, Tag, TagId,
+    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, StructureId,
+    TableHeaderScope, TableHeaders, Tag, TagId, TagLayoutId,
 };
+pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;
 pub use forms::{
     Checkbox, ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, FieldFont,
@@ -42,7 +46,8 @@ mod pattern;
 pub use pattern::Pattern;
 mod transparency;
 pub use font::{
-    ColrLimits, FontData, FontId, Glyph, GlyphStroke, check_colr_v1, check_colr_v1_with_foreground,
+    ColrLimits, FontData, FontId, Glyph, GlyphPaint, GlyphStroke, WritingMode, check_colr_v1,
+    check_colr_v1_with_foreground,
 };
 pub use pdf_writer::types::{BlendMode, MaskType, RenderingIntent};
 pub use transparency::{Group, GroupOptions, Transparency};
@@ -182,7 +187,14 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
-    /// Note references retained for the structure ID tree.
+    /// Heap capacity of child lists held by open tags. Excludes inline
+    /// children, element attributes and the reverse ParentTree index.
+    pub open_tag_child_bytes: usize,
+    /// Explicit structure identifiers, excluding table header associations.
+    pub structure_ids: usize,
+    /// Serialized key bytes of explicit structure identifiers, excluding map overhead.
+    pub structure_id_bytes: usize,
+    /// Automatically generated note references retained for the structure ID tree.
     pub note_ids: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
@@ -193,7 +205,7 @@ pub struct DocumentStats {
     /// Completed pages awaiting logical ownership of one or more marked sequences.
     pub pending_tag_pages: usize,
     /// Heap capacity in bytes of partially assigned MCID parent arrays for
-    /// completed pages and forms. Excludes lookup tables and open elements.
+    /// completed pages and forms. Excludes inline ranges, lookup tables and open elements.
     pub pending_tag_parent_bytes: usize,
 }
 
@@ -217,6 +229,7 @@ pub struct Document<W: Write> {
     open: bool,
     pages: u32,
     compress: bool,
+    compress_fonts: bool,
     archival: bool,
     source: Option<validation::SourceId>,
     transparency_checks: validation::TransparencyChecks,
@@ -284,6 +297,7 @@ impl<W: Write> Document<W> {
             open: false,
             pages: 0,
             compress: false,
+            compress_fonts: false,
             archival: false,
             source: None,
             transparency_checks: Default::default(),
@@ -325,9 +339,21 @@ impl<W: Write> Document<W> {
         self.open = true;
         Ok(Page::new(self, settings))
     }
-    /// Compress newly generated page contents.
+    /// Compress newly generated page contents. Disabling compression
+    /// releases the reusable compressor for small content streams.
     pub fn compress_content(&mut self, enabled: bool) {
         self.compress = enabled;
+        if !enabled {
+            self.writer.release_encoder();
+        }
+    }
+    /// Compress embedded outline font programs and their ToUnicode maps.
+    ///
+    /// Disabled by default. The current setting applies when fonts are
+    /// embedded by [Self::finish_fonts], [Self::finish_fonts_from] or document
+    /// finalization, independently of [Self::compress_content].
+    pub fn compress_fonts(&mut self, enabled: bool) {
+        self.compress_fonts = enabled;
     }
     /// Allocate a forward reference. Every reservation must be written exactly once.
     pub fn reserve(&mut self) -> Result<Ref> {
@@ -357,6 +383,8 @@ impl<W: Write> Document<W> {
             .map(tagging::Structure::header_stats)
             .unwrap_or_default();
         DocumentStats {
+            structure_ids: self.tags.as_ref().map_or(0, |tree| tree.identifier_count()),
+            structure_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.identifier_bytes),
             table_header_ids,
             note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,
@@ -385,6 +413,7 @@ impl<W: Write> Document<W> {
                 .tags
                 .as_deref()
                 .map_or(0, tagging::Structure::pending_count),
+            open_tag_child_bytes: self.tags.as_ref().map_or(0, |tree| tree.child_bytes),
             open_tags: self
                 .tags
                 .as_deref()
@@ -417,7 +446,7 @@ impl<W: Write> Document<W> {
         }
         drop(self.font_index.take());
         for font in self.fonts {
-            font.embed(&mut self.writer)?;
+            font.embed(&mut self.writer, self.compress_fonts)?;
         }
         let structure = self
             .tags

@@ -6,9 +6,39 @@
 
 Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add children in reading order with `doc.tag(Some(&parent), tag)`. Wrap each continuous run in `page.begin_tag(&id)?` and `page.end_mark()?`. Reuse the ID on each page of a multi-page paragraph. Wrap page numbers and decorations in `begin_artifact` and `end_mark`.
 
+Use `begin_artifact_with(Artifact { ... })` for a bounding box, a subtype or page edge attachments. PDF 1.7 backgrounds require explicit bounds in PDF page coordinates. Edge attachments require a full-page background. PDF 2.0 also supports inline line numbers and redactions. A redaction artifact only labels the drawing. Remove sensitive content before generating the PDF. See [the tagged example](../examples/tagged.rs) for a footer that stays outside the reading order.
+
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.
 
-Use `Tag::new(Role::Note)` for footnotes and endnotes. Each note receives a unique document ID in the same `IDTree` as table headers. The index retains one object reference per note after closing its tag. Check the count with `doc.stats().note_ids`.
+Use `Document::set_tag_layout` or `Page::set_tag_layout` once per open tag to describe reflow, text orientation, decoration, ruby annotations or table geometry. For example, a paragraph with vertical Japanese text can carry the following reading direction.
+
+```rust
+use yuba::{Document, Role, Tag, layout::{Layout, WritingMode}};
+
+fn vertical_paragraph(
+    doc: &mut Document<impl std::io::Write>,
+    parent: &yuba::TagId,
+) -> std::io::Result<yuba::TagId> {
+    let paragraph = doc.tag(Some(parent), Tag::new(Role::P))?;
+    doc.set_tag_layout(&paragraph, &Layout {
+        writing_mode: Some(WritingMode::TtbRtl),
+        ..Default::default()
+    })?;
+    Ok(paragraph)
+}
+```
+
+These attributes describe the logical content. Set the writing mode for drawing separately. Yuba serializes the layout dictionary at the time of the call and keeps one reference until the tag closes. Pass the returned handle to `doc.reuse_tag_layout(&another_tag, &layout_id)?` to share it across elements and pages, even after closing the first tag. A layout can coexist with table, list or print field attributes. Use PDF 1.5 or later for decoration and ruby, 1.6 for columns and 2.0 for text position.
+
+For a short language change or abbreviation inside a paragraph, call `page.begin_span(&paragraph, Span { language: Some("en"), expanded: Some("Portable Document Format"), ..Default::default() })?`, draw “PDF”, then call `page.end_mark()?`. Use `begin_deferred_span` when the parent is still unknown. The span borrows its strings only until the call returns. It uses one MCID and shares the paragraph’s structure element.
+
+A span supports `language` from PDF 1.4 and `alt`, `expanded` and `actual_text` from PDF 1.5. A span’s `actual_text` replaces all enclosed glyph runs once, even across content stream boundaries. Prefer `expanded` for abbreviations when copied text should preserve the short form.
+
+Use `tag.identifier = Some(yuba::StructureId::new(b"chapter-2"));` to give an element a persistent ID. Input bytes must be unique across explicit identifiers in the document, including closed elements. `StructureId::as_bytes()` returns the serialized key with a prefix that separates it from table header IDs and automatic note IDs. The index retains one shared key per identifier. Check `doc.stats().structure_ids` and `structure_id_bytes` for the count and total serialized key length.
+
+Use `Tag::new(Role::Note)` for footnotes and endnotes. A note without an explicit identifier gets an automatic ID. The index retains one object reference per automatic ID. Check the count with `doc.stats().note_ids`.
+
+For an abbreviation such as PDF, set `tag.expanded = Some("Portable Document Format".into());` on its span in PDF 1.5 or later. This provides the full term to assistive technology while preserving the visible abbreviation for extraction.
 
 ### Table headers
 
@@ -16,9 +46,9 @@ In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { 
 
 ### Reading order and memory
 
-`page.tag` adds children during drawing. Children and content follow insertion order. `close_tag` writes attributes and child references and releases memory. Open parents retain child references. `doc.stats().open_tags` counts unfinished elements. Yuba writes ParentTree chunks as pages and annotations become final.
+`page.tag` adds children during drawing. Children and content follow insertion order. `close_tag` writes attributes and child references and releases memory. Open parents store a single child inline. Lists of structure elements retain one object number per child until the parent closes. When marked content or annotations follow a list of elements, only subsequent entries use the larger mixed representation. `doc.stats().open_tags` counts unfinished elements. `open_tag_child_bytes` reports the allocated capacity of their child lists. Yuba writes ParentTree chunks as pages and annotations become final.
 
-If reading order is unknown, create the root, obtain a content ID with `page.begin_deferred_tag()?` and close the run with `page.end_mark()?`. After finishing the page, call `doc.attach_tag(&parent, &id)?` in logical order. Until the first assignment per page or form, Yuba stores only a count. It then allocates a parent reference array and writes and frees it after the last assignment. `doc.stats().pending_tag_pages` counts unresolved pages. `pending_tag_parent_bytes` tracks allocated parent array bytes for completed pages and forms. Missing assignments fail document finalization.
+If reading order is unknown, create the root, obtain a content ID with `page.begin_deferred_tag()?` and close the run with `page.end_mark()?`. After finishing the page, call `doc.attach_tag(&parent, &id)?` in logical order. For each page or form, Yuba keeps a count of unassigned marks and can store a single contiguous range of marks with the same parent inline. A gap between assigned marks or a second parent requires a reference array. Yuba writes the reverse index and releases its storage as soon as all marks have parents. `doc.stats().pending_tag_pages` counts unresolved pages. `pending_tag_parent_bytes` tracks allocated parent array bytes for completed pages and forms. Missing assignments fail document finalization.
 
 Tags inside transparency groups use group-local MCIDs and reference both page and form. Place tagged groups exactly once in their immediate parent. Use untagged groups for soft masks or repeated drawing.
 
@@ -56,7 +86,7 @@ Yuba's diagnostics follow the verifier's diagnostics.
 
 - Profiles requiring tags must have a structure tree.
 - For PDF/UA-1, Yuba checks the XMP title, the document language needed for default XMP text and the display document title setting. For figures and formulas lacking both `Alt` and `ActualText`, Yuba reports the first object number per type. Empty `Alt` does not qualify.
-- For PDF/UA-1, text, painted paths, shading and registered images outside both an MCID tag and an `Artifact` trigger `yuba.unmarked-content` on the first affected page. Tags persist across `flush_content`. `ActualText` alone does not associate content with the structure tree. Use the external verifier for content from inline images onward and for directly supplied streams.
+- For PDF/UA-1, text, painted paths, shading, registered images and inline images outside both an MCID tag and an `Artifact` trigger `yuba.unmarked-content` on the first affected page. Tags persist across `flush_content`. `ActualText` alone does not associate content with the structure tree. After an inline image whose boundary cannot be determined, Yuba leaves the rest of that page or form to the external verifier. The verifier also checks directly supplied streams.
 - Yuba checks generated Form XObjects and transparency groups in their placement context, including tags and `Artifact` marks. Nesting artifacts inside tags or tagged drawing inside artifacts triggers `yuba.nested-artifact`. The diagnostic identifies the first offending placement page even for deferred forms. The external verifier checks imported form contents.
 - For PDF/UA-1, document and element languages must follow RFC 3066 syntax. `ja-JP` is valid and `ja_JP` fails. Yuba reports the first element violation. It does not check language registration or correspondence with content.
 - For PDF/UA-1, associate each visible field or button placement with a separate `Form` tag, even across pages. Yuba checks parent tags. Without a `PrintField` type, a `Form` must have exactly one object reference as its child. The external verifier checks annotation types created by low-level callbacks.

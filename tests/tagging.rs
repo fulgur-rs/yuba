@@ -227,6 +227,14 @@ fn table_and_list_attributes() {
     assert!(doc.tag(Some(&root), list.clone()).is_err());
     list.numbering = Some(ListNumbering::Decimal);
     let l = doc.tag(Some(&root), list).unwrap();
+    doc.set_tag_layout(
+        &l,
+        &yuba::layout::Layout {
+            start_indent: Some(8.),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let item = doc.tag(Some(&l), Tag::new(Role::LI)).unwrap();
     let label = doc.tag(Some(&item), Tag::new(Role::Lbl)).unwrap();
     let body = doc.tag(Some(&item), Tag::new(Role::LBody)).unwrap();
@@ -254,6 +262,7 @@ fn table_and_list_attributes() {
     for key in [
         "/O /List",
         "/ListNumbering /Decimal",
+        "/StartIndent 8",
         "/O /Table",
         "/Scope /Column",
         "/ColSpan 2",
@@ -274,7 +283,7 @@ fn conflicting_custom_role_and_artifact_versions() {
         assert!(doc.tag(Some(&root), custom).is_err());
         let mut page = doc.start_page(40., 40.).unwrap();
         for (kind, min) in [
-            (ArtifactType::Background, (1, 7)),
+            (ArtifactType::Background, (2, 0)),
             (ArtifactType::Inline, (2, 0)),
         ] {
             let result = page.begin_artifact(kind);
@@ -309,10 +318,11 @@ fn deferred_marks_preserve_reading_order_and_release_page_indices()
         spans.push((start, end));
     }
     assert_eq!(doc.stats().pending_tag_pages, 34);
-    assert!(doc.stats().pending_tag_parent_bytes > 0);
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
     let p = doc.tag(Some(&root), Tag::new(Role::P))?;
     for (i, (start, end)) in spans.into_iter().rev().enumerate() {
         doc.attach_tag(&p, &start)?;
+        assert!(doc.stats().pending_tag_parent_bytes > 0);
         assert!(doc.attach_tag(&p, &start).is_err());
         assert_eq!(doc.stats().pending_tag_pages, 34 - i);
         doc.attach_tag(&p, &end)?;
@@ -633,7 +643,7 @@ fn pagination_subtypes_are_versioned_and_balanced() -> std::io::Result<()> {
 }
 
 #[test]
-fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::io::Result<()> {
+fn deferred_pages_allocate_parent_arrays_only_for_disjoint_assignments() -> std::io::Result<()> {
     let mut doc = Document::new(std::io::sink())?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let mut pages = Vec::new();
@@ -653,6 +663,10 @@ fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::
     for mut marks in pages {
         let last = marks.pop().unwrap();
         doc.attach_tag(&paragraph, &last)?;
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+        assert!(doc.attach_tag(&paragraph, &last).is_err());
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+        doc.attach_tag(&paragraph, &marks.remove(0))?;
         let allocated = doc.stats().pending_tag_parent_bytes;
         assert!(allocated >= 20 * size_of::<Option<pdf_writer::Ref>>());
         assert!(doc.attach_tag(&paragraph, &last).is_err());
@@ -802,6 +816,7 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
     let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+    let mut shared = None;
     for is_header in [true, false] {
         let row = doc.tag(Some(&table), Tag::new(Role::TR))?;
         let mut page = doc.start_page(450., 100.)?;
@@ -813,6 +828,18 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
                 linked_cell(Role::TD, None, &[&key])
             };
             let id = page.tag(&row, cell)?;
+            if let Some(layout) = &shared {
+                page.reuse_tag_layout(&id, layout)?;
+            } else {
+                shared = Some(page.set_tag_layout(
+                    &id,
+                    &yuba::layout::Layout {
+                        inline_align: Some(yuba::layout::InlineAlign::Center),
+                        table_padding: Some(yuba::layout::Sides::uniform(1.)),
+                        ..Default::default()
+                    },
+                )?);
+            }
             page.begin_tag(&id)?;
             page.content()
                 .rect(10. + index as f32 * 10., 30., 5., 5.)
@@ -971,10 +998,14 @@ fn annotation_tag_can_follow_multiple_pages_and_marked_content()
     }
     let parent = doc.tag(Some(&root), Tag::new(Role::P))?;
     let link = doc.tag_annotations(&parent, Tag::new(Role::Link), reserved)?;
+    let objects = doc.stats().open_tag_child_bytes;
+    assert!(objects > 0);
     for mark in marks {
         doc.attach_tag(&link, &mark)?;
     }
+    assert!(doc.stats().open_tag_child_bytes > objects);
     doc.close_tag(&link)?;
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
     let bytes = doc.finish()?;
     let mut pdf = flpdf::Pdf::open_with_options(
         std::io::Cursor::new(bytes),
@@ -1125,6 +1156,13 @@ fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::
             checked: (i < 2).then_some(FieldState::Unchecked),
         });
         let id = page.tag(&root, tag)?;
+        page.set_tag_layout(
+            &id,
+            &yuba::layout::Layout {
+                placement: Some(yuba::layout::Placement::Inline),
+                ..Default::default()
+            },
+        )?;
         page.begin_tag(&id)?;
         page.content()
             .rect(10., 10. + i as f32 * 20., 8., 8.)
@@ -1142,5 +1180,271 @@ fn print_fields_pass_ua_without_widget_annotations() -> Result<(), Box<dyn std::
     };
     let (_, issues) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
     assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}
+
+#[test]
+fn artifact_properties_respect_versions_and_keep_marks_balanced() -> std::io::Result<()> {
+    use yuba::{Artifact, ArtifactAttachment as Edge, ArtifactSubtype as Sub};
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let mut page = doc.start_page(100., 80.)?;
+        let bounds = Rect::new(-2., 65., 98., 80.);
+        for bad in [
+            Rect::new(0., 0., f32::NAN, 1.),
+            Rect::new(0., 0., 0., 1.),
+            Rect::new(0., 1., 1., 0.),
+        ] {
+            assert!(
+                page.begin_artifact_with(Artifact {
+                    bounds: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+        for invalid in [
+            Artifact {
+                kind: Some(ArtifactType::Layout),
+                attached: &[Edge::Top],
+                ..Default::default()
+            },
+            Artifact {
+                kind: Some(ArtifactType::Pagination),
+                attached: &[Edge::Top, Edge::Top],
+                ..Default::default()
+            },
+            Artifact {
+                kind: Some(ArtifactType::Inline),
+                subtype: Some(Sub::Header),
+                ..Default::default()
+            },
+            Artifact {
+                subtype: Some(Sub::Footer),
+                ..Default::default()
+            },
+        ] {
+            assert!(page.begin_artifact_with(invalid).is_err());
+        }
+        page.begin_artifact_with(Artifact::default())?;
+        page.end_mark()?;
+        page.begin_artifact_with(Artifact {
+            kind: Some(ArtifactType::Pagination),
+            subtype: (version >= (1, 7)).then_some(Sub::Header),
+            bounds: Some(bounds),
+            attached: &[Edge::Top, Edge::Left],
+        })?;
+        page.content().rect(0., 66., 10., 8.).fill_nonzero();
+        page.flush_content()?;
+        assert!(page.begin_artifact(ArtifactType::Layout).is_err());
+        page.end_mark()?;
+        let background = page.begin_artifact_with(Artifact {
+            kind: Some(ArtifactType::Background),
+            bounds: Some(Rect::new(0., 0., 100., 80.)),
+            attached: &[Edge::Bottom, Edge::Right],
+            ..Default::default()
+        });
+        assert_eq!(background.is_ok(), version >= (1, 7));
+        if background.is_ok() {
+            page.end_mark()?;
+        }
+        for subtype in [Sub::LineNumber, Sub::Redaction] {
+            let inline = page.begin_artifact_with(Artifact {
+                kind: Some(ArtifactType::Inline),
+                subtype: Some(subtype),
+                ..Default::default()
+            });
+            assert_eq!(inline.is_ok(), version == (2, 0));
+            if inline.is_ok() {
+                page.end_mark()?;
+            }
+        }
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("/Artifact BMC"));
+        assert!(s.contains("/BBox [-2 65 98 80]"));
+        assert!(s.contains("/Attached [/Top /Left]"));
+        assert_eq!(s.contains("/Attached [/Bottom /Right]"), version >= (1, 7));
+        assert_eq!(s.contains("/Subtype /Header"), version >= (1, 7));
+        assert_eq!(s.contains("/Subtype /LineNum"), version == (2, 0));
+        assert_eq!(s.contains("/Subtype /Redaction"), version == (2, 0));
+        assert!(!s.contains("/MCID") && !s.contains("/StructParents"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn ua_artifacts_surround_tagged_content() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Artifact, ArtifactAttachment as Edge, ArtifactSubtype, validation::*};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_artifact_with(Artifact {
+        kind: Some(ArtifactType::Background),
+        bounds: Some(Rect::new(0., 0., 100., 100.)),
+        attached: &[Edge::Left, Edge::Bottom, Edge::Right, Edge::Top],
+        ..Default::default()
+    })?;
+    page.content()
+        .set_fill_gray(0.9)
+        .rect(0., 0., 100., 100.)
+        .fill_nonzero();
+    page.end_mark()?;
+    let paragraph = page.tag(&root, Tag::new(Role::P))?;
+    page.begin_tag(&paragraph)?;
+    page.content()
+        .set_fill_gray(0.)
+        .rect(10., 50., 70., 8.)
+        .fill_nonzero();
+    page.end_mark()?;
+    page.begin_artifact_with(Artifact {
+        kind: Some(ArtifactType::Pagination),
+        subtype: Some(ArtifactSubtype::Footer),
+        bounds: Some(Rect::new(10., 5., 90., 6.)),
+        attached: &[Edge::Bottom],
+    })?;
+    page.content().rect(10., 5., 80., 1.).fill_nonzero();
+    page.end_mark()?;
+    page.finish()?;
+    let metadata = yuba::Metadata {
+        title: Some("Artifacts"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let (pdf, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut parsed = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(pdf),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(flpdf::pages::page_refs(&mut parsed)?.len(), 1);
+    assert!(!parsed.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn open_tag_child_storage_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let section = doc.tag(Some(&root), Tag::new(Role::Sect))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let first = page.tag(&section, Tag::new(Role::P))?;
+    page.begin_tag(&first)?;
+    page.end_mark()?;
+    page.finish()?;
+    // One child per open element, including a marked-content reference.
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
+    doc.close_tag(&first)?;
+    for _ in 1..4096 {
+        let p = doc.tag(Some(&section), Tag::new(Role::P))?;
+        doc.close_tag(&p)?;
+    }
+    assert_eq!(doc.stats().open_tags, 2);
+    assert_eq!(
+        doc.stats().open_tag_child_bytes,
+        4096 * size_of::<pdf_writer::Ref>()
+    );
+    let mut page = doc.start_page(100., 100.)?;
+    page.begin_tag(&section)?;
+    page.end_mark()?;
+    let last = page.tag(&section, Tag::new(Role::Span))?;
+    page.close_tag(&last)?;
+    page.finish()?;
+    // A late MCID must not widen the existing array of 4096 references.
+    assert!(doc.stats().open_tag_child_bytes < 4096 * 2 * size_of::<pdf_writer::Ref>());
+    doc.close_tag(&section)?;
+    assert_eq!(doc.stats().open_tag_child_bytes, 0);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let children = pdf
+        .root_handle()?
+        .try_get_key(b"/StructTreeRoot")?
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?
+        .try_get_key(b"/K")?;
+    assert_eq!(
+        children
+            .try_get_array_item(4095)?
+            .try_get_key(b"/S")?
+            .try_get_name()?,
+        b"/P"
+    );
+    assert_eq!(
+        children
+            .try_get_array_item(4096)?
+            .try_get_key(b"/MCID")?
+            .try_get_int_value()?,
+        0
+    );
+    assert_eq!(
+        children
+            .try_get_array_item(4097)?
+            .try_get_key(b"/S")?
+            .try_get_name()?,
+        b"/Span"
+    );
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn contiguous_parents_expand_in_both_directions_without_an_array()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let text = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let mut marks = Vec::new();
+    for i in 0..8 {
+        if (3..5).contains(&i) {
+            page.begin_tag(&text)?;
+        } else {
+            marks.push(page.begin_deferred_tag()?);
+        }
+        page.content().rect(i as f32, 1., 1., 1.).fill_nonzero();
+        page.end_mark()?;
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    for i in [2, 3, 1, 4, 5, 0] {
+        doc.attach_tag(&text, &marks[i])?;
+        assert!(doc.attach_tag(&root, &marks[i]).is_err());
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    }
+    assert_eq!(doc.stats().pending_tag_pages, 0);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let p = tree
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?;
+    let parents = tree
+        .try_get_key(b"/ParentTree")?
+        .try_get_key(b"/Nums")?
+        .try_get_array_item(1)?;
+    assert_eq!(parents.try_get_array_n_items()?, 8);
+    for i in 0..8 {
+        assert!(parents.try_get_array_item(i)?.is_same_object_as(&p));
+    }
+    assert!(!pdf.any_warnings());
     Ok(())
 }

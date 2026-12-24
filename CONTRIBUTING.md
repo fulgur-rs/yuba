@@ -27,7 +27,7 @@ Run `cargo test --all-features -- --include-ignored` for the full suite. The tab
 
 | Tests | Requirements |
 | --- | --- |
-| Japanese text | NotoSansCJK-Regular.ttc (override with `YUBA_TEST_FONT`), pdftotext, pdftoppm, pdfinfo and qpdf |
+| Japanese text | NotoSansCJK-Regular.ttc (override with `YUBA_TEST_FONT`), pdftotext, pdftoppm, pdfinfo and qpdf. For optional selection and search checks, set `YUBA_MUPDF_PYTHON` and `YUBA_PDFIUM_PYTHON` to Python executables with PyMuPDF and pypdfium2 respectively. |
 | Multilingual text | Regular TTF files for Noto Sans, Noto Sans Devanagari and Noto Naskh Arabic in `YUBA_NOTO_DIR` (default `/usr/share/fonts/noto`), plus pdftotext |
 | SVG variable fonts | Adwaita Sans at `/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf` (override with `YUBA_TEST_VARIABLE_FONT`), Poppler and Ghostscript |
 | Color emoji | Noto Color Emoji at `/usr/share/fonts/noto/NotoColorEmoji.ttf` (override with `YUBA_EMOJI_FONT`), Poppler, Ghostscript and qpdf |

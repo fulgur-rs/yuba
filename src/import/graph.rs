@@ -15,7 +15,7 @@ pub(super) struct Graph<'a> {
     pub ids: &'a mut HashMap<ObjectId, Ref>,
     pub limits: Limits,
     #[cfg(feature = "flpdf")]
-    pub reader: Option<&'a mut dyn reader::ReadSource>,
+    pub reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
 
 impl Graph<'_> {
@@ -64,8 +64,8 @@ impl Graph<'_> {
             #[cfg(feature = "flpdf")]
             let loaded;
             #[cfg(feature = "flpdf")]
-            let obj = if let Some(reader) = &mut self.reader {
-                loaded = reader.resource(old)?;
+            let obj = if let Some(reader) = self.reader {
+                loaded = reader.borrow_mut().resource(old)?;
                 Some(&loaded)
             } else {
                 obj
@@ -79,18 +79,17 @@ impl Graph<'_> {
                     self.collect_dict(doc, &stream.dict, &mut queue, 0, |key| {
                         key == b"Length" || FILTERS.contains(&key)
                     })?;
-                    let encoded = doc.writer.stream_data(&stream.content)?;
-                    let ascii = encoded.ascii_encoded();
+                    let ascii = doc.writer.ascii && !stream.content.is_ascii();
                     self.collect_filters(doc, stream, &mut queue, ascii)?;
-                    doc.object(id, |c| {
-                        let mut dst = c.stream(id, encoded.bytes());
-                        self.filters(&mut dst, stream, ascii);
-                        for (k, v) in stream.dict.iter() {
-                            if k != b"Length" && !FILTERS.contains(&k.as_slice()) {
-                                self.value(dst.insert(Name(k)), v);
+                    doc.writer
+                        .write_payload(id, &stream.content, false, |dst, ascii| {
+                            self.filters(dst, stream, ascii);
+                            for (k, v) in stream.dict.iter() {
+                                if k != b"Length" && !FILTERS.contains(&k.as_slice()) {
+                                    self.value(dst.insert(Name(k)), v);
+                                }
                             }
-                        }
-                    })?;
+                        })?;
                 }
                 Object::Reference(_) => {
                     return Err(invalid("indirect object cannot be a bare reference"));

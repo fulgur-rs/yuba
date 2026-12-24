@@ -889,3 +889,60 @@ fn finish_fonts_propagates_io_failure_and_invalidates_document() -> Test {
     assert!(doc.finish().is_err());
     Ok(())
 }
+
+#[test]
+fn invisible_bitmap_can_be_painted_on_a_later_page() -> Test {
+    for paint in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(cbdt_fixture(1, false)?, 0, &[])?;
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_height = Some(1);
+        doc.set_glyph_image_limits(limits);
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_invisible_clustered_glyphs(id, 50., [(0, GLYPH)])?;
+        p.finish()?;
+        assert_eq!(doc.stats().images, 0);
+        if paint {
+            doc.set_glyph_image_limits(Default::default());
+            let mut p = doc.start_page(100., 100.)?;
+            p.draw_glyphs(id, 50., &[GLYPH])?;
+            p.finish()?;
+        }
+        assert_eq!(doc.stats().images, usize::from(paint));
+        assert_eq!(doc.stats().glyphs, 1);
+        let bytes = doc.finish()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        assert_eq!(raw.matches("/Type3").count(), 1 + usize::from(paint));
+        assert_eq!(raw.matches("begincmap").count(), 1);
+        assert_eq!(raw.matches("/Subtype /Image").count(), usize::from(paint));
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        pdf.get_all_objects()?;
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
+fn invisible_bitmap_program_streams_before_the_font_dictionary() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(cbdt_fixture(1, false)?, 0, &[])?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_invisible_clustered_glyphs(font, 20., [(0, GLYPH)])?;
+        page.finish()?;
+        doc.flush()?;
+    }
+    let delivered = doc.stats().bytes_written;
+    let pdf = doc.finish()?;
+    let early = String::from_utf8_lossy(&pdf[..delivered as usize]);
+    assert_eq!(early.matches(" d0").count(), 1);
+    assert!(!early.contains("/Type3"));
+    assert_eq!(String::from_utf8_lossy(&pdf).matches(" d0").count(), 1);
+    Ok(())
+}

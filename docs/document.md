@@ -10,6 +10,8 @@
 
 `finish_with_metadata` uses the final page count and writes the information dictionary and optional XMP directly at the end. PDF 2.0 stores title and author only in XMP. Call `doc.enable_content_ids()?` immediately after document creation to compute unspecified XMP identifiers incrementally from emitted objects and metadata. Missing date components default to January, the first day of the month and midnight UTC.
 
+Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
+
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 
 For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 * 1024))`. Before generating XML, Yuba counts namespace declarations, opening and closing tags, escaped values and descriptions. Standard properties are excluded. Only descriptions count for PDF/A extension schemas. There is no user limit by default. Existing exhaustive `Metadata` literals need `xmp_schemas: &[]` or `..Default::default()`.
@@ -17,6 +19,10 @@ For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 
 ## Named destinations and links
 
 Create a forward link with `page.link(rect, yuba::LinkTarget::Named("Chapter 2"), Some("Go to Chapter 2"), None)?` and call `page.destination("Chapter 2", yuba::Destination::Fit)?` on a later page. Duplicate destinations fail at registration and unresolved destinations fail at finalization. `LinkTarget::Uri` supports HTTP, HTTPS and mailto. Pass a link structure element as the final argument to associate the annotation. Attachments and named destinations share a `Names` dictionary.
+
+Links have no border by default. Pass `yuba::LinkArea::from(rect).with_border(1.5, yuba::paint::Color::Rgb(0, 60, 180))` in place of the rectangle to request a solid border in points. For multiple or rotated regions in PDF 1.6 or later, use `yuba::LinkArea::quads(&quads)` with the same optional border. Both `page.link` and `doc.deferred_link` accept these areas. The viewer draws the border as part of the annotation. For PDF/A-1, set an RGB output intent with `OutputIntentSubtype::PDFA` before finalization whenever a link specifies a color, including gray. PDF 1.4 expands gray to RGB. CMYK borders require PDF 1.5 or later.
+
+For internal jumps that need no public name, reserve a destination with `let target = doc.reserve_destination()?;` or `page.reserve_destination()?`. Share it across links with `LinkTarget::Direct(&target)` and bookmarks with `doc.bookmark_to(1, "Chapter 2", false, &target)?;`. Call `page.resolve_destination(&target, yuba::Destination::Fit)?;` exactly once. You can drop the handle after its last use. No name tree entry is retained.
 
 ## Bookmarks
 
@@ -60,12 +66,16 @@ Once imported, the form remains usable after you release the source PDF.
 
 ### Input handling and limits
 
-Output streams incrementally. With `pdf_source`, keep the parsed input in memory during import.
+Yuba copies large image and content streams to the output in chunks, including when adding an ASCII85 filter.
+With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
 With this feature enabled, `Source` is single-threaded for both input types.
-Combining multiple content streams into a form requires extra memory for page decompression.
+When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
+It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+Filtered segments reuse one decode buffer, plus intermediate filter storage. The last decoded segment can be reused for repeated references. Distinct filtered segments may require two decoding passes.
+A single large compressed segment in a split page can still require its full decoded size in memory.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
 These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85 or RunLength data return errors. Single streams copied without decoding do not undergo these checks.

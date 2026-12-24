@@ -14,22 +14,29 @@ impl Issues {
             if let Some(site) = font.notdef
                 && self.notdef.is_none()
             {
-                self.notdef = Some((format!("{} shows .notdef", font.key), site.into()));
+                self.notdef = Some((
+                    format!("{} shows .notdef", font.diagnostic_key(Some(site.id))),
+                    site.into(),
+                ));
             }
             // Empty entries track text operators without a mapping. Never emit
             // them as empty destination strings in a ToUnicode CMap.
             for (code, mapping) in &font.text {
-                let location = || Location {
+                let locate = || Location {
                     source: mapping.source,
-                    object: font.object_for_code(*code),
+                    object: font.object_for_code(*code, mapping.vertical),
                     page: None,
                 };
                 let text = &mapping.value;
                 if text.is_empty() {
                     self.missing.get_or_insert_with(|| {
+                        let location = locate();
                         (
-                            format!("{} subset index {code} has no Unicode mapping", font.key),
-                            location(),
+                            format!(
+                                "{} subset index {code} has no Unicode mapping",
+                                font.diagnostic_key(location.object)
+                            ),
+                            location,
                         )
                     });
                     continue;
@@ -39,12 +46,14 @@ impl Issues {
                         .chars()
                         .find(|ch| matches!(ch, '\0' | '\u{feff}' | '\u{fffe}'))
                 {
+                    let location = locate();
                     self.invalid = Some((
                         format!(
                             "{} subset index {code} maps to forbidden U+{:04X}",
-                            font.key, ch as u32
+                            font.diagnostic_key(location.object),
+                            ch as u32
                         ),
-                        location(),
+                        location,
                     ));
                 }
             }

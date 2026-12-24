@@ -85,6 +85,8 @@ pub enum Strike {
     ColorWithMono,
     Embedded,
     Mixed,
+    Sparse,
+    EmptySlot,
 }
 
 pub fn png_strike(
@@ -140,27 +142,55 @@ pub fn bitmap_fixture(
         (data, index)
     };
     let mut tables = Vec::new();
-    if matches!(kind, Strike::Mixed) {
-        // Keep the 10 ppem PNG between a lower resolution PNG and a
-        // higher resolution monochrome image in the same EBDT table.
-        let mut data = words(&[2, 0]);
-        let mut index = words(&[2, 0, 0, 3]);
+    if matches!(kind, Strike::Mixed | Strike::Sparse | Strike::EmptySlot) {
+        // Glyph 1 has 6 and 10 ppem artwork. A 20 ppem strike can have
+        // monochrome hints, a sparse index, or a zero-length slot.
+        let embedded = matches!(kind, Strike::Mixed);
+        let version = if embedded { 2 } else { 3 };
+        let mut data = words(&[version, 0]);
+        let mut index = words(&[version, 0, 0, 3]);
         let mut lists = Vec::new();
         for ppem in [6, 10, 20] {
-            let (image, mut location) = if ppem == 20 {
-                strike(2, 1, 1, &[0xf0; 4])
+            let (image, mut location) = if ppem == 20 && embedded {
+                strike(version, 1, 1, &[0xf0; 4])
             } else {
-                strike(2, 32, format, pixels)
+                strike(version, 32, format, pixels)
             };
+            if ppem == 20 && !embedded {
+                assert_eq!(gid, 1);
+                let length = (image.len() - 4) as u16;
+                location[48..52].copy_from_slice(&words(&[0, 2]));
+                location.truncate(56);
+                location.extend(words(&[0, 2, 0, 8]));
+                if matches!(kind, Strike::Sparse) {
+                    location.extend(words(&[4, format, 0, 0, 0, 2]));
+                    // Two (glyph, offset) pairs followed by the end offset.
+                    location.extend(words(&[0, 0, 2, length, 0, 2 * length]));
+                } else {
+                    location.extend(words(&[1, format, 0, 0]));
+                    for offset in [0, length, length, 2 * length] {
+                        location.extend(u32::from(offset).to_be_bytes());
+                    }
+                }
+                let size = (location.len() - 56) as u32;
+                location[12..16].copy_from_slice(&size.to_be_bytes());
+            }
             location[8..12].copy_from_slice(&(152 + lists.len() as u32).to_be_bytes());
             location[52..54].fill(ppem);
             location[68..72].copy_from_slice(&(data.len() as u32).to_be_bytes());
             index.extend_from_slice(&location[8..56]);
             lists.extend_from_slice(&location[56..]);
             data.extend_from_slice(&image[4..]);
+            if ppem == 20 && !embedded {
+                data.extend_from_slice(&image[4..]);
+            }
         }
         index.extend(lists);
-        tables.extend([(b"EBDT", data), (b"EBLC", index)]);
+        if embedded {
+            tables.extend([(b"EBDT", data), (b"EBLC", index)]);
+        } else {
+            tables.extend([(b"CBDT", data), (b"CBLC", index)]);
+        }
     } else if matches!(kind, Strike::Embedded) {
         let (data, index) = strike(2, if format == 1 { 1 } else { 32 }, format, pixels);
         tables.extend([(b"EBDT", data), (b"EBLC", index)]);

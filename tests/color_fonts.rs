@@ -1192,3 +1192,71 @@ fn check_extraction(bytes: &[u8], expected: &str) -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn sparse_cbdt_falls_back_per_glyph() -> Test {
+    for scalable in [false, true] {
+        for data in [
+            test_font::png_strike(1, scalable, Strike::Sparse)?,
+            test_font::bitmap_fixture(
+                1,
+                scalable,
+                1,
+                &[0, 64, 128, 128].repeat(16),
+                Strike::Sparse,
+            ),
+        ] {
+            let mut doc = Document::new(Vec::new())?;
+            let id = doc.register_font(data, 0, &[])?;
+            for _ in 0..2 {
+                let mut page = doc.start_page(100., 100.)?;
+                page.draw_glyphs(id, 100., &[GLYPH])?;
+                page.finish()?;
+            }
+            assert_eq!(doc.stats().images, 1);
+            doc.finish()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn cbdt_resolution_tracks_each_glyph_in_sparse_and_dense_indices() -> Test {
+    for scalable in [false, true] {
+        for kind in [Strike::Sparse, Strike::EmptySlot] {
+            let mut doc = Document::new(Vec::new())?;
+            let id = doc.register_font(test_font::png_strike(1, scalable, kind)?, 0, &[])?;
+            let mut page = doc.start_page(200., 100.)?;
+            page.draw_glyphs(
+                id,
+                100.,
+                &[
+                    GLYPH,
+                    Glyph {
+                        id: 2,
+                        x: 100.,
+                        text: "川",
+                        ..GLYPH
+                    },
+                ],
+            )?;
+            page.finish()?;
+            let bytes = doc.finish()?;
+            check_extraction(&bytes, "山川")?;
+            common::check_pixels(
+                bytes,
+                200,
+                100,
+                &[
+                    (15, 80, [255; 3]),
+                    (45, 70, [255, 0, 0]),
+                    (115, 80, [255, 0, 0]),
+                    (145, 70, [255; 3]),
+                ],
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}

@@ -1,3 +1,4 @@
+mod fit;
 use crate::{
     Document,
     writer::{Writer, invalid},
@@ -99,6 +100,7 @@ pub struct PageSettings {
     trim: Option<Rect>,
     art: Option<Rect>,
     rotation: Option<i32>,
+    fit: bool,
 }
 impl PageSettings {
     pub fn new(media: Rect) -> Self {
@@ -109,8 +111,21 @@ impl PageSettings {
             trim: None,
             art: None,
             rotation: None,
+            fit: false,
         }
     }
+    /// Fit the final MediaBox to the painted bounds. The initial box still
+    /// defines the surface origin and is kept for blank pages. Coordinates
+    /// and explicit print boxes are unchanged. Curves, clips, text and
+    /// strokes use conservative bounds. Supply extents for raw forms via
+    /// [Page::draw_bounded_form]. Use the text and image APIs instead of
+    /// raw text objects or inline images. Unbounded shading requires a clip.
+    #[must_use]
+    pub fn fit_media_to_content(mut self) -> Self {
+        self.fit = true;
+        self
+    }
+
     pub fn from_wh(width: f32, height: f32) -> Option<Self> {
         let s = Self::new(Rect::new(0., 0., width, height));
         s.validate().ok()?;
@@ -218,6 +233,7 @@ pub(crate) struct Drawing {
     pub(crate) glyph_foreground: [u8; 3],
     pub(crate) marks: crate::tagging::Marks,
     settings: PageSettings,
+    pub(crate) fit: Option<Box<fit::Fit>>,
     pub(crate) content: Content,
     streams: Vec<Ref>,
     pub(crate) batch_glyphs: bool,
@@ -232,8 +248,17 @@ pub(crate) struct Drawing {
     pub(crate) fonts: std::collections::BTreeMap<(crate::FontId, bool), Ref>,
 }
 impl Drawing {
+    pub(crate) fn media(&self) -> Rect {
+        self.settings.media
+    }
     pub(crate) fn crop(&self) -> Rect {
-        self.settings.crop.unwrap_or(self.settings.media)
+        // Without an explicit crop the fitted media box can grow past the
+        // initial drawing surface. Check all such annotations for PDF/UA.
+        self.settings.crop.unwrap_or(if self.fit.is_some() {
+            Rect::new(f32::MIN, f32::MIN, f32::MAX, f32::MAX)
+        } else {
+            self.settings.media
+        })
     }
 
     fn new(settings: PageSettings) -> Self {
@@ -242,6 +267,7 @@ impl Drawing {
             glyph_foreground: [0; 3],
             marks: Default::default(),
             settings,
+            fit: settings.fit.then(Box::default),
             content: Content::new(),
             auxiliary_fonts: Default::default(),
             standard_fonts: 0,
@@ -363,6 +389,35 @@ impl<'a, W: Write> Page<'a, W> {
         Ok(form.id)
     }
 
+    /// Draw a forward reference using the expected form extent for page fitting.
+    pub fn draw_bounded_deferred_form(
+        &mut self,
+        name: &str,
+        form: &DeferredForm,
+        bounds: Rect,
+    ) -> Result<()> {
+        self.draw_bounded_form(name, form.reference(self.doc)?, bounds)
+    }
+
+    /// Paint a form with a known extent, including a forward reference.
+    /// Supply the bounding box after the form matrix, before page transforms.
+    pub fn draw_bounded_form(&mut self, name: &str, id: Ref, bounds: Rect) -> Result<()> {
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.form(id, bounds)?;
+        }
+        self.draw_form(name, id)
+    }
+
+    /// Include an additional rectangle in PDF page coordinates, for example
+    /// for annotations resolved after page output. Fixed pages are unchanged.
+    pub fn include_page_bounds(&mut self, bounds: Rect) -> Result<()> {
+        PageSettings::new(bounds).validate()?;
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.include(bounds);
+        }
+        Ok(())
+    }
+
     /// Paint a Form XObject. Its definition can follow this page.
     pub fn draw_form(&mut self, name: &str, id: Ref) -> Result<()> {
         self.bind_xobject(name, id)?;
@@ -384,6 +439,10 @@ impl<'a, W: Write> Page<'a, W> {
         let mut bytes = self.doc.writer.finish_content(content)?;
         if bytes.is_empty() {
             return Ok(());
+        }
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.scan(&bytes, &self.drawing.xobjects, false)
+                .inspect_err(|_| self.doc.writer.invalidate())?;
         }
         if let Some(checks) = &mut self.doc.ua_checks {
             checks.content.page(&bytes, self.doc.pages, false, |name| {
@@ -417,7 +476,7 @@ impl<'a, W: Write> Page<'a, W> {
         self.emit(Target::Page, extra)
     }
     pub(crate) fn emit(
-        self,
+        mut self,
         target: Target,
         extra: impl FnOnce(&mut pdf_writer::writers::Page<'_>),
     ) -> Result<Ref> {
@@ -433,6 +492,15 @@ impl<'a, W: Write> Page<'a, W> {
             return Err(invalid("forms and patterns require one stream"));
         }
         let bytes = w.finish_content(self.drawing.content)?;
+        if let Some(mut fit) = self.drawing.fit.take() {
+            if !matches!(target, Target::Page) {
+                return Err(invalid("automatic media box requires a page"));
+            }
+            if let Some(bounds) = fit.scan(&bytes, &self.drawing.xobjects, true)? {
+                self.drawing.settings.media = bounds;
+                self.drawing.settings.validate()?;
+            }
+        }
         let mut coverage = None;
         if let Some(checks) = &mut doc.ua_checks {
             let lookup = |name: &[u8]| lookup_object(name, &self.drawing.xobjects, w);
@@ -669,6 +737,18 @@ fn lookup_object(
     writer: &Writer<impl Write>,
 ) -> Option<crate::validation::ContentObject> {
     use crate::validation::ContentObject;
+    let object = object_named(name, objects)?;
+    Some(if object.image {
+        ContentObject::Image
+    } else {
+        ContentObject::Form(object.id, writer.form_coverage(object.id))
+    })
+}
+
+fn object_named<'a>(
+    name: &[u8],
+    objects: &'a std::collections::BTreeMap<String, XObject>,
+) -> Option<&'a XObject> {
     // pdf-writer escapes delimiters and non-ASCII name bytes as #XX.
     let mut decoded;
     let key = if name.contains(&b'#') {
@@ -688,10 +768,5 @@ fn lookup_object(
     } else {
         name
     };
-    let object = objects.get(std::str::from_utf8(key).ok()?)?;
-    Some(if object.image {
-        ContentObject::Image
-    } else {
-        ContentObject::Form(object.id, writer.form_coverage(object.id))
-    })
+    objects.get(std::str::from_utf8(key).ok()?)
 }

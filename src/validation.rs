@@ -9,7 +9,7 @@ use pdf_writer::{Ref, TextStr, writers::Catalog};
 use std::io::{self, Write};
 use xmp_writer::XmpWriter;
 mod content;
-pub(crate) use content::Object as ContentObject;
+pub(crate) use content::{Object as ContentObject, next as content_token};
 mod fonts;
 pub(crate) use fonts::Issues as FontIssues;
 mod headings;

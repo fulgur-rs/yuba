@@ -1,0 +1,281 @@
+use std::io::Result;
+use yuba::{Document, PageBox, PageSettings, PixelFormat};
+
+fn fit() -> PageSettings {
+    PageSettings::from_wh(100., 100.)
+        .unwrap()
+        .fit_media_to_content()
+}
+
+fn media(pdf: Vec<u8>) -> Vec<f32> {
+    let text = String::from_utf8_lossy(&pdf);
+    let raw = text
+        .split_once("/MediaBox [")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    raw.split_whitespace().map(|n| n.parse().unwrap()).collect()
+}
+
+#[test]
+fn clip_transform_and_path_survive_flushes() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .save_state()
+        .transform([2., 0., 0., 3., -10., 20.])
+        .rect(5., 4., 10., 10.)
+        .clip_nonzero()
+        .end_path();
+    page.flush_content()?;
+    page.content().rect(-10., 6., 60., 20.);
+    page.flush_content()?;
+    page.content()
+        .fill_nonzero()
+        .restore_state()
+        .rect(-5., 10., 2., 2.)
+        .fill_nonzero();
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [-5., 10., 20., 62.]);
+    Ok(())
+}
+
+#[test]
+fn group_and_image_use_local_transforms() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let img = doc.register_pixels(1, 1, PixelFormat::Gray, &[15])?;
+    let mut page = doc.start_page_with(fit())?;
+    page.begin_group(PageBox::new(1., 2., 11., 22.))?;
+    page.content().rect(1., 2., 10., 20.).fill_nonzero();
+    let group = page.end_group(Default::default())?;
+    page.content()
+        .save_state()
+        .transform([0., 1., -1., 0., 50., 10.]);
+    page.draw_group(&group)?;
+    page.content().restore_state();
+    page.draw_image(img, PageBox::new(20., 30., 40., 55.))?;
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [20., 11., 48., 55.]);
+    Ok(())
+}
+
+#[cfg(feature = "text")]
+#[test]
+#[ignore = "requires Noto Sans CJK JP"]
+fn japanese_text_spans_multiple_streams() -> Result<()> {
+    use std::sync::Arc;
+    let data = Arc::new(std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let render = |stream: bool| -> Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(data.clone(), 0, &[])?;
+        let mut page = doc.start_page_with(fit())?;
+        if stream {
+            page.stream_text();
+        }
+        page.content()
+            .save_state()
+            .transform([0., 1., -1., 0., 40., -20.]);
+        page.draw_text(font, 10., [10., 5.], &"日".repeat(2050))?;
+        page.content().restore_state();
+        page.finish()?;
+        doc.finish()
+    };
+    let r = media(render(true)?);
+    assert_eq!(r, media(render(false)?));
+    assert!(
+        r[0] > 24. && r[0] < 30. && r[1] < -5. && r[2] > 34. && r[2] < 39. && r[3] > 20480.,
+        "{r:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn low_level_text_without_metrics_is_rejected() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content().begin_text().end_text();
+    assert!(page.flush_content().is_err());
+    assert!(page.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn blank_and_clipped_pages_keep_original_dimensions() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut p = doc.start_page_with(fit())?;
+    p.content()
+        .rect(0., 0., 10., 10.)
+        .clip_nonzero()
+        .end_path()
+        .rect(12., 0., 4., 4.)
+        .fill_nonzero();
+    p.finish()?;
+    assert_eq!(media(doc.finish()?), [0., 0., 100., 100.]);
+    Ok(())
+}
+
+#[test]
+fn stroke_geometry_and_surface_origin() -> Result<()> {
+    use yuba::geom::{Rect, Transform};
+    let mut doc = Document::new(Vec::new())?;
+    let mut p = doc.start_page_with(fit().with_rotation(Some(90)))?;
+    p.content()
+        .set_line_width(4.)
+        .rect(10., 20., 5., 10.)
+        .stroke();
+    {
+        let mut surface = p.surface();
+        surface.set_fill(Some(yuba::paint::Color::Gray(0).into()));
+        surface.push_transform(Transform::from_translate(30., 5.))?;
+        surface.draw_rects(&[Rect::from_xywh(1., 2., 10., 20.).unwrap()]);
+        surface.pop()?;
+        surface.finish()?;
+    }
+    p.finish()?;
+    let pdf = doc.finish()?;
+    assert!(String::from_utf8_lossy(&pdf).contains("/Rotate 90"));
+    assert_eq!(media(pdf), [8., 18., 41., 93.]);
+    Ok(())
+}
+
+#[test]
+fn early_body_and_deferred_form_do_not_require_seek() -> Result<()> {
+    use std::{cell::RefCell, io::Write, rc::Rc};
+    #[derive(Clone, Default)]
+    struct Sink(Rc<RefCell<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let mut doc = Document::new(sink.clone())?;
+    doc.compress_content(false);
+    let form = doc.reserve_form()?;
+    let area = PageBox::new(-10., -20., 0., 0.);
+    let mut page = doc.start_page_with(fit())?;
+    page.content().rect(5., 6., 7., 8.).fill_nonzero();
+    page.flush_content()?;
+    let out = String::from_utf8_lossy(&sink.0.borrow()).into_owned();
+    assert!(out.contains("5 6 7 8 re\nf"));
+    assert!(!out.contains("/MediaBox"));
+    page.draw_bounded_deferred_form("文 /字", &form, area)?;
+    page.finish()?;
+    let mut p = doc.start_page_with(PageSettings::new(area))?;
+    p.content().rect(-10., -20., 10., 20.).fill_nonzero();
+    p.finish_deferred_form(form)?;
+    doc.finish()?;
+    assert_eq!(media(sink.0.take()), [-10., -20., 12., 14.]);
+    Ok(())
+}
+
+mod common;
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn render_nonzero_origin_after_split() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.compress_content(true);
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .set_fill_rgb(1., 0., 0.)
+        .rect(-35., 150., 20., 30.)
+        .fill_nonzero();
+    page.flush_content()?;
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(-15., 150., 20., 30.)
+        .fill_nonzero();
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(media(bytes.clone()), [-35., 150., 5., 180.]);
+    common::check_pixels(
+        bytes,
+        40,
+        30,
+        &[
+            (0, 0, [255, 0, 0]),
+            (19, 29, [255, 0, 0]),
+            (20, 0, [0, 0, 255]),
+            (39, 29, [0, 0, 255]),
+        ],
+        0,
+    )
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn registered_svg_placement() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use yuba::svg::{Options, usvg};
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    let svg = page.register_svg(&tree, &Options::default())?;
+    page.draw_registered_svg(&svg, PageBox::new(100., 120., 140., 135.))?;
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [100., 120., 140., 135.]);
+    Ok(())
+}
+
+#[test]
+fn annotation_and_explicit_extent_expand_page() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.link(
+        PageBox::new(105., 120., 140., 135.),
+        yuba::LinkTarget::Uri("https://example.org"),
+        Some("Site"),
+        None,
+    )?;
+    page.include_page_bounds(PageBox::new(90., 100., 110., 110.))?;
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [90., 100., 140., 135.]);
+    Ok(())
+}
+
+#[test]
+fn text_streams_and_graphics_state_are_page_local() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.stream_text();
+    page.draw_standard_text(
+        yuba::StandardFont::Courier,
+        10.,
+        [100., 50.],
+        &"A".repeat(2050),
+    )?;
+    page.finish()?;
+    doc.start_page_with(fit())?.finish()?;
+    let bytes = doc.finish()?;
+    assert!(String::from_utf8_lossy(&bytes).contains("/MediaBox [0 0 100 100]"));
+    assert!(media(bytes)[2] >= 12400.);
+    Ok(())
+}
+
+#[test]
+fn mixed_numbers_and_marked_content_do_not_confuse_geometry() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut p = doc.start_page_with(fit())?;
+    p.content()
+        .begin_marked_content_with_properties(pdf_writer::Name(b"Span"))
+        .properties()
+        .actual_text(pdf_writer::TextStr("0 0 800 800 re f BT /X Do"));
+    p.content()
+        .rect(10.25, -2.5, 12., 20.75)
+        .fill_nonzero()
+        .end_marked_content();
+    p.finish()?;
+    assert_eq!(media(doc.finish()?), [10.25, -2.5, 22.25, 18.25]);
+    Ok(())
+}

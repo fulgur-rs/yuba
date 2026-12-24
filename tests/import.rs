@@ -1331,3 +1331,20 @@ fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn fitted_page_uses_rotated_import_placement() -> Test {
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let mut import = doc.pdf_source(&input, Limits::default())?;
+    let form = doc.import_page(&mut import, 0)?;
+    let mut page = doc.start_page_with(
+        yuba::PageSettings::from_wh(100., 100.)
+            .unwrap()
+            .fit_media_to_content(),
+    )?;
+    page.draw_pdf_page(&form, PageBox::new(90., 120., 170., 160.))?;
+    page.finish()?;
+    assert!(String::from_utf8_lossy(&doc.finish()?).contains("/MediaBox [90 120 170 160]"));
+    Ok(())
+}

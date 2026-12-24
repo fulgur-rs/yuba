@@ -236,7 +236,7 @@ impl ContentChecks {
 // Consume one token without decoding string data or allocating for nesting.
 // Content::op can supply names, strings, dictionaries and comments containing
 // bytes which resemble operators. Never treat those bytes as painting.
-fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
+pub(crate) fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
     let bytes = *input;
     let mut n = 1;
     match bytes[0] {
@@ -264,6 +264,7 @@ fn next<'a>(input: &mut &'a [u8]) -> &'a [u8] {
             n += std::io::BufRead::skip_until(&mut &bytes[1..], b'>')
                 .expect("reading from a byte slice cannot fail");
         }
+        b'>' if bytes.get(1) == Some(&b'>') => n = 2,
         b'>' | b'[' | b']' | b')' => {}
         b if b.is_ascii_whitespace() || b == 0 => {}
         _ => {

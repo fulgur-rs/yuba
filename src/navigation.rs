@@ -217,6 +217,9 @@ impl<W: Write> Page<'_, W> {
                 }
             }
         })?;
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.include(area);
+        }
         region.record_color(self.doc, id);
         self.doc
             .check_link(id, parent, area, self.drawing.crop(), description);

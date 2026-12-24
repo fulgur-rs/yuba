@@ -789,3 +789,201 @@ fn archival_packed_gray_retains_profile() -> Result<(), Box<dyn std::error::Erro
     assert!(issues.is_empty(), "{issues:?}");
     Ok(())
 }
+
+const PALETTE: &[u8] = &[255, 0, 0, 0, 0, 255];
+
+fn indexed(bits: u8, compressed: &[u8], palette: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(
+        &mut out,
+        b"IHDR",
+        &[0, 0, 0, 5, 0, 0, 0, 2, bits, 3, 0, 0, 0],
+    );
+    chunk(&mut out, b"PLTE", palette);
+    for bytes in compressed.chunks(3) {
+        chunk(&mut out, b"IDAT", bytes);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn render_indexed(bits: u8, ascii: bool) -> std::io::Result<Vec<u8>> {
+    let row: &[u8] = match bits {
+        1 => &[0x3f],
+        2 => &[0x05, 0x7f],
+        4 => &[0x00, 0x11, 0x1f],
+        8 => &[0, 0, 1, 1, 1],
+        _ => unreachable!(),
+    };
+    let mut raw = vec![0];
+    raw.extend(row);
+    raw.push(2);
+    raw.extend(vec![0; row.len()]);
+    let compressed = zip(&raw);
+    let mut doc = if ascii {
+        Document::new_ascii(Vec::new(), (1, 4))?
+    } else {
+        Document::new(Vec::new())?
+    };
+    let data = indexed(bits, &compressed, PALETTE);
+    let id = doc.register_image(&data, Default::default())?;
+    let samples = [255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255].repeat(2);
+    assert_eq!(id, doc.register_pixels(5, 2, PixelFormat::Rgb, &samples)?);
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Indexed /DeviceRGB 1"));
+    assert!(text.contains("/Colors 1"));
+    if ascii {
+        assert!(pdf.is_ascii())
+    } else {
+        assert!(pdf.windows(compressed.len()).any(|p| p == compressed));
+    }
+    Ok(pdf)
+}
+
+#[test]
+fn indexed_keeps_compression_and_rgb_identity() -> std::io::Result<()> {
+    for bits in [1, 2, 4, 8] {
+        for ascii in [false, true] {
+            render_indexed(bits, ascii)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn indexed_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    for bits in [1, 2, 4, 8] {
+        for ascii in [false, true] {
+            common::check_pixels(
+                render_indexed(bits, ascii)?,
+                100,
+                40,
+                &[
+                    (10, 10, [255, 0, 0]),
+                    (50, 10, [0, 0, 255]),
+                    (90, 30, [0, 0, 255]),
+                ],
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_checks_palette_indices_and_expanded_budget_before_writing() -> std::io::Result<()> {
+    for limit in [None, Some(0)] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_cache_limit(limit);
+        let before = doc.stats().objects;
+        let mut limits = ImageLimits::default();
+        limits.max_alloc = Some(29);
+        assert!(
+            doc.register_image(&indexed(1, &zip(&[0; 4]), PALETTE), limits)
+                .is_err()
+        );
+        for bits in [2usize, 4, 8] {
+            let mut raw = vec![0; 2 * (1 + (5 * bits).div_ceil(8))];
+            *raw.last_mut().unwrap() = 2 << (8 - bits);
+            assert!(
+                doc.register_image(
+                    &indexed(bits as u8, &zip(&raw), PALETTE),
+                    Default::default()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(before, doc.stats().objects);
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_transparency_and_interpolation_use_expanded_samples() -> std::io::Result<()> {
+    let mut data = indexed(1, &zip(&[0, 0x38, 2, 0]), PALETTE);
+    let mut doc = Document::new(Vec::new())?;
+    let options = yuba::ImageOptions {
+        interpolate: true,
+        ..Default::default()
+    };
+    let id = doc.register_image_with_options(&data, Default::default(), options)?;
+    let mut trns = Vec::new();
+    chunk(&mut trns, b"tRNS", &[0, 128]);
+    data.splice(51..51, trns);
+    let transparent = doc.register_image(&data, Default::default())?;
+    let mut page = doc.start_page(100., 80.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.draw_image(transparent, PageBox::new(0., 40., 100., 80.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/SMask"));
+    assert!(text.contains("/Interpolate true"));
+    assert!(!text.contains("/Indexed"));
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn indexed_icc_profile_is_the_base_space() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        },
+        verifier,
+    )?;
+    let mut profile = b"Profile\0\0".to_vec();
+    profile.extend(zip(yuba::SRGB));
+    let mut icc = Vec::new();
+    chunk(&mut icc, b"iCCP", &profile);
+    let mut data = indexed(2, &zip(&[0, 5, 0x40, 2, 0, 0]), PALETTE);
+    data.splice(33..33, icc);
+    let id = doc.register_image(&data, Default::default())?;
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    let (pdf, issues) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("Indexed"),
+            created: Some("2026-02-01".parse()?),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!(String::from_utf8_lossy(&pdf).contains("/Indexed [/ICCBased"));
+    Ok(())
+}
+
+#[test]
+fn indexed_reuses_rgb_across_chunks_and_rows() -> std::io::Result<()> {
+    let width = 8195u32;
+    let mut data = Vec::new();
+    let palette: Vec<_> = (0..=255u8).flat_map(|c| [c, 255 - c, c / 2]).collect();
+    let indices: Vec<_> = (0..width * 2).map(|i| i as u8).collect();
+    {
+        let mut encoder = png::Encoder::new(&mut data, width, 2);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(&palette[..]);
+        encoder.write_header()?.write_image_data(&indices)?;
+    }
+    let rgb: Vec<_> = indices.iter().flat_map(|&c| [c, 255 - c, c / 2]).collect();
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_pixels(width, 2, PixelFormat::Rgb, &rgb)?;
+    assert_eq!(id, doc.register_image(&data, Default::default())?);
+    doc.set_image_cache_limit(Some(0));
+    doc.register_image(&data, Default::default())?;
+    Ok(())
+}

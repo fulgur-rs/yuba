@@ -269,7 +269,11 @@ const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 
 enum PlaneData<'a> {
     Jpeg(&'a [u8]),
-    Png { samples: &'a mut dyn Read, bits: u8 },
+    Png {
+        samples: &'a mut dyn Read,
+        bits: u8,
+        palette: Option<&'a [u8]>,
+    },
     Deflated(&'a [u8]),
     Samples(&'a mut dyn Read),
 }
@@ -473,9 +477,12 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
-        let (bits, predictor) = match data {
-            PlaneData::Png { bits, .. } => (i32::from(bits), Some(space.channels)),
-            _ => (self.depth as i32, None),
+        let (bits, predictor, palette) = match data {
+            PlaneData::Png { bits, palette, .. } => {
+                let channels = if palette.is_some() { 1 } else { space.channels };
+                (i32::from(bits), Some(channels), palette)
+            }
+            _ => (self.depth as i32, None, None),
         };
         let (id, ()) = writer.stream(
             |dict| {
@@ -484,10 +491,17 @@ impl ImagePlane {
                     .pair(Name(b"Width"), self.width as i32)
                     .pair(Name(b"Height"), self.height as i32)
                     .pair(Name(b"BitsPerComponent"), bits);
-                space.write(
-                    dict.insert(Name(b"ColorSpace"))
-                        .start::<pdf_writer::writers::ColorSpace>(),
-                );
+                let color = dict.insert(Name(b"ColorSpace"));
+                if let Some(entries) = palette {
+                    let mut indexed = color.array();
+                    indexed.item(Name(b"Indexed"));
+                    space.write(indexed.push().start());
+                    indexed
+                        .item((entries.len() / 3 - 1) as i32)
+                        .item(pdf_writer::Str(entries));
+                } else {
+                    space.write(color.start());
+                }
                 if self.interpolate {
                     dict.pair(Name(b"Interpolate"), true);
                 }
@@ -955,8 +969,11 @@ impl<W: Write> Document<W> {
         self.register_image_with_options(data, limits, ImageOptions::default())
     }
     /// Register an encoded image with an explicit profile for the decoded
-    /// channels. Supported JPEGs and static non-interlaced 8-bit or 16-bit RGB and
-    /// grayscale PNGs without transparency retain their compressed payloads.
+    /// channels. Supported JPEGs retain their compressed payloads. Static,
+    /// non-interlaced PNGs without transparency retain their compression for
+    /// RGB and grayscale at all supported depths, including packed grayscale.
+    /// Palette PNGs also retain their compressed indices when interpolation
+    /// is off. The decoded budget counts three bytes per indexed pixel.
     /// Adobe CMYK and YCCK JPEGs retain four channels with an embedded CMYK
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.

@@ -80,54 +80,8 @@ pub struct ContentId {
     mcid: i32,
 }
 
-// Until the first owner is known, every slot is empty and the count
-// alone identifies the next MCID. Once materialized, slots includes
-// both the assigned owners and all outstanding holes.
-#[derive(Default)]
-struct Parents {
-    slots: Vec<Option<Ref>>,
-    remaining: usize,
-}
-impl Parents {
-    fn len(&self) -> usize {
-        self.slots.len().max(self.remaining)
-    }
-    fn bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Option<Ref>>()
-    }
-    fn materialize(&mut self) {
-        if self.slots.is_empty() {
-            self.slots.resize(self.remaining, None);
-        }
-    }
-    fn defer(&mut self) {
-        if !self.slots.is_empty() {
-            self.slots.push(None);
-        }
-        self.remaining += 1;
-    }
-    fn push(&mut self, owner: Ref) {
-        self.materialize();
-        self.slots.push(Some(owner));
-    }
-}
-
-struct PendingPage {
-    array: Ref,
-    parents: Parents,
-}
-impl PendingPage {
-    fn write(self, w: &mut Writer<impl Write>) -> Result<()> {
-        w.object(self.array, |c| {
-            c.indirect(self.array).array().items(
-                self.parents
-                    .slots
-                    .into_iter()
-                    .map(|id| id.expect("all parents assigned")),
-            );
-        })
-    }
-}
+mod parents;
+use parents::{Parents, PendingPage};
 
 /// Explicit table cell associations for PDF 1.6 and later.
 /// Identifiers are nonempty, document-unique UTF-8 byte strings.
@@ -951,22 +905,15 @@ impl<W: Write> Document<W> {
             .get_mut(&(page, stream))
             .ok_or_else(|| invalid("no pending marks for page"))?;
         let parents = &mut pending.parents;
-        if parents.slots.is_empty() {
-            parents.materialize();
-            tree.parent_bytes += parents.bytes();
-        }
-        let parent = &mut parents.slots[mcid as usize];
-        if parent.is_some() {
-            return Err(invalid("marked content already attached"));
-        }
-        *parent = Some(tag.id);
-        parents.remaining -= 1;
+        let before = parents.bytes();
+        parents.assign(mcid as usize, tag.id)?;
+        tree.parent_bytes += parents.bytes() - before;
         tree.open
             .get_mut(&tag.id)
             .unwrap()
             .children
             .push(Child::Content { page, stream, mcid }, &mut tree.child_bytes);
-        if parents.remaining == 0 {
+        if parents.complete() {
             tree.parent_bytes -= parents.bytes();
             tree.pending
                 .remove(&(page, stream))
@@ -1109,7 +1056,7 @@ impl Marks {
                 array: id,
                 parents: self.parents,
             };
-            if pending.parents.remaining == 0 {
+            if pending.parents.complete() {
                 pending.write(w)?;
             } else {
                 tree.parent_bytes += pending.parents.bytes();

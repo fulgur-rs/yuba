@@ -204,7 +204,7 @@ pub struct DocumentStats {
     /// Completed pages awaiting logical ownership of one or more marked sequences.
     pub pending_tag_pages: usize,
     /// Heap capacity in bytes of partially assigned MCID parent arrays for
-    /// completed pages and forms. Excludes lookup tables and open elements.
+    /// completed pages and forms. Excludes inline ranges, lookup tables and open elements.
     pub pending_tag_parent_bytes: usize,
 }
 

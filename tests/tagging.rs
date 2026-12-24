@@ -318,10 +318,11 @@ fn deferred_marks_preserve_reading_order_and_release_page_indices()
         spans.push((start, end));
     }
     assert_eq!(doc.stats().pending_tag_pages, 34);
-    assert!(doc.stats().pending_tag_parent_bytes > 0);
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
     let p = doc.tag(Some(&root), Tag::new(Role::P))?;
     for (i, (start, end)) in spans.into_iter().rev().enumerate() {
         doc.attach_tag(&p, &start)?;
+        assert!(doc.stats().pending_tag_parent_bytes > 0);
         assert!(doc.attach_tag(&p, &start).is_err());
         assert_eq!(doc.stats().pending_tag_pages, 34 - i);
         doc.attach_tag(&p, &end)?;
@@ -642,7 +643,7 @@ fn pagination_subtypes_are_versioned_and_balanced() -> std::io::Result<()> {
 }
 
 #[test]
-fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::io::Result<()> {
+fn deferred_pages_allocate_parent_arrays_only_for_disjoint_assignments() -> std::io::Result<()> {
     let mut doc = Document::new(std::io::sink())?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let mut pages = Vec::new();
@@ -662,6 +663,10 @@ fn fully_deferred_pages_allocate_parent_arrays_only_during_assignment() -> std::
     for mut marks in pages {
         let last = marks.pop().unwrap();
         doc.attach_tag(&paragraph, &last)?;
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+        assert!(doc.attach_tag(&paragraph, &last).is_err());
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+        doc.attach_tag(&paragraph, &marks.remove(0))?;
         let allocated = doc.stats().pending_tag_parent_bytes;
         assert!(allocated >= 20 * size_of::<Option<pdf_writer::Ref>>());
         assert!(doc.attach_tag(&paragraph, &last).is_err());
@@ -1391,6 +1396,55 @@ fn open_tag_child_storage_preserves_order() -> Result<(), Box<dyn std::error::Er
             .try_get_name()?,
         b"/Span"
     );
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn contiguous_parents_expand_in_both_directions_without_an_array()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let text = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let mut marks = Vec::new();
+    for i in 0..8 {
+        if (3..5).contains(&i) {
+            page.begin_tag(&text)?;
+        } else {
+            marks.push(page.begin_deferred_tag()?);
+        }
+        page.content().rect(i as f32, 1., 1., 1.).fill_nonzero();
+        page.end_mark()?;
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    for i in [2, 3, 1, 4, 5, 0] {
+        doc.attach_tag(&text, &marks[i])?;
+        assert!(doc.attach_tag(&root, &marks[i]).is_err());
+        assert_eq!(doc.stats().pending_tag_parent_bytes, 0);
+    }
+    assert_eq!(doc.stats().pending_tag_pages, 0);
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+    let p = tree
+        .try_get_key(b"/K")?
+        .try_get_key(b"/K")?
+        .try_get_array_item(0)?;
+    let parents = tree
+        .try_get_key(b"/ParentTree")?
+        .try_get_key(b"/Nums")?
+        .try_get_array_item(1)?;
+    assert_eq!(parents.try_get_array_n_items()?, 8);
+    for i in 0..8 {
+        assert!(parents.try_get_array_item(i)?.is_same_object_as(&p));
+    }
     assert!(!pdf.any_warnings());
     Ok(())
 }

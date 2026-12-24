@@ -216,7 +216,7 @@ impl<W: Write> Document<W> {
         let contents = data.form_data(&input, source.limits, self.writer.ascii && !compress)?;
         let single = data.single();
         // Only an existing filter chain needs its references collected.
-        let ascii = self.writer.ascii && single.is_some_and(|s| !s.content.is_ascii());
+        let ascii = self.writer.ascii && single.is_some() && contents.needs_ascii();
         let id = match reserved {
             Some(id) => id,
             None => self.reserve()?,

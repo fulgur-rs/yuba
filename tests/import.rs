@@ -1768,3 +1768,114 @@ fn indirect_resource_types_follow_the_same_drawing_rules() -> Test {
     }
     Ok(())
 }
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn file_import_starts_large_streams_before_fetching_their_bytes() -> Test {
+    use std::{
+        cell::Cell,
+        io::{self, Read, Seek, SeekFrom, Write},
+        rc::Rc,
+    };
+    struct Input(Cursor<Vec<u8>>, usize, Rc<Cell<bool>>);
+    impl Read for Input {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.0.position() as usize;
+            let n = self.0.read(buf)?;
+            if (pos..pos + n).contains(&self.1) && !self.2.get() {
+                return Err(io::Error::other("eager stream read"));
+            }
+            Ok(n)
+        }
+    }
+    impl Seek for Input {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    struct Sink(Vec<u8>, Rc<Cell<bool>>, bool);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.2 && self.1.get() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "payload sink closed",
+                ));
+            }
+            self.0.extend_from_slice(buf);
+            if self.0.ends_with(b"stream\n") {
+                self.1.set(true);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut input = source();
+    let page = input.page_iter().nth(1).unwrap();
+    let payload = b"%\xfa\xfb\n".repeat(65537);
+    let id = input.add_object(Stream::new(dictionary! {}, payload.clone()));
+    let page = input.get_dictionary_mut(page)?;
+    page.set("Contents", id);
+    page.set("Resources", dictionary! {});
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let mid = bytes.windows(8).position(|s| s == &payload[..8]).unwrap() + payload.len() / 2;
+    for ascii in [false, true] {
+        for append in [false, true] {
+            let started = Rc::new(Cell::new(false));
+            let sink = Sink(Vec::new(), started.clone(), false);
+            let mut doc = if ascii {
+                Document::new_ascii(sink, (1, 7))?
+            } else {
+                Document::new(sink)?
+            };
+            let mut src = doc.open_pdf_source(
+                Input(Cursor::new(bytes.clone()), mid, started),
+                Limits::default(),
+            )?;
+            if append {
+                doc.append_pdf_page(&mut src, 1)?;
+            } else {
+                doc.import_page(&mut src, 1)?;
+                doc.start_page(100., 100.)?.finish()?;
+            }
+            let result = doc.finish()?.0;
+            assert!(!ascii || result.is_ascii());
+            let output = lopdf::Document::load_mem(&result)?;
+            assert!(
+                output
+                    .objects
+                    .values()
+                    .filter_map(|v| v.as_stream().ok())
+                    .any(|s| s.get_plain_content().is_ok_and(|b| b == payload))
+            );
+        }
+    }
+    for read_failure in [false, true] {
+        let started = Rc::new(Cell::new(false));
+        let sink = Sink(Vec::new(), started.clone(), !read_failure);
+        let mut doc = Document::new(sink)?;
+        let gate = if read_failure {
+            Rc::new(Cell::new(false))
+        } else {
+            started.clone()
+        };
+        let mut src = doc.open_pdf_source(
+            Input(Cursor::new(bytes.clone()), mid, gate),
+            Limits::default(),
+        )?;
+        let err = doc.import_page(&mut src, 1).unwrap_err();
+        assert!(started.get());
+        if read_failure {
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert_eq!(err.to_string(), "eager stream read");
+        } else {
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(err.to_string(), "payload sink closed");
+        }
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}

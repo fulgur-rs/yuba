@@ -131,33 +131,82 @@ fn encode_groups(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()> {
-    // Only pad the final partial group, irrespective of read boundaries.
-    const N: usize = 32 * 1024;
-    let mut bytes = vec![0; N];
-    let mut encoded = Vec::with_capacity(N / 4 * 5);
-    let mut pending = 0;
-    loop {
-        let n = match input.read(&mut bytes[pending..]) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        let total = pending + n;
-        let complete = total / 4 * 4;
-        if complete > 0 {
-            encoded.clear();
-            encode_groups(&bytes[..complete], &mut encoded);
-            out.write_all(&encoded)?;
-            bytes.copy_within(complete..total, 0);
-        }
-        pending = total - complete;
-        if n == 0 {
-            encoded.clear();
-            encode_groups(&bytes[..pending], &mut encoded);
-            encoded.extend_from_slice(b"~>");
-            return out.write_all(&encoded);
+// Both pull readers and push pipelines can split a four-byte tuple.
+// Buffer only one encoding block and pad once at end of stream.
+const BLOCK: usize = 32 * 1024;
+pub(crate) struct Ascii85 {
+    bytes: Vec<u8>,
+    used: usize,
+    encoded: Vec<u8>,
+}
+
+impl Ascii85 {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: vec![0; BLOCK],
+            used: 0,
+            encoded: Vec::with_capacity(BLOCK / 4 * 5 + 2),
         }
     }
+
+    #[cfg(feature = "flpdf")]
+    pub(crate) fn push(&mut self, out: &mut dyn Write, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let n = bytes.len().min(BLOCK - self.used);
+            self.bytes[self.used..self.used + n].copy_from_slice(&bytes[..n]);
+            self.advance(out, n)?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, out: &mut dyn Write, n: usize) -> Result<()> {
+        self.used += n;
+        let complete = self.used / 4 * 4;
+        if complete != 0 {
+            self.encoded.clear();
+            encode_groups(&self.bytes[..complete], &mut self.encoded);
+            out.write_all(&self.encoded)?;
+            self.bytes.copy_within(complete..self.used, 0);
+            self.used -= complete;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self, out: &mut dyn Write) -> Result<()> {
+        self.encoded.clear();
+        encode_groups(&self.bytes[..self.used], &mut self.encoded);
+        self.encoded.extend_from_slice(b"~>");
+        out.write_all(&self.encoded)
+    }
+}
+
+fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()> {
+    let mut encoder = Ascii85::new();
+    loop {
+        match input.read(&mut encoder.bytes[encoder.used..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => return encoder.finish(out),
+            result => encoder.advance(out, result?)?,
+        }
+    }
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn push_ascii85_handles_partial_groups_across_callbacks() -> Result<()> {
+    let mut bytes = vec![0; BLOCK + 3];
+    bytes[2..].fill(255);
+    for n in [1, 3, 7, BLOCK - 1, BLOCK + 1] {
+        let mut encoder = Ascii85::new();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(n) {
+            encoder.push(&mut out, chunk)?;
+        }
+        encoder.finish(&mut out)?;
+        assert_eq!(out, ascii85(&bytes)?);
+    }
+    Ok(())
 }
 
 fn digits(group: [u8; 4]) -> [u8; 5] {

@@ -9,7 +9,11 @@ use std::{
     rc::Rc,
 };
 
+mod raw;
+pub(super) use raw::Raw;
+
 pub(super) trait ReadSource {
+    fn pipe(&mut self, id: ObjectId, sink: &mut dyn flpdf::Pipeline) -> Result<()>;
     fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document>;
     fn resource(&mut self, id: ObjectId) -> Result<Object>;
     fn segment(&mut self, id: ObjectId) -> Result<Stream>;
@@ -51,6 +55,10 @@ fn checked<T>(failure: &Failure, result: Result<T>) -> Result<T> {
 }
 
 impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
+    fn pipe(&mut self, id: ObjectId, sink: &mut dyn flpdf::Pipeline) -> Result<()> {
+        checked(&self.1, self.0.pipe(id, sink))
+    }
+
     fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document> {
         checked(&self.1, self.0.page(id, mode))
     }
@@ -237,18 +245,39 @@ fn dict(h: &Handle, depth: usize, stream: bool) -> Result<Dictionary> {
     Ok(out)
 }
 
-fn stream(h: &Handle, read: bool) -> Result<Stream> {
+enum Fetch {
+    Reference,
+    Copy,
+    Decode,
+}
+
+fn stream(h: &Handle, fetch: Fetch) -> Result<Stream> {
     if h.type_name().map_err(malformed)? != "stream" {
         return Err(invalid("expected PDF stream"));
     }
     // Appending queues the stream by reference. Its dictionary and bytes
     // are checked together when the graph copier reaches that reference.
-    if !read {
+    if matches!(fetch, Fetch::Reference) {
         return Ok(Stream::new(Dictionary::new(), Vec::new()));
     }
-    let dict = dict(&h.try_get_stream_dict().map_err(malformed)?, 0, true)?;
+    let header = h.try_get_stream_dict().map_err(malformed)?;
+    let dict = dict(&header, 0, true)?;
     if dict.has(b"F") {
         return Err(invalid("external PDF stream"));
+    }
+    if matches!(fetch, Fetch::Copy) {
+        let length = header
+            .try_get_key(b"/Length")
+            .map_err(malformed)?
+            .try_get_int_value()
+            .map_err(malformed)?;
+        if length >= crate::writer::BATCH_BYTES as i64 {
+            // Keep the source length with the dictionary for Raw::new.
+            i32::try_from(length).map_err(malformed)?;
+            let mut stream = Stream::new(dict, Vec::new());
+            stream.dict.set("Length", length);
+            return Ok(stream);
+        }
     }
     let bytes = Rc::unwrap_or_clone(h.get_raw_stream_data().map_err(malformed)?);
     Ok(Stream::new(dict, bytes))
@@ -285,10 +314,21 @@ fn resolve_parameters(
 }
 
 impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
+    fn pipe(&mut self, id: ObjectId, sink: &mut dyn flpdf::Pipeline) -> Result<()> {
+        let h = self.get_object_handle(ObjectRef::new(id.0, id.1));
+        if !h
+            .pipe_stream_data(sink, &mut false, 0, flpdf::DecodeLevel::None, true, false)
+            .map_err(malformed)?
+        {
+            return Err(invalid("cannot copy raw PDF stream"));
+        }
+        check(self)
+    }
+
     fn resource(&mut self, key: ObjectId) -> Result<Object> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
         let obj = if h.type_name().map_err(malformed)? == "stream" {
-            Object::Stream(stream(&h, true)?)
+            Object::Stream(stream(&h, Fetch::Copy)?)
         } else {
             value(&h, 0, true)?
         };
@@ -298,7 +338,7 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
 
     fn segment(&mut self, key: ObjectId) -> Result<Stream> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
-        let mut content = stream(&h, true)?;
+        let mut content = stream(&h, Fetch::Decode)?;
         resolve_parameters(self, &mut content)?;
         check(self)?;
         Ok(content)
@@ -357,7 +397,10 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                                 input.objects.entry(r)
                             {
                                 // Split forms fetch each payload during validation.
-                                let content = stream(&item, read)?;
+                                let content = stream(
+                                    &item,
+                                    if read { Fetch::Copy } else { Fetch::Reference },
+                                )?;
                                 entry.insert(Object::Stream(content));
                             }
                             refs.push(Object::Reference(r));

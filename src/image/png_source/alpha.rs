@@ -54,6 +54,9 @@ impl<'a> Rows<'a> {
         use Plane::*;
         let rgb = format == PixelFormat::Rgba;
         let extract: Extract = match (rgb, depth, plane) {
+            (_, Depth::Eight, Color) if format == PixelFormat::Rgb => {
+                |line, out| out.extend_from_slice(line)
+            }
             (true, Depth::Eight, Color) => extract::<4, 0, 3>,
             (true, Depth::Eight, Alpha) => opacity::<4>,
             (false, Depth::Eight, Color) => extract::<2, 0, 1>,

@@ -238,6 +238,9 @@ impl<W: Write> Page<'_, W> {
         }
         let key = format!("Pdf{}", form.id.get());
         self.bind_xobject(&key, form.id)?;
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.form(form.id, PageBox::new(0., 0., form.size[0], form.size[1]))?;
+        }
         self.content()
             .save_state()
             .transform([sx, 0., 0., sy, bounds.x1, bounds.y1])

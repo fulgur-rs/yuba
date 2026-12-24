@@ -91,6 +91,16 @@ impl<W: Write> Page<'_, W> {
     pub fn begin_artifact_with(&mut self, properties: Artifact<'_>) -> Result<()> {
         self.check_sequence()?;
         properties.validate(self.doc.version())?;
+        if self.doc.version() == (1, 7)
+            && matches!(properties.kind, Some(ArtifactType::Background))
+            && !properties.attached.is_empty()
+            && let Some(r) = properties.bounds
+        {
+            let page = self.drawing.media();
+            if r.x1 > page.x1 || r.y1 > page.y1 || r.x2 < page.x2 || r.y2 < page.y2 {
+                return Err(invalid("attached background must cover the page"));
+            }
+        }
         let Artifact {
             kind,
             subtype,

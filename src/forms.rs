@@ -211,6 +211,9 @@ impl<W: Write> Page<'_, W> {
     }
 
     fn record_widget(&mut self, index: usize, id: Ref, tag: Option<&TagId>, area: Rect) {
+        if let Some(fit) = &mut self.drawing.fit {
+            fit.include(area);
+        }
         self.doc.check_widget(id, tag, area, self.drawing.crop());
         self.doc.fields.as_mut().unwrap().add_widget(index, id);
     }

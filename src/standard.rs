@@ -146,7 +146,7 @@ impl<W: Write> Page<'_, W> {
         if text.chars().any(|c| encode(c).is_none()) {
             return Err(invalid("text outside WinAnsi"));
         }
-        self.standard_run(font, size, origin, !text.is_empty(), |page| {
+        self.standard_run(font, size, origin, text.chars().count(), |page| {
             let mut codes = text.chars().filter_map(encode);
             let mut block = [0u8; SEGMENT_GLYPHS];
             loop {
@@ -172,7 +172,7 @@ impl<W: Write> Page<'_, W> {
         origin: [f32; 2],
         codes: &[u8],
     ) -> Result<()> {
-        self.standard_run(font, size, origin, !codes.is_empty(), |page| {
+        self.standard_run(font, size, origin, codes.len(), |page| {
             page.standard_chunk(codes)
         })
     }
@@ -182,13 +182,13 @@ impl<W: Write> Page<'_, W> {
         font: StandardFont,
         size: f32,
         [x, y]: [f32; 2],
-        nonempty: bool,
+        count: usize,
         show: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         if !size.is_finite() || size <= 0. || !x.is_finite() || !y.is_finite() {
             return Err(invalid("invalid standard font placement"));
         }
-        if !nonempty {
+        if count == 0 {
             return Ok(());
         }
         if self.drawing.standard_fonts & font.bit() == 0 {
@@ -196,6 +196,17 @@ impl<W: Write> Page<'_, W> {
         }
         let key = Name(font.name().as_bytes());
         self.drawing.standard_fonts |= font.bit();
+        if let Some(fit) = &mut self.drawing.fit {
+            // Viewer-supplied fonts have no embedded outlines. Reserve a
+            // conservative em envelope for the run, including overhang.
+            fit.begin_text();
+            let right = size * (1. + 1.5 * count as f32);
+            fit.glyph(
+                pdf_writer::Rect::new(x - size, y - size, x + right, y + 1.5 * size),
+                -size,
+                right,
+            )?;
+        }
         self.content()
             .begin_text()
             .set_font(key, size)

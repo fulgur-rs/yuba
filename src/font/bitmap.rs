@@ -31,6 +31,11 @@ struct Entry {
 
 const CAPACITY: usize = 255;
 
+pub(super) fn extent(banks: &[Bank], cid: u16) -> [f32; 4] {
+    let i = usize::from(cid);
+    banks[i / CAPACITY].entries[i % CAPACITY].bounds
+}
+
 pub(super) fn bank_ref(banks: &[Bank], cid: u16) -> Option<Ref> {
     banks
         .get(usize::from(cid) / CAPACITY)

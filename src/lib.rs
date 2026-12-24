@@ -15,11 +15,12 @@ mod gradient;
 mod image;
 #[cfg(feature = "pdf")]
 pub mod import;
+mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{
-    ImageId, ImageOptions, JpegMetadata, PixelFormat, gif_icc_bytes, image_orientation,
-    jpeg_metadata,
+    ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, SampleDepth, gif_icc_bytes,
+    image_orientation, jpeg_metadata,
 };
 mod labels;
 pub mod layout;
@@ -204,7 +205,7 @@ pub struct DocumentStats {
     /// Completed pages awaiting logical ownership of one or more marked sequences.
     pub pending_tag_pages: usize,
     /// Heap capacity in bytes of partially assigned MCID parent arrays for
-    /// completed pages and forms. Excludes lookup tables and open elements.
+    /// completed pages and forms. Excludes inline ranges, lookup tables and open elements.
     pub pending_tag_parent_bytes: usize,
 }
 
@@ -338,9 +339,13 @@ impl<W: Write> Document<W> {
         self.open = true;
         Ok(Page::new(self, settings))
     }
-    /// Compress newly generated page contents.
+    /// Compress newly generated page contents. Disabling compression
+    /// releases the reusable compressor for small content streams.
     pub fn compress_content(&mut self, enabled: bool) {
         self.compress = enabled;
+        if !enabled {
+            self.writer.release_encoder();
+        }
     }
     /// Compress embedded outline font programs and their ToUnicode maps.
     ///

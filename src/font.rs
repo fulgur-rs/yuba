@@ -894,6 +894,15 @@ impl<W: Write> Page<'_, W> {
         let bitmap = font.bitmap_only();
         let layered = !bitmap && font.color.is_some() && !matches!(mode, GlyphPaint::Invisible);
         let special_paint = !matches!(mode, GlyphPaint::Fill);
+        // Parse only on fitted pages. Retain the shared source across mutable
+        // font operations, including a flush in the middle of a text object.
+        let source_data =
+            (self.drawing.fit.is_some() && !bitmap && !matches!(mode, GlyphPaint::Invisible))
+                .then(|| font.data.clone());
+        let measure = source_data
+            .as_ref()
+            .map(|data| face_instance(data.as_ref().as_ref(), font.index, &font.axes).map(Box::new))
+            .transpose()?;
         if bitmap && matches!(mode, GlyphPaint::Stroke(_) | GlyphPaint::FillStroke(_)) {
             return Err(invalid("bitmap fonts cannot be stroked"));
         }
@@ -950,6 +959,9 @@ impl<W: Write> Page<'_, W> {
         }
         let mut in_text = !layered;
         if in_text {
+            if let Some(fit) = &mut self.drawing.fit {
+                fit.begin_text();
+            }
             self.drawing.content.begin_text();
         }
         if !bitmap && !layered {
@@ -1082,6 +1094,9 @@ impl<W: Write> Page<'_, W> {
             if !in_text || bank_ref != active_bank {
                 pending.flush(content);
                 if !in_text {
+                    if let Some(fit) = &mut self.drawing.fit {
+                        fit.begin_text();
+                    }
                     content.begin_text();
                 }
                 if let Some(r) = bank_ref {
@@ -1095,6 +1110,51 @@ impl<W: Write> Page<'_, W> {
                 }
                 active_bank = bank_ref;
                 in_text = true;
+            }
+            if let Some(fit) = &mut self.drawing.fit
+                && artwork.is_none()
+                && !matches!(mode, GlyphPaint::Invisible)
+            {
+                let bounds = if let Some(face) = &measure {
+                    face.glyph_bounding_box(GlyphId(g.id)).map(|r| {
+                        (
+                            [
+                                r.x_min as f32,
+                                r.y_min as f32,
+                                r.x_max as f32,
+                                r.y_max as f32,
+                            ],
+                            size / f32::from(face.units_per_em()),
+                        )
+                    })
+                } else if let Encoding::Bitmap { banks, .. } = &font.encoding {
+                    Some((bitmap::extent(banks, cid), size / 1000.))
+                } else {
+                    None
+                };
+                if let Some(([l, b, r, t], scale)) = bounds
+                    && r > l
+                    && t > b
+                {
+                    let pad = match mode {
+                        GlyphPaint::Stroke(s) | GlyphPaint::FillStroke(s) => {
+                            0.5 * s.width * s.miter_limit.max(std::f32::consts::SQRT_2)
+                        }
+                        _ => 0.,
+                    };
+                    let origin = if vertical { 0.5 * size } else { 0. };
+                    fit.glyph(
+                        Rect::new(
+                            g.x + l * scale - pad,
+                            g.y + b * scale - pad,
+                            g.x + r * scale + pad,
+                            g.y + t * scale + pad,
+                        ),
+                        l * scale - origin,
+                        r * scale - origin,
+                    )
+                    .inspect_err(|_| self.doc.writer.invalidate())?;
+                }
             }
             if artwork.is_some() {
                 content.set_text_rendering_mode(TextRenderingMode::Invisible);

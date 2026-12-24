@@ -154,14 +154,17 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             Ok(())
         }
     }
-    for ascii in [false, true] {
-        for (kind, stride, alpha) in [
-            (PixelFormat::Rgb, 3, false),
-            (PixelFormat::Cmyk, 4, false),
-            (PixelFormat::Rgba, 4, true),
-            (PixelFormat::GrayAlpha, 2, true),
-            (PixelFormat::Gray, 1, false),
+    for (ascii, sample) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        for (kind, stride, alpha, encoded) in [
+            (PixelFormat::Rgb, 3, false, false),
+            (PixelFormat::Cmyk, 4, false, false),
+            (PixelFormat::Rgba, 4, true, false),
+            (PixelFormat::GrayAlpha, 2, true, false),
+            (PixelFormat::Gray, 1, false, false),
+            (PixelFormat::Rgba, 4, true, true),
+            (PixelFormat::GrayAlpha, 2, true, true),
         ] {
+            let stride = stride * sample;
             let mut doc = if ascii {
                 Document::new_ascii(Output::default(), (1, 7))?
             } else {
@@ -172,11 +175,52 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             }
             let mut pixels = vec![0; 257 * 331 * stride];
             blake3::Hasher::new().finalize_xof().fill(&mut pixels);
-            let id = doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?;
-            assert_eq!(
-                id,
-                doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?
-            );
+            let png_id = if encoded {
+                let mut bytes = Vec::new();
+                let mut encoder = png::Encoder::new(&mut bytes, 257, 331);
+                encoder.set_color(if kind == PixelFormat::Rgba {
+                    png::ColorType::Rgba
+                } else {
+                    png::ColorType::GrayscaleAlpha
+                });
+                encoder.set_depth(if sample == 1 {
+                    png::BitDepth::Eight
+                } else {
+                    png::BitDepth::Sixteen
+                });
+                encoder.write_header()?.write_image_data(&pixels)?;
+                Some(doc.register_image_with_options(
+                    &bytes,
+                    Default::default(),
+                    yuba::ImageOptions {
+                        interpolate: true,
+                        profile: None,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let mut register = || {
+                if sample == 1 {
+                    doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)
+                } else {
+                    doc.register_pixels16_be(
+                        257,
+                        331,
+                        kind,
+                        &pixels,
+                        yuba::ImageOptions {
+                            interpolate: true,
+                            profile: None,
+                        },
+                    )
+                }
+            };
+            let id = register()?;
+            if let Some(png_id) = png_id {
+                assert_eq!(png_id, id);
+            }
+            assert_eq!(id, register()?);
             let mut page = doc.start_page(257., 331.)?;
             page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
             page.finish()?;
@@ -196,20 +240,29 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
                     if obj.type_name()? == "stream" {
                         let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
                         if data.len() >= 257 * 331 {
-                            planes.push((obj.try_get_stream_dict()?, data));
+                            let dict = obj.try_get_stream_dict()?;
+                            assert_eq!(
+                                dict.try_get_key(b"/BitsPerComponent")?
+                                    .try_get_int_value()?,
+                                (8 * sample) as i64
+                            );
+                            planes.push((dict, data));
                         }
                     }
                 }
             }
             assert_eq!(planes.len(), 1 + usize::from(alpha));
-            let channels = stride - usize::from(alpha);
+            let channels = stride - sample * usize::from(alpha);
             let color: Vec<_> = pixels
                 .chunks_exact(stride)
                 .flat_map(|p| p[..channels].iter().copied())
                 .collect();
             let (image, _) = planes.iter().find(|(_, p)| p.as_slice() == color).unwrap();
             if alpha {
-                let mask: Vec<_> = pixels.chunks_exact(stride).map(|p| p[channels]).collect();
+                let mask: Vec<_> = pixels
+                    .chunks_exact(stride)
+                    .flat_map(|p| p[channels..].iter().copied())
+                    .collect();
                 assert_eq!(
                     image
                         .try_get_key(b"/ColorSpace")?
@@ -346,7 +399,22 @@ fn archival_binary_masks_preserve_row_padding_and_polarity()
                 }
             }
         }
+        let png_id = if format == PixelFormat::GrayAlpha {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 9, rows);
+            encoder.set_color(png::ColorType::GrayscaleAlpha);
+            encoder.write_header()?.write_image_data(&pixels)?;
+            Some(
+                page.register_sized_image(&bytes, Default::default(), Default::default())?
+                    .0,
+            )
+        } else {
+            None
+        };
         let id = page.register_pixels_with_options(9, rows, format, &pixels, Default::default())?;
+        if let Some(png_id) = png_id {
+            assert_eq!(id, png_id);
+        }
         page.draw_image(id, PageBox::new(0., y, 180., y + 40.))?;
     }
     page.finish()?;
@@ -1393,5 +1461,321 @@ fn unique_image_output_does_not_depend_on_cache_size() -> std::io::Result<()> {
     let full = render(None)?;
     assert_eq!(full, render(Some(0))?);
     assert_eq!(full, render(Some(5))?);
+    Ok(())
+}
+
+#[test]
+fn separate_planes_validate_before_registration() -> std::io::Result<()> {
+    use yuba::{PixelPlanes, SampleDepth};
+    let mut doc = Document::new(Vec::new())?;
+    let base = PixelPlanes {
+        width: 2,
+        height: 1,
+        format: PixelFormat::Cmyk,
+        depth: SampleDepth::Eight,
+        colors: &[1; 8],
+        alpha: Some(&[0, 128]),
+    };
+    let before = doc.stats().objects;
+    for bad in [
+        PixelPlanes {
+            alpha: Some(&[0]),
+            ..base
+        },
+        PixelPlanes {
+            alpha: Some(&[0; 3]),
+            ..base
+        },
+        PixelPlanes {
+            colors: &[1; 7],
+            ..base
+        },
+        PixelPlanes {
+            format: PixelFormat::Rgba,
+            ..base
+        },
+        PixelPlanes {
+            format: PixelFormat::GrayAlpha,
+            colors: &[1; 4],
+            ..base
+        },
+        PixelPlanes {
+            width: i32::MAX as u32,
+            height: i32::MAX as u32,
+            depth: SampleDepth::Sixteen,
+            ..base
+        },
+    ] {
+        assert!(doc.register_pixel_planes(bad, Default::default()).is_err());
+    }
+    assert_eq!(doc.stats().objects, before);
+    let mut old = Document::new_ascii(Vec::new(), (1, 4))?;
+    let wide = PixelPlanes {
+        depth: SampleDepth::Sixteen,
+        colors: &[1; 16],
+        alpha: Some(&[255, 255, 255, 254]),
+        ..base
+    };
+    let before = old.stats().objects;
+    assert!(old.register_pixel_planes(wide, Default::default()).is_err());
+    assert_eq!(old.stats().objects, before);
+    doc.register_pixel_planes(wide, Default::default())?;
+    doc.register_pixel_planes(
+        PixelPlanes {
+            alpha: Some(&[255; 4]),
+            ..wide
+        },
+        Default::default(),
+    )?;
+    let id = doc.register_pixel_planes(base, Default::default())?;
+    let opaque = doc.register_pixel_planes(
+        PixelPlanes {
+            alpha: None,
+            ..base
+        },
+        Default::default(),
+    )?;
+    assert_eq!(
+        opaque,
+        doc.register_pixels(2, 1, PixelFormat::Cmyk, base.colors)?
+    );
+    assert_ne!(id, opaque);
+    assert_ne!(
+        id,
+        doc.register_pixel_planes(
+            PixelPlanes {
+                alpha: Some(&[0, 129]),
+                ..base
+            },
+            Default::default()
+        )?
+    );
+    let mut page = doc.start_page(10., 10.)?;
+    assert_eq!(id, page.register_pixel_planes(base, Default::default())?);
+    page.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).matches("/SMask ").count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn separate_cmyk_planes_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{PixelPlanes, SampleDepth};
+    for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+        let sample = depth as usize / 8;
+        let mut colors = vec![0; 257 * 331 * 4 * sample];
+        let mut alpha = vec![0; 257 * 331 * sample];
+        let mut random = blake3::Hasher::new().finalize_xof();
+        random.fill(&mut colors);
+        random.fill(&mut alpha);
+        for ascii in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Vec::new(), (1, 5))?
+            } else {
+                Document::new(Vec::new())?
+            };
+            let planes = PixelPlanes {
+                width: 257,
+                height: 331,
+                format: PixelFormat::Cmyk,
+                depth,
+                colors: &colors,
+                alpha: Some(&alpha),
+            };
+            let profile = doc.register_icc_profile(yuba::SRGB)?;
+            let options = yuba::ImageOptions {
+                interpolate: true,
+                profile: None,
+            };
+            assert!(
+                doc.register_pixel_planes(
+                    planes,
+                    yuba::ImageOptions {
+                        profile: Some(profile),
+                        ..options
+                    }
+                )
+                .is_err()
+            );
+            let id = doc.register_pixel_planes(planes, options)?;
+            let mut page = doc.start_page(257., 331.)?;
+            page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
+            page.finish()?;
+            let bytes = doc.finish()?;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = flpdf::Pdf::open_with_options(
+                std::io::Cursor::new(bytes),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            let mut found = 0;
+            for (id, entry) in pdf.get_xref_table() {
+                if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                    continue;
+                }
+                let obj = pdf.get_object_handle(id);
+                if obj.type_name()? != "stream" {
+                    continue;
+                }
+                let dict = obj.try_get_stream_dict()?;
+                let mask = dict.try_get_key(b"/SMask")?;
+                if mask.is_null() {
+                    continue;
+                }
+                found += 1;
+                for (plane, space, expected) in [
+                    (&obj, b"DeviceCMYK".as_slice(), &colors),
+                    (&mask, b"DeviceGray".as_slice(), &alpha),
+                ] {
+                    let d = plane.try_get_stream_dict()?;
+                    assert_eq!(d.try_get_key(b"/ColorSpace")?.as_name().unwrap(), space);
+                    assert_eq!(
+                        d.try_get_key(b"/BitsPerComponent")?.try_get_int_value()?,
+                        depth as i64
+                    );
+                    assert_eq!(
+                        plane
+                            .get_stream_data(flpdf::DecodeLevel::Generalized)?
+                            .as_slice(),
+                        expected.as_slice()
+                    );
+                }
+            }
+            assert_eq!(found, 1);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn separate_alpha_blends_straight_colors() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{PixelPlanes, SampleDepth};
+    for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+        let sample = depth as usize / 8;
+        let colors = [255, 0, 0]
+            .repeat(3)
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, sample))
+            .collect::<Vec<_>>();
+        let alpha = [0, 128, 255]
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, sample))
+            .collect::<Vec<_>>();
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_pixel_planes(
+            PixelPlanes {
+                width: 3,
+                height: 1,
+                format: PixelFormat::Rgb,
+                depth,
+                colors: &colors,
+                alpha: Some(&alpha),
+            },
+            Default::default(),
+        )?;
+        let mut page = doc.start_page(90., 30.)?;
+        page.content()
+            .set_fill_rgb(0., 1., 0.)
+            .rect(0., 0., 90., 30.)
+            .fill_nonzero();
+        page.draw_image(id, PageBox::new(0., 0., 90., 30.))?;
+        page.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            90,
+            30,
+            &[
+                (15, 15, [0, 255, 0]),
+                (45, 15, [128, 127, 0]),
+                (75, 15, [255, 0, 0]),
+            ],
+            2,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pixel_identity_crosses_alpha_layouts_in_both_orders() -> std::io::Result<()> {
+    use yuba::{ImageOptions, PixelPlanes, SampleDepth};
+    for (format, packed, channels) in [
+        (PixelFormat::Rgb, PixelFormat::Rgba, 3),
+        (PixelFormat::Gray, PixelFormat::GrayAlpha, 1),
+    ] {
+        for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+            let sample = depth as usize / 8;
+            let stride = (channels + 1) * sample;
+            let mut data = vec![0; 8193 * stride];
+            blake3::Hasher::new().finalize_xof().fill(&mut data);
+            let colors: Vec<_> = data
+                .chunks_exact(stride)
+                .flat_map(|p| p[..channels * sample].iter().copied())
+                .collect();
+            let mut alpha: Vec<_> = data
+                .chunks_exact(stride)
+                .flat_map(|p| p[channels * sample..].iter().copied())
+                .collect();
+            for first in [false, true] {
+                let mut doc = Document::new(Vec::new())?;
+                let separate = PixelPlanes {
+                    width: 8193,
+                    height: 1,
+                    format,
+                    depth,
+                    colors: &colors,
+                    alpha: Some(&alpha),
+                };
+                let combined = PixelPlanes {
+                    format: packed,
+                    colors: &data,
+                    alpha: None,
+                    ..separate
+                };
+                let (a, b) = if first {
+                    (separate, combined)
+                } else {
+                    (combined, separate)
+                };
+                let id = doc.register_pixel_planes(a, Default::default())?;
+                assert_eq!(doc.register_pixel_planes(b, Default::default())?, id);
+                assert_eq!(doc.stats().images, 1);
+                assert_ne!(
+                    doc.register_pixel_planes(
+                        b,
+                        ImageOptions {
+                            interpolate: true,
+                            profile: None
+                        }
+                    )?,
+                    id
+                );
+                *alpha.last_mut().unwrap() ^= 1;
+                assert_ne!(
+                    doc.register_pixel_planes(
+                        PixelPlanes {
+                            width: 8193,
+                            height: 1,
+                            format,
+                            depth,
+                            colors: &colors,
+                            alpha: Some(&alpha)
+                        },
+                        Default::default()
+                    )?,
+                    id
+                );
+                *alpha.last_mut().unwrap() ^= 1;
+            }
+        }
+    }
     Ok(())
 }

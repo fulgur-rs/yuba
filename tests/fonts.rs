@@ -960,3 +960,83 @@ fn outline_culling_keeps_crossing_and_touching_glyphs() -> std::io::Result<()> {
     assert_eq!(pdf.windows(3).filter(|s| *s == b" m\n").count(), 3);
     Ok(())
 }
+
+#[test]
+fn large_uncompressed_font_uses_bounded_writes() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Default)]
+    struct Sink(Vec<u8>, usize);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1 = self.1.max(bytes.len());
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The subsetter preserves the control value table. Exercise a large
+    // binary program without relying on a particular installed font.
+    let values = vec![0xab; 120_000];
+    let face = test_font::fixture(vec![(b"cvt ", values.clone())]);
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(Sink::default(), (1, 7))?
+        } else {
+            Document::new(Sink::default())?
+        };
+        let font = doc.register_font(face.clone(), 0, &[])?;
+        let mut page = doc.start_page(120., 120.)?;
+        page.draw_glyphs(
+            font,
+            12.,
+            &[Glyph {
+                id: 1,
+                x: 10.,
+                y: 20.,
+                text: "語",
+            }],
+        )?;
+        page.finish()?;
+        doc.finish_fonts()?;
+        let Sink(bytes, largest) = doc.finish()?;
+        assert!(largest <= 64 * 1024, "largest write {largest}");
+        if ascii {
+            assert!(bytes.is_ascii());
+        }
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut programs = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream" {
+                continue;
+            }
+            let dict = obj.try_get_stream_dict()?;
+            if let Some(n) = dict.try_get_key(b"/Length1")?.as_integer() {
+                let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+                assert_eq!(n as usize, data.len());
+                let subset = ttf_parser::Face::parse(&data, 0)?;
+                assert_eq!(
+                    subset
+                        .raw_face()
+                        .table(ttf_parser::Tag::from_bytes(b"cvt ")),
+                    Some(values.as_slice())
+                );
+                programs += 1;
+            }
+        }
+        assert_eq!(programs, 1);
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

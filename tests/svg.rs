@@ -564,3 +564,61 @@ fn filtered_text_is_selectable_once() -> Result<(), Box<dyn std::error::Error>> 
         );
     })
 }
+
+fn transformed_shapes(limit: usize) -> std::io::Result<Vec<u8>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20">
+        <g transform="translate(10 0)"><rect width="20" height="20" fill="red"/>
+        <rect x="10" width="20" height="20" fill="blue"/></g>
+        <g transform="translate(50 0)" opacity=".5"><rect width="20" height="20" fill="red"/>
+        <rect x="10" width="20" height="20" fill="blue"/></g>
+        <path d="M90 0h10v20h-10z" fill="lime"/></svg>"#,
+        &usvg::Options::default(),
+    )
+    .unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 20.)?;
+    page.draw_svg(
+        &tree,
+        PageBox::new(0., 0., 100., 20.),
+        &Options {
+            max_nodes: Some(limit),
+            ..Default::default()
+        },
+    )?;
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn inline_solid_svg_groups_preserve_node_budget() -> std::io::Result<()> {
+    assert!(transformed_shapes(6).is_err());
+    let pdf = transformed_shapes(7)?;
+    // Only the SVG root and the opacity layer require form resources.
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches("/Subtype /Form")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn inline_solid_svg_groups_keep_transforms_local() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        transformed_shapes(7)?,
+        100,
+        20,
+        &[
+            (5, 10, [255; 3]),
+            (15, 10, [255, 0, 0]),
+            (25, 10, [0, 0, 255]),
+            (55, 10, [255, 127, 127]),
+            (65, 10, [127, 127, 255]),
+            (95, 10, [0, 255, 0]),
+        ],
+        2,
+    )
+}

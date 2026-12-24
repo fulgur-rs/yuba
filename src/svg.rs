@@ -53,6 +53,30 @@ fn bounds(r: usvg::NonZeroRect) -> PageBox {
     PageBox::new(r.left(), r.top(), r.right(), r.bottom())
 }
 
+// Keep large paths in separate streams so their commands can be released
+// before the parent finishes. Only leaf groups qualify, keeping the added
+// graphics stack depth constant. Patterns need their own coordinate space.
+fn inline_shapes(group: &usvg::Group) -> bool {
+    if group.should_isolate() {
+        return false;
+    }
+    // A small path needs roughly as many uncompressed bytes as a form
+    // dictionary and its resource entry. Larger groups still render as forms.
+    const INLINE_POINTS: usize = 32;
+    let mut points = 0;
+    group.children().iter().all(|node| {
+        let usvg::Node::Path(path) = node else {
+            return false;
+        };
+        points += path.data().points().len();
+        points <= INLINE_POINTS
+            && path.stroke().is_none()
+            && path.fill().is_some_and(|f| {
+                f.opacity().get() == 1. && matches!(f.paint(), usvg::Paint::Color(_))
+            })
+    })
+}
+
 /// A reusable SVG Form XObject. The handle owns no tree or drawing commands.
 #[derive(Debug)]
 pub struct RegisteredSvg {
@@ -163,6 +187,14 @@ impl<W: Write> Page<'_, W> {
                             if has_text && !options.outline_text {
                                 fonts.filtered(self, db, g)?;
                             }
+                        }
+                        usvg::Node::Group(g) if !clip && inline_shapes(g) => {
+                            crate::PageSettings::new(bounds(g.layer_bounding_box())).validate()?;
+                            self.content()
+                                .save_state()
+                                .transform(paint::matrix(g.transform()));
+                            tasks.push(Task::Restore(db));
+                            tasks.push(Task::Children(g.children().iter(), false));
                         }
                         usvg::Node::Group(g) => tasks.push(Task::Enter(g, clip)),
                         usvg::Node::Text(t) => {

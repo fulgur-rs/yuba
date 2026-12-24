@@ -122,6 +122,38 @@ mod external {
         Ok(())
     }
     #[test]
+    #[ignore = "requires veraPDF"]
+    fn checked_xref_stream() -> Result<(), Box<dyn std::error::Error>> {
+        for targets in [
+            Targets::UA1,
+            Targets {
+                archive: Some(PdfA::A2a),
+                ua1: true,
+            },
+            Targets {
+                archive: Some(PdfA::A4),
+                ua1: false,
+            },
+        ] {
+            let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            doc.use_xref_stream()?;
+            doc.tag(None, Tag::new(Role::Document))?;
+            doc.start_page(100., 100.)?.finish()?;
+            let metadata = Metadata {
+                title: Some("Index"),
+                language: Some("en"),
+                created: Some("2026-02-01".parse()?),
+                ..Default::default()
+            };
+            let (bytes, issues) = doc.finish_checked(&metadata, Mode::Report, |_| {})?;
+            assert!(issues.is_empty(), "{targets:?} {issues:?}");
+            assert!(bytes.windows(11).any(|s| s == b"/Type /XRef"));
+            assert!(bytes.windows(6).any(|s| s == b"/ID [<"));
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires veraPDF and a Japanese font"]
     fn standard_roles_with_japanese_text() -> Result<(), Box<dyn std::error::Error>> {
         use yuba::Role2;

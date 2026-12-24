@@ -1,6 +1,6 @@
 # Streaming PDF output
 
-[All guides](../README.md#guides) · [Writing pages](#writing-pages) · [Large pages and resource usage](#large-pages-and-resource-usage) · [ASCII output](#ascii-output) · [Implementation notes](#implementation-notes)
+[All guides](../README.md#guides) · [Writing pages](#writing-pages) · [Large pages and resource usage](#large-pages-and-resource-usage) · [Cross-reference streams](#cross-reference-streams) · [ASCII output](#ascii-output) · [Implementation notes](#implementation-notes)
 
 ## Writing pages
 
@@ -40,11 +40,17 @@ When a page content stream, form or tiling pattern reaches 64 KiB, Yuba writes i
 
 For text-heavy pages, `page.stream_text()` streams chunks as the glyph count exceeds 1,024. `draw_glyphs_iter` accepts positioned glyphs directly from an iterator. Text objects stay open across chunk boundaries. For shapes, call `page.flush_content()?` between drawing commands to continue on the same page. Neither chunking method works inside Form XObjects.
 
-Chunking reduces working buffer size. Yuba imposes no additional fixed page count or output size limit. Total memory still depends on text per glyph, shapes, images and fonts. Each stream retains a reference and an index entry.
+Chunking reduces working buffer size. The page count and file size are subject to the limits below. Total memory still depends on text per glyph, shapes, images and fonts. Each stream retains a reference and an index entry.
 
 `doc.stats()` reports completed pages, reserved objects, bytes written and pending, index capacity, fonts and used glyphs. It excludes output writer buffers and uncommitted drawing commands.
 
 For long documents, you can [release embedded fonts](text.md#releasing-fonts-between-sections), [limit the image cache](images.md#image-reuse-and-memory) and [limit paint caches](graphics.md#paint-caches) independently.
+
+## Cross-reference streams
+
+For PDF 1.5 through 2.0, call `doc.use_xref_stream()?` before finishing to reduce the final index size. Each entry uses three bytes plus the number of bytes needed for the largest offset. ASCII documents encode these entries with ASCIIHexDecode. Yuba writes the entries directly from the existing offset array using a bounded output buffer.
+
+The default is a classic table with 20 bytes per entry. When the index starts beyond byte 9,999,999,999, Yuba automatically switches to a stream. PDF 1.4 requires the classic table and returns an error at this boundary.
 
 ## ASCII output
 
@@ -56,6 +62,6 @@ With the low-level API, assign the return value of `doc.write_content_stream(con
 
 - The default is PDF 1.7. `with_header` supports 1.4 through 1.7 and 2.0. Verify feature compatibility and standards compliance in your application.
 - For PDF 1.4, exceeding real number, array or dictionary limits tracked by pdf-writer produces an I/O error containing `LimitError`. Encoded stream contents are outside these checks.
-- The page tree has a branching factor of 32 and retains only unfinished branches. Cross-reference offsets use 8 bytes per object. Offsets exceeding the classic xref limit of 10 digits return an error.
+- The page tree has a branching factor of 32 and retains only unfinished branches. Cross-reference offsets use 8 bytes per object. Yuba stores 56 bits of file position per offset. Object numbers and individual stream lengths, including the encoded cross-reference stream, must fit in a signed 32-bit integer.
 - Drawing and low-level object creation expose pdf-writer 0.14 types. Validate any dictionary entries and references you add yourself.
 - Yuba creates new documents. Editing existing documents and incremental updates are unsupported.

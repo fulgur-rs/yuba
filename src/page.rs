@@ -232,6 +232,9 @@ pub(crate) struct Drawing {
     pub(crate) fonts: std::collections::BTreeMap<(crate::FontId, bool), Ref>,
 }
 impl Drawing {
+    pub(crate) fn media(&self) -> Rect {
+        self.settings.media
+    }
     pub(crate) fn crop(&self) -> Rect {
         self.settings.crop.unwrap_or(self.settings.media)
     }

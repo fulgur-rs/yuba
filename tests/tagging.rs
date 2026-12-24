@@ -1200,6 +1200,17 @@ fn artifact_properties_respect_versions_and_keep_marks_balanced() -> std::io::Re
         page.flush_content()?;
         assert!(page.begin_artifact(ArtifactType::Layout).is_err());
         page.end_mark()?;
+        if version == (1, 7) {
+            assert!(
+                page.begin_artifact_with(Artifact {
+                    kind: Some(ArtifactType::Background),
+                    bounds: Some(Rect::new(0., 0., 90., 80.)),
+                    attached: &[Edge::Left],
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
         let background = page.begin_artifact_with(Artifact {
             kind: Some(ArtifactType::Background),
             bounds: Some(Rect::new(0., 0., 100., 80.)),

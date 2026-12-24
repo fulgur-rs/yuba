@@ -56,8 +56,8 @@ pub(super) fn append(
             b"ASCII85Decode" => simple::ascii85(&input, target, remaining)?,
             b"RunLengthDecode" => simple::run_length(&input, target, remaining)?,
             b"FlateDecode" | b"LZWDecode" => {
-                let mut decoder = if name == b"FlateDecode" {
-                    Decoder::Flate(flate2::Decompress::new(true))
+                let codec = if name == b"FlateDecode" {
+                    Codec::Flate(flate2::Decompress::new(true))
                 } else {
                     let early = params
                         .and_then(|d| d.get(b"EarlyChange").ok())
@@ -70,20 +70,27 @@ pub(super) fn append(
                         1 => Lzw::with_tiff_size_switch(BitOrder::Msb, 8),
                         _ => return Err(invalid("invalid LZW EarlyChange")),
                     };
-                    Decoder::Lzw { decoder, offset: 0 }
+                    Codec::Lzw { decoder, offset: 0 }
                 };
-                // Chained filters need the preceding stage, and predictors need
-                // complete rows. Plain streams can pause at any byte offset.
-                let chunked = filters.len() == 1 && predictor(pdf, params)? == 1;
-                if !decoder.fill(&input, target, remaining, chunked)? {
+                let mut decoder = Decoder {
+                    codec,
+                    prediction: Prediction::parse(pdf, params)?,
+                    remaining,
+                    intermediate: None,
+                };
+                // Only the last filter can hand blocks to the form writer.
+                // Earlier filters still supply contiguous input to the next.
+                let done = decoder.fill(&input, target, last)?;
+                peak = peak.max(remaining - decoder.remaining);
+                if !done {
+                    if let Cow::Owned(stage) = input {
+                        decoder.intermediate = Some(stage);
+                    }
                     return Ok(Decoded {
-                        peak: target.len() - start,
+                        peak,
                         more: Some(Box::new(decoder)),
                     });
                 }
-                // PNG row markers disappear during reconstruction.
-                peak = peak.max(target.len() - start);
-                unfilter(pdf, params, target, start)?;
             }
             b"BrotliDecode" => brotli(&input, target, remaining)?,
             _ => return Err(invalid("unsupported segmented content filter")),
@@ -94,92 +101,154 @@ pub(super) fn append(
     Ok(Decoded { peak, more: None })
 }
 
-fn predictor(pdf: &lopdf::Document, params: Option<&Dictionary>) -> Result<i64> {
-    params
-        .and_then(|d| d.get(b"Predictor").ok())
-        .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
-        .transpose()
-        .map(|p| p.unwrap_or(1))
+enum Prediction {
+    None,
+    Tiff {
+        row: usize,
+        samples: usize,
+        colors: usize,
+        bits: usize,
+    },
+    Png {
+        row: usize,
+        pixel: usize,
+        previous: Vec<u8>,
+    },
 }
 
-// Reconstruct each row over its own encoded bytes. No allocation depends
-// on dimensions from the stream dictionary. Earlier segments stay untouched.
+impl Prediction {
+    fn parse(pdf: &lopdf::Document, params: Option<&Dictionary>) -> Result<Self> {
+        let Some(params) = params else {
+            return Ok(Self::None);
+        };
+        let number = |key: &[u8], default| -> Result<usize> {
+            let Ok(value) = params.get(key) else {
+                return Ok(default);
+            };
+            let n = resolve(pdf, value)?.as_i64().map_err(malformed)?;
+            usize::try_from(n).map_err(malformed)
+        };
+        let predictor = number(b"Predictor", 1)?;
+        if predictor == 1 {
+            return Ok(Self::None);
+        }
+        let bits = number(b"BitsPerComponent", 8)?;
+        if !matches!(predictor, 2 | 10..=15) || !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+            return Err(invalid("unsupported predictor in segmented content"));
+        }
+        let colors = number(b"Colors", 1)?;
+        let samples = number(b"Columns", 1)?
+            .checked_mul(colors)
+            .filter(|&v| v != 0)
+            .ok_or_else(|| invalid("invalid predictor dimensions"))?;
+        let row = samples
+            .checked_mul(bits)
+            .ok_or_else(|| invalid("predictor row overflow"))?
+            .div_ceil(8);
+        if predictor == 2 {
+            return Ok(Self::Tiff {
+                row,
+                samples,
+                colors,
+                bits,
+            });
+        }
+        // Round the pixel and row separately. The checked row bit count
+        // bounds the pixel bit count and leaves room for the filter byte.
+        Ok(Self::Png {
+            row,
+            pixel: (colors * bits).div_ceil(8),
+            previous: Vec::new(),
+        })
+    }
+
+    fn batch(&self) -> usize {
+        let stride = match self {
+            Self::None => 1,
+            Self::Tiff { row, .. } => *row,
+            Self::Png { row, .. } => row + 1,
+        };
+        (crate::writer::BATCH_BYTES / stride).max(1) * stride
+    }
+
+    fn reconstruct(&mut self, bytes: &mut Vec<u8>, start: usize, done: bool) -> Result<()> {
+        let data = &mut bytes[start..];
+        let (row, pixel, previous) = match *self {
+            Self::None => return Ok(()),
+            Self::Tiff {
+                row,
+                samples,
+                colors,
+                bits,
+            } => {
+                if !data.len().is_multiple_of(row) {
+                    return Err(invalid("incomplete predictor row"));
+                }
+                for line in data.chunks_exact_mut(row) {
+                    tiff(line, samples, colors, bits);
+                }
+                return Ok(());
+            }
+            Self::Png {
+                row,
+                pixel,
+                ref mut previous,
+            } => (row, pixel, previous),
+        };
+        let stride = row + 1;
+        if !data.len().is_multiple_of(stride) {
+            return Err(invalid("incomplete predictor row"));
+        }
+        let mut dst = 0;
+        for pos in (0..data.len()).step_by(stride) {
+            let method = data[pos];
+            let src = pos + 1;
+            for x in 0..row {
+                let left = if x >= pixel { data[dst - pixel] } else { 0 };
+                let up = if dst >= row {
+                    data[dst - row]
+                } else {
+                    previous.get(x).copied().unwrap_or(0)
+                };
+                let prediction = match method {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                    4 => {
+                        let corner = if x < pixel {
+                            0
+                        } else if dst >= row {
+                            data[dst - row - pixel]
+                        } else {
+                            previous.get(x - pixel).copied().unwrap_or(0)
+                        };
+                        paeth(left, up, corner)
+                    }
+                    _ => return Err(invalid("invalid PNG row filter")),
+                };
+                data[dst] = data[src + x].wrapping_add(prediction);
+                dst += 1;
+            }
+        }
+        if !done {
+            previous.clear();
+            previous.try_reserve_exact(row).map_err(io::Error::other)?;
+            previous.extend_from_slice(&data[dst - row..dst]);
+        }
+        bytes.truncate(start + dst);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn unfilter(
     pdf: &lopdf::Document,
     params: Option<&Dictionary>,
     bytes: &mut Vec<u8>,
     start: usize,
 ) -> Result<()> {
-    let Some(params) = params else { return Ok(()) };
-    let number = |key: &[u8], default| -> Result<usize> {
-        let Ok(value) = params.get(key) else {
-            return Ok(default);
-        };
-        let n = resolve(pdf, value)?.as_i64().map_err(malformed)?;
-        usize::try_from(n).map_err(malformed)
-    };
-    let predictor = predictor(pdf, Some(params))?;
-    if predictor == 1 {
-        return Ok(());
-    }
-    let bits = number(b"BitsPerComponent", 8)?;
-    if !matches!(predictor, 2 | 10..=15) || !matches!(bits, 1 | 2 | 4 | 8 | 16) {
-        return Err(invalid("unsupported predictor in segmented content"));
-    }
-    let colors = number(b"Colors", 1)?;
-    let samples = number(b"Columns", 1)?
-        .checked_mul(colors)
-        .filter(|&v| v != 0)
-        .ok_or_else(|| invalid("invalid predictor dimensions"))?;
-    let row = samples
-        .checked_mul(bits)
-        .ok_or_else(|| invalid("predictor row overflow"))?
-        .div_ceil(8);
-    let data = &mut bytes[start..];
-    if predictor == 2 {
-        if !data.len().is_multiple_of(row) {
-            return Err(invalid("incomplete predictor row"));
-        }
-        for line in data.chunks_exact_mut(row) {
-            tiff(line, samples, colors, bits);
-        }
-        return Ok(());
-    }
-    // PNG predicts bytes, rounding both the pixel and the row separately.
-    // colors <= samples, whose bit count was checked above.
-    let pixel = (colors * bits).div_ceil(8);
-    let stride = row + 1;
-    if !data.len().is_multiple_of(stride) {
-        return Err(invalid("incomplete predictor row"));
-    }
-    let mut dst = 0;
-    for pos in (0..data.len()).step_by(stride) {
-        let method = data[pos];
-        let src = pos + 1;
-        for x in 0..row {
-            let left = if x >= pixel { data[dst - pixel] } else { 0 };
-            let up = if dst >= row { data[dst - row] } else { 0 };
-            let prediction = match method {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => {
-                    let corner = if dst >= row && x >= pixel {
-                        data[dst - row - pixel]
-                    } else {
-                        0
-                    };
-                    paeth(left, up, corner)
-                }
-                _ => return Err(invalid("invalid PNG row filter")),
-            };
-            data[dst] = data[src + x].wrapping_add(prediction);
-            dst += 1;
-        }
-    }
-    bytes.truncate(start + dst);
-    Ok(())
+    Prediction::parse(pdf, params)?.reconstruct(bytes, start, true)
 }
 
 // TIFF differences are per component. Each row starts with a literal
@@ -255,7 +324,16 @@ fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
 
 // Keep offsets into the compressed payload rather than borrowing a file
 // reader's temporary stream across calls to Segments::read.
-pub(super) enum Decoder {
+pub(super) struct Decoder {
+    codec: Codec,
+    prediction: Prediction,
+    // Count all bytes before PNG marker removal across successive blocks.
+    remaining: usize,
+    // A resumed filter may consume the preceding filter’s output.
+    pub(super) intermediate: Option<Vec<u8>>,
+}
+
+enum Codec {
     Flate(flate2::Decompress),
     Lzw {
         decoder: weezl::decode::Decoder,
@@ -263,7 +341,7 @@ pub(super) enum Decoder {
     },
 }
 
-impl Decoder {
+impl Codec {
     fn step(&mut self, input: &[u8], buf: &mut [u8]) -> Result<(usize, bool)> {
         match self {
             Self::Flate(decoder) => {
@@ -292,37 +370,39 @@ impl Decoder {
             }
         }
     }
-
+}
+impl Decoder {
     /// Return true only after reading the end marker. At the exact byte
     /// budget allow one probe byte so overflow cannot look like EOF.
-    pub(super) fn fill(
-        &mut self,
-        input: &[u8],
-        out: &mut Vec<u8>,
-        mut remaining: usize,
-        chunked: bool,
-    ) -> Result<bool> {
+    pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, chunked: bool) -> Result<bool> {
         let mut batch = if chunked {
-            crate::writer::BATCH_BYTES
+            self.prediction.batch()
         } else {
             usize::MAX
         };
+        let start = out.len();
         let mut buf = [0; 16384];
-        while batch != 0 {
-            let capacity = buf.len().min(batch).min(remaining.saturating_add(1));
-            let (n, done) = self.step(input, &mut buf[..capacity])?;
-            // LZW can return short blocks. Do not let geometric Vec growth
-            // double the scratch allocation for the last few bytes.
-            if chunked && !done {
-                out.reserve_exact(batch.min(remaining));
+        let mut done = false;
+        while batch != 0 && !done {
+            let capacity = buf.len().min(batch).min(self.remaining.saturating_add(1));
+            let (n, end) = self.codec.step(input, &mut buf[..capacity])?;
+            // Do not allocate a wide row based on dictionary values alone.
+            // Grow with actual output and stop at the next row boundary.
+            if chunked && n > out.capacity() - out.len() && n <= self.remaining {
+                let growth = (out.len() - start).max(crate::writer::BATCH_BYTES);
+                out.try_reserve_exact(if end {
+                    n
+                } else {
+                    batch.min(self.remaining).min(growth)
+                })
+                .map_err(io::Error::other)?;
             }
-            emit(out, &mut remaining, &buf[..n])?;
-            if done {
-                return Ok(true);
-            }
+            emit(out, &mut self.remaining, &buf[..n])?;
             batch -= n;
+            done = end;
         }
-        Ok(false)
+        self.prediction.reconstruct(out, start, done)?;
+        Ok(done)
     }
 }
 

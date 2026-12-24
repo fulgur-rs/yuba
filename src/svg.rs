@@ -69,9 +69,19 @@ fn inline_shapes(group: &usvg::Group) -> bool {
             return false;
         };
         points += path.data().points().len();
+        if let Some(stroke) = path.stroke() {
+            // Clipped miters expand into outlines of unpredictable size.
+            if stroke.linejoin() == usvg::LineJoin::MiterClip
+                || stroke.opacity().get() != 1.
+                || !matches!(stroke.paint(), usvg::Paint::Color(_))
+            {
+                return false;
+            }
+            // Include the line style and dash operands in the size estimate.
+            points += 4 + stroke.dasharray().unwrap_or_default().len();
+        }
         points <= INLINE_POINTS
-            && path.stroke().is_none()
-            && path.fill().is_some_and(|f| {
+            && path.fill().is_none_or(|f| {
                 f.opacity().get() == 1. && matches!(f.paint(), usvg::Paint::Color(_))
             })
     })
@@ -189,10 +199,21 @@ impl<W: Write> Page<'_, W> {
                             }
                         }
                         usvg::Node::Group(g) if !clip && inline_shapes(g) => {
-                            crate::PageSettings::new(bounds(g.layer_bounding_box())).validate()?;
+                            let r = g.layer_bounding_box();
+                            crate::PageSettings::new(bounds(r)).validate()?;
                             self.content()
                                 .save_state()
                                 .transform(paint::matrix(g.transform()));
+                            // Preserve the form's bounding clip at stroke edges.
+                            if g.children()
+                                .iter()
+                                .any(|n| matches!(n, usvg::Node::Path(p) if p.stroke().is_some()))
+                            {
+                                self.content()
+                                    .rect(r.x(), r.y(), r.width(), r.height())
+                                    .clip_nonzero()
+                                    .end_path();
+                            }
                             tasks.push(Task::Restore(db));
                             tasks.push(Task::Children(g.children().iter(), false));
                         }

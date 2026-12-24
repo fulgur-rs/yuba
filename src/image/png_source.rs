@@ -84,23 +84,37 @@ fn hash_gray<const N: usize>(hash: &mut blake3::Hasher, row: &[u8], mut width: u
 
 // Check every index, even when no identity is needed. End-of-row padding
 // has no palette entry and must never participate in validation or hashing.
-fn indexed_row<const N: usize>(
-    mut hash: Option<&mut blake3::Hasher>,
+fn indexed_row<const C: usize>(
+    bits: u8,
     row: &[u8],
-    palette: &[[u8; 3]],
-    rgb: &mut Vec<[u8; 3]>,
+    palette: &[[u8; C]],
+    pixels: &mut Vec<[u8; C]>,
+    width: usize,
+    mut visit: impl FnMut(&[[u8; C]]),
+) -> Result<()> {
+    let unpack = match bits {
+        1 => unpack_indices::<8, C>,
+        2 => unpack_indices::<4, C>,
+        4 => unpack_indices::<2, C>,
+        _ => unpack_indices::<1, C>,
+    };
+    unpack(row, palette, pixels, width, &mut visit)
+}
+
+fn unpack_indices<const N: usize, const C: usize>(
+    row: &[u8],
+    palette: &[[u8; C]],
+    pixels: &mut Vec<[u8; C]>,
     mut width: usize,
+    visit: &mut dyn FnMut(&[[u8; C]]),
 ) -> Result<()> {
     let bits = 8 / N;
     let mask = 255 >> (8 - bits);
-    if hash.is_none() && palette.len() == 1 << bits {
-        return Ok(());
-    }
-    // Batch BLAKE3 updates and reuse up to 24 KiB across scanlines.
-    rgb.resize(width.min(8192).next_multiple_of(N), [0; 3]);
-    for chunk in row.chunks(rgb.len() / N) {
-        let count = width.min(rgb.len());
-        let (full, tail) = rgb[..count].as_chunks_mut::<N>();
+    // Reuse one block of RGB or RGBA pixels across scanlines.
+    pixels.resize(width.min(8192).next_multiple_of(N), [0; C]);
+    for chunk in row.chunks(pixels.len() / N) {
+        let count = width.min(pixels.len());
+        let (full, tail) = pixels[..count].as_chunks_mut::<N>();
         let lookup = |byte: u8, i: usize| {
             let index = (byte >> ((N - 1 - i) * bits)) & mask;
             palette
@@ -116,9 +130,7 @@ fn indexed_row<const N: usize>(
         for (i, pixel) in tail.iter_mut().enumerate() {
             *pixel = lookup(chunk[full.len()], i)?;
         }
-        if let Some(h) = hash.as_deref_mut() {
-            h.update(rgb[..count].as_flattened());
-        }
+        visit(&pixels[..count]);
         width -= count;
     }
     Ok(())
@@ -183,9 +195,6 @@ impl<W: Write> Document<W> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let bits = header.bit_depth as u8;
         let indexed = header.color_type == png::ColorType::Indexed;
-        if indexed && options.interpolate {
-            return Ok(None);
-        }
         let depth = match header.bit_depth {
             _ if bits < 8 && (indexed || header.color_type == png::ColorType::Grayscale) => {
                 Depth::Eight
@@ -236,13 +245,10 @@ impl<W: Write> Document<W> {
         let keyed = info.trns.is_some();
         let mut key8 = None;
         let (format, decoded) = if let Some(key) = info.trns.as_deref() {
-            if indexed {
-                return Ok(None);
-            }
-            if key.len() != stride || (bits < 8 && key[0] >= 1 << bits) {
+            if !indexed && (key.len() != stride || (bits < 8 && key[0] >= 1 << bits)) {
                 return Err(invalid("invalid PNG transparent color"));
             }
-            if bits == 8 {
+            if !indexed && bits == 8 {
                 let mut value = [0; 3];
                 value[..channels].copy_from_slice(key);
                 key8 = Some(value);
@@ -262,6 +268,7 @@ impl<W: Write> Document<W> {
         };
         let has_alpha = alpha || keyed;
         let stride = (channels + usize::from(has_alpha)) * depth.bytes();
+        let mut rgba_palette = None;
         let palette = if indexed {
             let entries = info
                 .palette
@@ -270,6 +277,19 @@ impl<W: Write> Document<W> {
             let (colors, tail) = entries.as_chunks::<3>();
             if !tail.is_empty() || colors.is_empty() || colors.len() > 1 << bits {
                 return Err(invalid("invalid PNG palette length"));
+            }
+            if let Some(alpha) = info.trns.as_deref() {
+                if alpha.len() > colors.len() {
+                    return Err(invalid("PNG transparency exceeds palette length"));
+                }
+                // Missing tRNS entries are fully opaque.
+                rgba_palette = Some(
+                    colors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &[r, g, b])| [r, g, b, alpha.get(i).copied().unwrap_or(255)])
+                        .collect::<Vec<_>>(),
+                );
             }
             // Release the decoder before writing. At most 256 RGB triples.
             Some(colors.to_vec())
@@ -315,17 +335,18 @@ impl<W: Write> Document<W> {
         };
         let replay = || {
             let mut decoder = decoder_for(true);
-            if keyed {
+            if keyed || indexed {
                 decoder.set_transformations(png::Transformations::EXPAND);
             }
             decoder.read_info().map_err(err)
         };
-        if keyed && key8.is_none() {
+        if keyed && !indexed && key8.is_none() {
             drop(reader);
             reader = replay()?;
         }
         let mut samples = (has_alpha && hash.is_some()).then(blake3::Hasher::new);
         let mut rgb = Vec::new();
+        let mut rgba = Vec::new();
         let mut opaque = true;
         let mut binary = !self.allows_transparency() && depth == Depth::Eight;
         // Hash decoded rows for identity with register_pixels. The PNG reader
@@ -335,6 +356,30 @@ impl<W: Write> Document<W> {
                 .next_row()
                 .map_err(err)?
                 .ok_or_else(|| invalid("missing PNG row"))?;
+            if let Some(colors) = &rgba_palette {
+                indexed_row(
+                    bits,
+                    line.data(),
+                    colors,
+                    &mut rgba,
+                    width as usize,
+                    |block| {
+                        if let Some(h) = &mut samples {
+                            h.update(block.as_flattened());
+                        }
+                        if opaque || binary {
+                            for &[_, _, _, a] in block {
+                                opaque &= a == 255;
+                                binary &= matches!(a, 0 | 255);
+                                if !opaque && !binary {
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                )?;
+                continue;
+            }
             if let Some(key) = key8 {
                 if channels == 1 {
                     keyed_row::<1, 2>(line.data(), [key[0]], samples.as_mut(), &mut opaque);
@@ -354,13 +399,20 @@ impl<W: Write> Document<W> {
                 }
             }
             if let Some(colors) = &palette {
-                let process = match bits {
-                    1 => indexed_row::<8>,
-                    2 => indexed_row::<4>,
-                    4 => indexed_row::<2>,
-                    _ => indexed_row::<1>,
-                };
-                process(hash.as_mut(), line.data(), colors, &mut rgb, width as usize)?;
+                if hash.is_some() || colors.len() != 1 << bits {
+                    indexed_row(
+                        bits,
+                        line.data(),
+                        colors,
+                        &mut rgb,
+                        width as usize,
+                        |block| {
+                            if let Some(h) = &mut hash {
+                                h.update(block.as_flattened());
+                            }
+                        },
+                    )?;
+                }
             } else if let Some(h) = &mut samples {
                 h.update(line.data());
             } else if let Some(h) = &mut hash {
@@ -403,7 +455,8 @@ impl<W: Write> Document<W> {
                 plane.soft_mask(&mut self.writer, rows(Plane::Alpha)?, true)?
             };
             self.record_image_mask(mask);
-            let id = if let Some(length) = length {
+            // Interpolate RGB components, never palette indices.
+            let id = if let Some(length) = length.filter(|_| !(indexed && options.interpolate)) {
                 plane.write(
                     &mut self.writer,
                     space,

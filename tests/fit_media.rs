@@ -335,17 +335,17 @@ fn ambiguous_inline_images_fail_on_fitted_pages() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Poppler and Ghostscript"]
-fn fitted_inline_image_and_path_render_after_flush()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+#[path = "common/inline.rs"]
+mod inline;
+
+fn inline_page(filter: inline::Filter) -> Result<Vec<u8>> {
     let mut doc = Document::new(Vec::new())?;
     doc.compress_content(true);
     let mut page = doc.start_page_with(fit())?;
     page.content()
         .save_state()
-        .transform([20., 0., 0., 30., -35., 150.])
-        .op("BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF0000> EI");
+        .transform([20., 0., 0., 30., -35., 150.]);
+    inline::red_pixel(page.content(), filter)?;
     page.content().restore_state();
     page.flush_content()?;
     page.content()
@@ -353,15 +353,31 @@ fn fitted_inline_image_and_path_render_after_flush()
         .rect(-15., 150., 20., 30.)
         .fill_nonzero();
     page.finish()?;
-    let bytes = doc.finish()?;
-    assert_eq!(media(bytes.clone()), [-35., 150., 5., 180.]);
-    common::check_pixels(
-        bytes,
-        40,
-        30,
-        &[(5, 5, [255, 0, 0]), (35, 25, [0, 0, 255])],
-        0,
-    )
+    doc.finish()
+}
+
+#[test]
+fn compressed_inline_images_do_not_hide_subsequent_paint() -> Result<()> {
+    for filter in inline::FILTERS {
+        assert_eq!(media(inline_page(filter)?), [-35., 150., 5., 180.]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn fitted_inline_image_and_path_render_after_flush()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    for filter in inline::FILTERS {
+        common::check_pixels(
+            inline_page(filter)?,
+            40,
+            30,
+            &[(5, 5, [255, 0, 0]), (35, 25, [0, 0, 255])],
+            0,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

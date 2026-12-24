@@ -363,6 +363,28 @@ mod tests {
     }
 
     #[test]
+    fn coverage_resumes_after_compressed_inline_artifacts() {
+        use std::io::Write;
+        let samples = b" EI EMC S ";
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        z.write_all(samples).unwrap();
+        let mut literal = vec![9];
+        literal.extend(samples);
+        literal.push(128);
+        for (name, data) in [("RL", literal), ("Fl", z.finish().unwrap())] {
+            let mut bytes =
+                format!("/Artifact BMC BI /W 10 /H 1 /CS /G /BPC 8 /F /{name} ID ").into_bytes();
+            bytes.extend(data);
+            bytes.extend(b" EI EMC");
+            let mut checks = ContentChecks::default();
+            checks.page(&bytes, 0, false, |_| None);
+            assert_eq!(checks.unmarked, None, "{name}");
+            checks.page(b"0 0 m 1 1 l S", 0, true, |_| None);
+            assert_eq!(checks.unmarked, Some(1), "{name}");
+        }
+    }
+
+    #[test]
     fn inline_image_data_does_not_leak_into_the_next_page() {
         let mut checks = ContentChecks::default();
         checks.page(

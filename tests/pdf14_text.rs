@@ -266,3 +266,57 @@ fn bitmap_alternates_share_charproc_and_image() -> Result<(), Box<dyn std::error
         2,
     )
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn bitmap_alias_keeps_invisible_and_visible_placements_separate()
+-> Result<(), Box<dyn std::error::Error>> {
+    for hidden_first in [false, true] {
+        let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+        let font = doc.register_font(test_font::cbdt_fixture(1, false)?, 0, &[])?;
+        let mut page = doc.start_page(400., 100.)?;
+        for (i, hidden) in [hidden_first, hidden_first, !hidden_first, hidden_first]
+            .into_iter()
+            .enumerate()
+        {
+            let g = Glyph {
+                y: 0.,
+                ..glyph(1, i as f32 * 100., if i == 0 { "a" } else { "b" })
+            };
+            if hidden {
+                page.draw_invisible_clustered_glyphs(font, 100., [(0, g)])?;
+            } else {
+                page.draw_glyphs(font, 100., &[g])?;
+            }
+        }
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let raw = String::from_utf8_lossy(&pdf);
+        assert!(!raw.contains("/ActualText"));
+        assert_eq!(raw.matches("/Subtype /Type3").count(), 4);
+        let mut child = Command::new("pdftotext")
+            .args(["-raw", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(&pdf)?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)?
+                .split_whitespace()
+                .collect::<String>(),
+            "abbb"
+        );
+        let a = if hidden_first { [255; 3] } else { [255, 0, 0] };
+        let b = if hidden_first { [255, 0, 0] } else { [255; 3] };
+        common::check_pixels(
+            pdf,
+            400,
+            100,
+            &[(40, 70, a), (140, 70, a), (240, 70, b), (340, 70, a)],
+            2,
+        )?;
+    }
+    Ok(())
+}

@@ -489,19 +489,22 @@ impl<'a, W: Write> Page<'a, W> {
         };
         let id = match target {
             Target::Tile { id, step, matrix } => {
-                use pdf_writer::types::{PaintType, TilingType};
-                let bytes = encode(bytes, doc.compress)?;
-                let data = w.stream_data(&bytes)?;
-                w.object(id, |c| {
-                    let mut tile = c.tiling_pattern(id, data.bytes());
-                    tile.paint_type(PaintType::Colored)
-                        .tiling_type(TilingType::ConstantSpacing)
-                        .bbox(self.drawing.settings.media)
-                        .x_step(step[0])
-                        .y_step(step[1])
-                        .matrix(matrix);
-                    data.filters(&mut tile, doc.compress.then_some(Name(b"FlateDecode")));
-                    resources(tile.resources());
+                w.write_payload(id, &bytes, doc.compress, |tile, ascii| {
+                    // A colored tiling pattern with constant spacing.
+                    tile.pair(Name(b"Type"), Name(b"Pattern"))
+                        .pair(Name(b"PatternType"), 1)
+                        .pair(Name(b"PaintType"), 1)
+                        .pair(Name(b"TilingType"), 1)
+                        .pair(Name(b"BBox"), self.drawing.settings.media)
+                        .pair(Name(b"XStep"), step[0])
+                        .pair(Name(b"YStep"), step[1]);
+                    tile.insert(Name(b"Matrix")).array().items(matrix);
+                    crate::stream_data::filters(
+                        tile,
+                        ascii,
+                        doc.compress.then_some(Name(b"FlateDecode")),
+                    );
+                    resources(tile.insert(Name(b"Resources")).start());
                 })?;
                 id
             }
@@ -511,16 +514,16 @@ impl<'a, W: Write> Page<'a, W> {
                 } else {
                     None
                 };
-                let bytes = encode(bytes, doc.compress)?;
-                let data = w.stream_data(&bytes)?;
-                w.object(id, |c| {
-                    let mut f = c.form_xobject(id, data.bytes());
-                    f.bbox(self.drawing.settings.media);
+                w.write_payload(id, &bytes, doc.compress, |f, ascii| {
+                    f.pair(Name(b"Type"), Name(b"XObject"))
+                        .pair(Name(b"Subtype"), Name(b"Form"))
+                        .pair(Name(b"BBox"), self.drawing.settings.media);
                     if let Some(key) = key {
-                        f.struct_parents(key);
+                        f.pair(Name(b"StructParents"), key);
                     }
                     if let Some(options) = group {
-                        let mut g = f.group();
+                        let mut g: pdf_writer::writers::Group<'_> =
+                            f.insert(Name(b"Group")).start();
                         g.transparency()
                             .isolated(options.isolated)
                             .knockout(options.knockout);
@@ -528,8 +531,12 @@ impl<'a, W: Write> Page<'a, W> {
                             doc.colors.write(g.color_space(), 3);
                         }
                     }
-                    data.filters(&mut f, doc.compress.then_some(Name(b"FlateDecode")));
-                    resources(f.resources());
+                    crate::stream_data::filters(
+                        f,
+                        ascii,
+                        doc.compress.then_some(Name(b"FlateDecode")),
+                    );
+                    resources(f.insert(Name(b"Resources")).start());
                 })?;
                 if let Some(bits) = coverage {
                     w.set_form_coverage(id, bits);
@@ -648,24 +655,10 @@ impl<W: Write> Document<W> {
     }
 }
 
-pub(crate) fn encode(bytes: Vec<u8>, compress: bool) -> Result<Vec<u8>> {
-    let bytes = if compress {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&bytes)?;
-        encoder.finish()?
-    } else {
-        bytes
-    };
-    Ok(bytes)
-}
-
 fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> Result<Ref> {
-    let bytes = encode(bytes, compress)?;
-    let data = w.stream_data(&bytes)?;
     let id = w.reserve()?;
-    w.object(id, |c| {
-        let mut s = c.stream(id, data.bytes());
-        data.filters(&mut s, compress.then_some(Name(b"FlateDecode")));
+    w.write_payload(id, &bytes, compress, |dict, ascii| {
+        crate::stream_data::filters(dict, ascii, compress.then_some(Name(b"FlateDecode")));
     })?;
     Ok(id)
 }

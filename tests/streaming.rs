@@ -497,3 +497,36 @@ fn partial_large_stream_error_prevents_a_trailer() -> io::Result<()> {
     assert!(!data.borrow().windows(9).any(|s| s == b"endstream"));
     Ok(())
 }
+
+#[test]
+fn explicit_link_reaches_pipe_before_destination_page() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Destination, LinkTarget, PageBox};
+    let pipe = Pipe::default();
+    let data = pipe.data.clone();
+    let mut doc = Document::new(pipe)?;
+    let mut page = doc.start_page(100., 100.)?;
+    let next = page.reserve_destination()?;
+    page.content().rect(2., 3., 10., 20.).fill_nonzero();
+    page.link(
+        PageBox::new(2., 3., 12., 23.),
+        LinkTarget::Direct(&next),
+        None,
+        None,
+    )?;
+    page.finish()?;
+    doc.flush()?;
+    {
+        let bytes = data.borrow();
+        let prefix = String::from_utf8_lossy(&bytes);
+        assert!(prefix.contains("2 3 10 20 re"));
+        assert!(prefix.contains("/Subtype /Link") && prefix.contains("/Dest "));
+        assert!(!prefix.contains("/Fit"));
+    }
+    let mut page = doc.start_page(100., 100.)?;
+    page.resolve_destination(&next.clone(), Destination::Fit)?;
+    page.finish()?;
+    doc.finish()?;
+    let mut pdf = strict(data.take())?;
+    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    Ok(())
+}

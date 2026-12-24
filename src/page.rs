@@ -227,7 +227,7 @@ pub(crate) struct Drawing {
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, XObject>,
-    pub(crate) bitmap_fonts: std::collections::BTreeSet<Ref>,
+    pub(crate) auxiliary_fonts: std::collections::BTreeSet<Ref>,
     pub(crate) standard_fonts: u16,
     pub(crate) fonts: std::collections::BTreeMap<(crate::FontId, bool), Ref>,
 }
@@ -243,7 +243,7 @@ impl Drawing {
             marks: Default::default(),
             settings,
             content: Content::new(),
-            bitmap_fonts: Default::default(),
+            auxiliary_fonts: Default::default(),
             standard_fonts: 0,
             fonts: Default::default(),
             streams: Vec::new(),
@@ -465,7 +465,7 @@ impl<'a, W: Write> Page<'a, W> {
             }
             if self.drawing.standard_fonts != 0
                 || !self.drawing.fonts.is_empty()
-                || !self.drawing.bitmap_fonts.is_empty()
+                || !self.drawing.auxiliary_fonts.is_empty()
             {
                 let mut fonts = resources.fonts();
                 for (font, id) in &doc.standard_fonts {
@@ -473,7 +473,7 @@ impl<'a, W: Write> Page<'a, W> {
                         fonts.pair(Name(font.name().as_bytes()), *id);
                     }
                 }
-                for r in self.drawing.bitmap_fonts {
+                for r in self.drawing.auxiliary_fonts {
                     fonts.pair(Name(format!("B{}", r.get()).as_bytes()), r);
                 }
                 for ((id, vertical), r) in self.drawing.fonts {

@@ -691,6 +691,48 @@ fn raw_text_spacing_can_use_per_glyph_matrices() -> std::io::Result<()> {
 mod test_font;
 
 #[test]
+fn variable_runs_follow_subset_advances_in_cid_order() -> std::io::Result<()> {
+    use test_font::words;
+    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend(b"wght");
+    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
+    // Implicit GID mapping. At maximum weight GIDs 1 and 2 gain and
+    // lose 200 units respectively. Draw GID 2 first to reverse their CIDs.
+    let mut hvar = words(&[1, 0, 0, 20, 0, 0, 0, 0, 0, 0]);
+    hvar.extend(words(&[1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000]));
+    hvar.extend(words(&[5, 1, 1, 0, 0, 200, (-200i16) as u16, 0, 0]));
+    let data = test_font::fixture(vec![(b"fvar", fvar), (b"HVAR", hvar)]);
+    for (weight, step) in [(400., 10.), (650., 9.), (900., 8.)] {
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(data.clone(), 0, &[(*b"wght", weight)])?;
+        let mut page = doc.start_page(200., 100.)?;
+        let glyph = |id, x| Glyph {
+            id,
+            x,
+            y: 50.,
+            text: if id == 2 { "山" } else { "川" },
+        };
+        page.draw_glyphs(
+            font,
+            10.,
+            &[
+                glyph(2, 10.),
+                glyph(1, 10. + step),
+                glyph(2, 30.),
+                glyph(1, 30. + step),
+            ],
+        )?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(pdf.matches(" Tm").count(), 1, "{weight}");
+        assert_eq!(pdf.matches(" Tj").count(), 1, "{weight}");
+        assert!(!pdf.contains(" TJ"), "{weight}");
+    }
+    Ok(())
+}
+
+#[test]
 fn vertical_columns_batch_cids_and_share_the_horizontal_subset() -> std::io::Result<()> {
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
@@ -958,47 +1000,5 @@ fn outline_culling_keeps_crossing_and_touching_glyphs() -> std::io::Result<()> {
     page.finish()?;
     let pdf = doc.finish()?;
     assert_eq!(pdf.windows(3).filter(|s| *s == b" m\n").count(), 3);
-    Ok(())
-}
-
-#[test]
-fn variable_runs_follow_subset_advances_in_cid_order() -> std::io::Result<()> {
-    use test_font::words;
-    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
-    fvar.extend(b"wght");
-    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
-    // Implicit GID mapping. At maximum weight GIDs 1 and 2 gain and
-    // lose 200 units respectively. Draw GID 2 first to reverse their CIDs.
-    let mut hvar = words(&[1, 0, 0, 20, 0, 0, 0, 0, 0, 0]);
-    hvar.extend(words(&[1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000]));
-    hvar.extend(words(&[5, 1, 1, 0, 0, 200, (-200i16) as u16, 0, 0]));
-    let data = test_font::fixture(vec![(b"fvar", fvar), (b"HVAR", hvar)]);
-    for (weight, step) in [(400., 10.), (650., 9.), (900., 8.)] {
-        let mut doc = Document::new(Vec::new())?;
-        let font = doc.register_font(data.clone(), 0, &[(*b"wght", weight)])?;
-        let mut page = doc.start_page(200., 100.)?;
-        let glyph = |id, x| Glyph {
-            id,
-            x,
-            y: 50.,
-            text: if id == 2 { "山" } else { "川" },
-        };
-        page.draw_glyphs(
-            font,
-            10.,
-            &[
-                glyph(2, 10.),
-                glyph(1, 10. + step),
-                glyph(2, 30.),
-                glyph(1, 30. + step),
-            ],
-        )?;
-        page.finish()?;
-        let bytes = doc.finish()?;
-        let pdf = String::from_utf8_lossy(&bytes);
-        assert_eq!(pdf.matches(" Tm").count(), 1, "{weight}");
-        assert_eq!(pdf.matches(" Tj").count(), 1, "{weight}");
-        assert!(!pdf.contains(" TJ"), "{weight}");
-    }
     Ok(())
 }

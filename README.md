@@ -233,6 +233,8 @@ Use `page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` for a 5
 
 `Document::register_pixels` borrows 8-bit Gray, GrayAlpha, RGB, RGBA or CMYK pixels in top-to-bottom row order. Use straight alpha. During drawing, register pixels with `page.register_pixels_with_options(width, height, format, data, options)?`. Release the source after registration and reuse the `ImageId` throughout the document. `Page::draw_image` takes a rectangle in PDF coordinates. See the [three-page transparent image example](examples/pixels.rs).
 
+In PDF 1.5 and later, use `doc.register_pixels16_be(width, height, format, data, options)?` or the same method on a page for 16-bit channels. Pass the high byte first for each sample, including alpha. For example, a half-transparent red pixel in `PixelFormat::Rgba` is `[0xff, 0xff, 0, 0, 0, 0, 0x80, 0]`. Pass `ImageOptions::default()` to use the document's profiles.
+
 To position an encoded image by pixel dimensions, use `let (id, width, height) = page.register_sized_image(data, limits, options)?;`. Before starting a page, use `doc.register_sized_image`.
 
 For PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque images omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
@@ -245,7 +247,7 @@ For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to sk
 
 `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
-`Document::register_image` accepts JPEG, PNG, GIF and WebP. Decoding supports 8-bit samples and only the first animation frame.
+`Document::register_image` accepts JPEG, PNG, GIF and WebP. Yuba preserves 16-bit PNG samples, including alpha, and rejects them in PDF 1.4. Animated images use the first frame.
 
 Yuba reads embedded ICC profiles from JPEG, PNG and WebP and profiles preceding the first GIF frame. `ImageOptions::profile` takes precedence over embedded profiles, followed by document defaults. JPEG profile chunks are reassembled in sequence number order. Profiles incompatible with the component count or PDF version return an error.
 
@@ -255,7 +257,7 @@ Yuba embeds 8-bit gray and YCbCr JPEGs directly after checking headers and the e
 
 `ImageLimits` strictly enforces width and height. Decoder memory limits depend on decoder support. Reuse the registered ID to avoid decoding again.
 
-Yuba streams large color and alpha buffers separately, omits opaque soft masks and writes large passthrough JPEGs in chunks. For non-interlaced, 8-bit gray or RGB static PNGs without transparency, it checks decompressed length, checksums and pixels row by row before embedding the original compressed data. Repeating the last passthrough PNG with identical settings can skip decompression. Other PNGs, GIFs and WebP images require decoded pixel buffers.
+Yuba streams large color and alpha buffers separately, omits opaque soft masks and writes large passthrough JPEGs in chunks. For non-interlaced 8-bit or 16-bit gray or RGB static PNGs without transparency, it checks decompressed length, checksums and pixels row by row before embedding the original compressed data. Repeating the last passthrough PNG with identical settings can skip decompression. Other PNGs, GIFs and WebP images require decoded pixel buffers.
 
 ## Importing PDF pages
 

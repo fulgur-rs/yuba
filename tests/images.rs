@@ -154,7 +154,7 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             Ok(())
         }
     }
-    for ascii in [false, true] {
+    for (ascii, sample) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
         for (kind, stride, alpha) in [
             (PixelFormat::Rgb, 3, false),
             (PixelFormat::Cmyk, 4, false),
@@ -162,6 +162,7 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             (PixelFormat::GrayAlpha, 2, true),
             (PixelFormat::Gray, 1, false),
         ] {
+            let stride = stride * sample;
             let mut doc = if ascii {
                 Document::new_ascii(Output::default(), (1, 7))?
             } else {
@@ -172,11 +173,24 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             }
             let mut pixels = vec![0; 257 * 331 * stride];
             blake3::Hasher::new().finalize_xof().fill(&mut pixels);
-            let id = doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?;
-            assert_eq!(
-                id,
-                doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)?
-            );
+            let mut register = || {
+                if sample == 1 {
+                    doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)
+                } else {
+                    doc.register_pixels16_be(
+                        257,
+                        331,
+                        kind,
+                        &pixels,
+                        yuba::ImageOptions {
+                            interpolate: true,
+                            profile: None,
+                        },
+                    )
+                }
+            };
+            let id = register()?;
+            assert_eq!(id, register()?);
             let mut page = doc.start_page(257., 331.)?;
             page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
             page.finish()?;
@@ -196,20 +210,29 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
                     if obj.type_name()? == "stream" {
                         let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
                         if data.len() >= 257 * 331 {
-                            planes.push((obj.try_get_stream_dict()?, data));
+                            let dict = obj.try_get_stream_dict()?;
+                            assert_eq!(
+                                dict.try_get_key(b"/BitsPerComponent")?
+                                    .try_get_int_value()?,
+                                (8 * sample) as i64
+                            );
+                            planes.push((dict, data));
                         }
                     }
                 }
             }
             assert_eq!(planes.len(), 1 + usize::from(alpha));
-            let channels = stride - usize::from(alpha);
+            let channels = stride - sample * usize::from(alpha);
             let color: Vec<_> = pixels
                 .chunks_exact(stride)
                 .flat_map(|p| p[..channels].iter().copied())
                 .collect();
             let (image, _) = planes.iter().find(|(_, p)| p.as_slice() == color).unwrap();
             if alpha {
-                let mask: Vec<_> = pixels.chunks_exact(stride).map(|p| p[channels]).collect();
+                let mask: Vec<_> = pixels
+                    .chunks_exact(stride)
+                    .flat_map(|p| p[channels..].iter().copied())
+                    .collect();
                 assert_eq!(
                     image
                         .try_get_key(b"/ColorSpace")?

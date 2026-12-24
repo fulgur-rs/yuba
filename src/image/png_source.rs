@@ -1,5 +1,5 @@
 //! Reuse an opaque PNG's zlib stream with the PDF PNG predictor.
-use super::{ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData};
+use super::{Depth, ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData};
 use crate::{Document, ImageLimits, writer::invalid};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io::{self, Cursor, Read, Result, Write};
@@ -77,7 +77,13 @@ impl<W: Write> Document<W> {
         limits
             .check_dimensions(width, height)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if header.interlaced || header.bit_depth != png::BitDepth::Eight {
+        let depth = match header.bit_depth {
+            png::BitDepth::Eight => Depth::Eight,
+            png::BitDepth::Sixteen => Depth::Sixteen,
+            _ => return Ok(None),
+        };
+        depth.check(self.version())?;
+        if header.interlaced {
             return Ok(None);
         }
         let (format, channels) = match header.color_type {
@@ -85,8 +91,11 @@ impl<W: Write> Document<W> {
             png::ColorType::Rgb => (PixelFormat::Rgb, 3),
             _ => return Ok(None),
         };
-        let row = u64::from(width) * channels as u64;
-        if row * u64::from(height) > budget {
+        let row = u64::from(width) * (channels * depth.bytes()) as u64;
+        let expected = (row + 1)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| invalid("PNG scanline length overflow"))?;
+        if expected - u64::from(height) > budget {
             return Err(invalid("PNG exceeds image allocation budget"));
         }
         let mut reader = decoder.read_info().map_err(err)?;
@@ -105,7 +114,7 @@ impl<W: Write> Document<W> {
         let space = self.image_space(channels, options, hash.as_mut())?;
         // Keep only the last encoded identity to avoid re-decoding consecutive duplicates.
         let encoded = hash.as_mut().map(|h| {
-            h.update(&[format as u8, options.interpolate as u8])
+            h.update(&[format as u8, options.interpolate as u8, depth as u8])
                 .update(&width.to_le_bytes())
                 .update(&height.to_le_bytes());
             h.clone()
@@ -124,7 +133,7 @@ impl<W: Write> Document<W> {
             rest: &data[8..],
             current: &[],
         };
-        let length = source.checked_length((row + 1) * u64::from(height))?;
+        let length = source.checked_length(expected)?;
         // Hash decoded rows for identity with register_pixels. The PNG reader
         // also validates row filters, framing and chunk CRCs.
         for _ in 0..height {
@@ -143,6 +152,7 @@ impl<W: Write> Document<W> {
             id
         } else {
             let plane = ImagePlane {
+                depth,
                 width,
                 height,
                 interpolate: options.interpolate,

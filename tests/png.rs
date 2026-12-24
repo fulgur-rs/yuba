@@ -297,3 +297,257 @@ fn direct_png_cache_respects_eviction_and_still_validates_without_deduplication(
     doc.finish()?;
     Ok(())
 }
+
+fn png16(color: u8, raw: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(
+        &mut out,
+        b"IHDR",
+        &[0, 0, 0, 2, 0, 0, 0, 1, 16, color, 0, 0, 0],
+    );
+    for bytes in zip(raw).chunks(3) {
+        chunk(&mut out, b"IDAT", bytes);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn sixteen_bit_png_retains_precision_and_compression() -> std::io::Result<()> {
+    for (color, channels) in [(0, 1), (2, 3)] {
+        let raw = &[0, 0x12, 0x34, 0xab, 0xcd, 1, 2, 3, 4, 5, 6, 7, 8][..1 + 4 * channels];
+        let png = png16(color, raw);
+        let mut doc = Document::with_header(Vec::new(), (1, 5), false)?;
+        let image = doc.register_image(&png, ImageLimits::default())?;
+        let format = if channels == 1 {
+            PixelFormat::Gray
+        } else {
+            PixelFormat::Rgb
+        };
+        assert_eq!(
+            image,
+            doc.register_pixels16_be(2, 1, format, &raw[1..], Default::default())?
+        );
+        let mut page = doc.start_page(100., 50.)?;
+        page.draw_image(image, PageBox::new(0., 0., 100., 50.))?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/BitsPerComponent 16").count(), 2);
+        assert!(text.contains("/Predictor 15"));
+        let compressed = zip(raw);
+        assert!(pdf.windows(compressed.len()).any(|b| b == compressed));
+    }
+    Ok(())
+}
+
+#[test]
+fn sixteen_bit_alpha_and_color_key_match_big_endian_samples() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    for (color, format, data) in [
+        (
+            4,
+            PixelFormat::GrayAlpha,
+            &[0, 0x12, 0x34, 0xff, 0xfe, 0x23, 0x45, 0, 1][..],
+        ),
+        (
+            6,
+            PixelFormat::Rgba,
+            &[
+                0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xff, 0xfe, 0xab, 0xcd, 0xef, 0, 1, 2, 0, 1,
+            ],
+        ),
+    ] {
+        let id = doc.register_image(&png16(color, data), Default::default())?;
+        assert_eq!(
+            id,
+            doc.register_pixels16_be(2, 1, format, &data[1..], Default::default())?
+        );
+    }
+    let mut keyed = png16(0, &[0, 0x7f, 1, 0x7f, 2]);
+    let mut key = Vec::new();
+    chunk(&mut key, b"tRNS", &[0x7f, 1]);
+    keyed.splice(33..33, key);
+    let id = doc.register_image(&keyed, Default::default())?;
+    assert_eq!(
+        id,
+        doc.register_pixels16_be(
+            2,
+            1,
+            PixelFormat::GrayAlpha,
+            &[0x7f, 1, 0, 0, 0x7f, 2, 255, 255],
+            Default::default()
+        )?
+    );
+    let mut page = doc.start_page(20., 10.)?;
+    page.register_pixels16_be(
+        1,
+        1,
+        PixelFormat::GrayAlpha,
+        &[0, 1, 255, 255],
+        Default::default(),
+    )?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/SMask ").count(), 3);
+    assert_eq!(text.matches("/BitsPerComponent 16").count(), 7);
+    Ok(())
+}
+
+#[test]
+fn sixteen_bit_inputs_check_version_lengths_and_budget_before_writing() -> std::io::Result<()> {
+    let rgb = png16(2, &[0; 13]);
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+    let before = doc.stats().objects;
+    assert!(doc.register_image(&rgb, Default::default()).is_err());
+    assert!(
+        doc.register_image(&png16(6, &[0; 17]), Default::default())
+            .is_err()
+    );
+    assert!(
+        doc.register_pixels16_be(2, 1, PixelFormat::Rgb, &[0; 12], Default::default())
+            .is_err()
+    );
+    assert_eq!(before, doc.stats().objects);
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().objects;
+    let mut limits = ImageLimits::default();
+    limits.max_alloc = Some(11);
+    assert!(doc.register_image(&rgb, limits).is_err());
+    for (w, h, n) in [(2, 1, 6), (2, 1, 13), (i32::MAX as u32, i32::MAX as u32, 0)] {
+        assert!(
+            doc.register_pixels16_be(w, h, PixelFormat::Rgb, &vec![0; n], Default::default())
+                .is_err()
+        );
+    }
+    let mut huge = rgb;
+    huge[16..24].fill(255);
+    huge[16] = 127;
+    huge[20] = 127;
+    let crc = crc32fast::hash(&huge[12..29]);
+    huge[29..33].copy_from_slice(&crc.to_be_bytes());
+    assert!(doc.register_image(&huge, ImageLimits::no_limits()).is_err());
+    assert_eq!(before, doc.stats().objects);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sixteen_bit_png_predictor_and_partial_alpha_render() -> Result<(), Box<dyn std::error::Error>> {
+    for ascii in [true, false] {
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 5))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        let rgb = png16(2, &[1, 255, 255, 0, 0, 0, 0, 1, 1, 0, 0, 255, 255]);
+        let rgba = png16(
+            6,
+            &[
+                0, 255, 255, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+            ],
+        );
+        let top = doc.register_image(&rgb, Default::default())?;
+        let bottom = doc.register_image(&rgba, Default::default())?;
+        let mut page = doc.start_page(80., 80.)?;
+        page.draw_image(top, PageBox::new(0., 40., 80., 80.))?;
+        page.draw_image(bottom, PageBox::new(0., 0., 80., 40.))?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        assert!(!ascii || pdf.is_ascii());
+        common::check_pixels(
+            pdf,
+            80,
+            80,
+            &[
+                (10, 10, [255, 0, 0]),
+                (60, 10, [0, 0, 255]),
+                (10, 60, [255, 127, 127]),
+                (60, 60, [0, 0, 255]),
+            ],
+            2,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn archival_sixteen_bit_png_keeps_profile_and_alpha() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
+    for archive in [PdfA::A2b, PdfA::A4] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+        let mut doc = Document::new_checked(
+            Vec::new(),
+            Targets {
+                archive: Some(archive),
+                ua1: false,
+            },
+            verifier,
+        )?;
+        let mut profile = b"Profile\0\0".to_vec();
+        profile.extend(zip(yuba::SRGB));
+        let mut chunk_bytes = Vec::new();
+        chunk(&mut chunk_bytes, b"iCCP", &profile);
+        for (color, format, n) in [(2, PixelFormat::Rgb, 12), (6, PixelFormat::Rgba, 16)] {
+            let raw = &[
+                0, 0xab, 0xcd, 0, 0, 0, 0, 0x80, 1, 0x12, 0x34, 0x56, 0x78, 0, 0, 0xff, 0xff,
+            ][..=n];
+            let mut png = png16(color, raw);
+            png.splice(33..33, chunk_bytes.iter().copied());
+            let id = doc.register_image(&png, Default::default())?;
+            let profile = doc.register_icc_profile(yuba::SRGB)?;
+            let options = yuba::ImageOptions {
+                profile: Some(profile),
+                interpolate: true,
+            };
+            assert_eq!(
+                id,
+                doc.register_pixels16_be(2, 1, format, &raw[1..], options)?
+            );
+            let mut page = doc.start_page(100., 50.)?;
+            page.draw_image(id, PageBox::new(0., 0., 100., 50.))?;
+            page.finish()?;
+        }
+        let (pdf, issues) = doc.finish_checked(
+            &yuba::Metadata {
+                title: Some("Samples"),
+                created: Some("2026-02-01".parse()?),
+                ..Default::default()
+            },
+            Mode::Report,
+            |_| {},
+        )?;
+        assert!(issues.is_empty(), "{archive:?} {issues:?}");
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/SMask ").count(), 1);
+        assert_eq!(text.matches("/BitsPerComponent 16").count(), 4);
+        assert!(!text.contains("/Interpolate true"));
+    }
+    Ok(())
+}
+
+#[test]
+fn interlaced_sixteen_bit_gray_keeps_both_bytes() -> std::io::Result<()> {
+    // At 2x1, only Adam7 passes 1 and 6 contain pixels.
+    let mut input = png16(0, &[0, 0x5a, 0x23, 0, 0x5a, 0x24]);
+    input[28] = 1;
+    let crc = crc32fast::hash(&input[12..29]);
+    input[29..33].copy_from_slice(&crc.to_be_bytes());
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_image(&input, Default::default())?;
+    assert_eq!(
+        id,
+        doc.register_pixels16_be(
+            2,
+            1,
+            PixelFormat::Gray,
+            &[0x5a, 0x23, 0x5a, 0x24],
+            Default::default()
+        )?
+    );
+    Ok(())
+}

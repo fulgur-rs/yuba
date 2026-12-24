@@ -67,22 +67,7 @@ pub(super) fn append(
                 peak = peak.max(target.len() - start);
                 unfilter(pdf, params, target, start)?;
             }
-            b"BrotliDecode" => {
-                let decoded = if filters.len() == 1 && stream.filters().is_ok() {
-                    stream.decompressed_content_with_limit(remaining)
-                } else {
-                    let mut dict = Dictionary::new();
-                    dict.set("Filter", Object::Name(name.to_vec()));
-                    Stream::new(dict, input.into_owned()).decompressed_content_with_limit(remaining)
-                }
-                .map_err(malformed)?;
-                peak = peak.max(decoded.len());
-                if last {
-                    out.extend_from_slice(&decoded);
-                }
-                input = Cow::Owned(decoded);
-                continue;
-            }
+            b"BrotliDecode" => brotli(&input, target, remaining)?,
             _ => return Err(invalid("unsupported segmented content filter")),
         }
         peak = peak.max(target.len() - start);
@@ -218,6 +203,30 @@ fn paeth(left: u8, up: u8, corner: u8) -> u8 {
     }
 }
 
+fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
+    *left = left
+        .checked_sub(bytes.len())
+        .ok_or_else(|| invalid("page contents exceed decode budget"))?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+// Decode straight into the reusable segment buffer. Read once more at the
+// exact budget to distinguish a valid end marker from truncation or overflow.
+fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
+    use std::io::Read;
+    let mut decoder = brotli_decompressor::Decompressor::new(input, 4096);
+    let mut buf = [0; 16384];
+    loop {
+        let capacity = buf.len().min(remaining.saturating_add(1));
+        let n = decoder.read(&mut buf[..capacity]).map_err(malformed)?;
+        if n == 0 {
+            return Ok(());
+        }
+        emit(out, &mut remaining, &buf[..n])?;
+    }
+}
+
 fn inflate(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
     use flate2::{Decompress, FlushDecompress, Status};
     let mut decoder = Decompress::new(true);
@@ -225,15 +234,12 @@ fn inflate(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> 
     loop {
         let start = decoder.total_in() as usize;
         let before = decoder.total_out();
-        let capacity = buf.len().min(remaining + 1);
+        let capacity = buf.len().min(remaining.saturating_add(1));
         let status = decoder
             .decompress(&input[start..], &mut buf[..capacity], FlushDecompress::None)
             .map_err(malformed)?;
         let count = (decoder.total_out() - before) as usize;
-        remaining = remaining
-            .checked_sub(count)
-            .ok_or_else(|| invalid("page contents exceed decode budget"))?;
-        out.extend_from_slice(&buf[..count]);
+        emit(out, &mut remaining, &buf[..count])?;
         if status == Status::StreamEnd {
             return Ok(());
         }
@@ -252,14 +258,11 @@ fn lzw(mut input: &[u8], out: &mut Vec<u8>, mut remaining: usize, early: i64) ->
     };
     let mut buf = [0; 16384];
     loop {
-        let capacity = buf.len().min(remaining + 1);
+        let capacity = buf.len().min(remaining.saturating_add(1));
         let result = decoder.decode_bytes(input, &mut buf[..capacity]);
         let status = result.status.map_err(malformed)?;
         input = &input[result.consumed_in..];
-        remaining = remaining
-            .checked_sub(result.consumed_out)
-            .ok_or_else(|| invalid("page contents exceed decode budget"))?;
-        out.extend_from_slice(&buf[..result.consumed_out]);
+        emit(out, &mut remaining, &buf[..result.consumed_out])?;
         match status {
             LzwStatus::Done => return Ok(()),
             LzwStatus::NoProgress => return Err(invalid("incomplete LZW content")),
@@ -271,6 +274,62 @@ fn lzw(mut input: &[u8], out: &mut Vec<u8>, mut remaining: usize, early: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // brotli -q 4 over the exact ASCII operators below, without a newline.
+    const BR: &[u8] = b"\x8f\x08\x80q 0 0 10 10 re f Q\x03";
+
+    #[test]
+    fn brotli_obeys_segment_budget_and_checks_the_end_marker() {
+        use lopdf::dictionary;
+        let mut pdf = lopdf::Document::new();
+        let filter = pdf.add_object(Object::Name(b"BrotliDecode".to_vec()));
+        let mut stream = Stream::new(dictionary! {"Filter"=>filter}, BR.to_vec());
+        let plain = b"q 0 0 10 10 re f Q";
+        let mut out = vec![42];
+        assert_eq!(
+            append(&pdf, &stream, &mut out, plain.len()).unwrap(),
+            plain.len()
+        );
+        assert_eq!(out[0], 42);
+        assert_eq!(&out[1..], plain);
+        for budget in [0, plain.len() - 1] {
+            assert!(append(&pdf, &stream, &mut Vec::new(), budget).is_err());
+        }
+        stream.content.pop();
+        assert!(append(&pdf, &stream, &mut Vec::new(), plain.len()).is_err());
+    }
+
+    #[test]
+    fn brotli_filter_chain_accounts_for_larger_intermediate() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        // The RunLength stage expands one literal run containing the Brotli stream.
+        let mut encoded = vec![(BR.len() - 1) as u8];
+        encoded.extend_from_slice(BR);
+        encoded.push(128);
+        let stream = Stream::new(
+            dictionary! {"Filter"=>vec!["RunLengthDecode".into(), "BrotliDecode".into()]},
+            encoded,
+        );
+        let mut out = Vec::new();
+        assert_eq!(append(&pdf, &stream, &mut out, BR.len()).unwrap(), BR.len());
+        assert_eq!(out, b"q 0 0 10 10 re f Q");
+        assert!(append(&pdf, &stream, &mut Vec::new(), BR.len() - 1).is_err());
+    }
+
+    #[test]
+    fn brotli_as_first_filter_checks_intermediate_budget() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        let stream = Stream::new(
+            dictionary! {"Filter"=>vec!["BrotliDecode".into(), "RunLengthDecode".into()]},
+            b"\x0f\x02\x80\x02q Q\x80\x03".to_vec(),
+        );
+        let mut out = Vec::new();
+        assert_eq!(append(&pdf, &stream, &mut out, 5).unwrap(), 5);
+        assert_eq!(out, b"q Q");
+        assert!(append(&pdf, &stream, &mut Vec::new(), 4).is_err());
+    }
 
     #[test]
     fn lzw_png_prediction_uses_component_stride_and_preserves_prefix() {

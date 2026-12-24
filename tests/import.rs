@@ -869,10 +869,19 @@ fn predicted_source(predictor: i64) -> lopdf::Document {
 
 #[test]
 fn indirect_filters_and_predictors_preserve_merged_instructions() -> Test {
+    let mut brotli = source();
+    let id = brotli.page_iter().next().unwrap();
+    let first = brotli.get_dictionary(id)?.get(b"Contents")?.as_array()?[0].as_reference()?;
+    let filter = brotli.add_object(Object::Name(b"BrotliDecode".to_vec()));
+    *brotli.get_object_mut(first)?.as_stream_mut()? = Stream::new(
+        dictionary! {"Filter"=>filter},
+        b"\x8f\x0c\x801 0 0 rg 10 20 40 40 re f \x03".to_vec(),
+    );
     for input in [1, 2, 10, 11, 12, 13, 14, 15]
         .into_iter()
         .map(predicted_source)
         .chain([1, 2, 4, 8, 16].into_iter().map(tiff_source))
+        .chain([brotli])
     {
         for file in [false, true] {
             if file && !cfg!(feature = "flpdf") {
@@ -982,9 +991,10 @@ fn lzw_end_marker_and_budget_are_required_for_both_width_switches() -> Test {
 }
 
 #[test]
-fn damaged_ascii_and_run_length_segments_never_become_partial_forms() -> Test {
+fn damaged_filtered_segments_never_become_partial_forms() -> Test {
     for (filter, payload) in [
         ("ASCIIHexDecode", &b"7120"[..]),
+        ("BrotliDecode", b"\x8f\x08\x80q 0 0 10 10 re f Q"),
         ("ASCII85Decode", b"!!~"),
         ("ASCII85Decode", b"!!v!!~>"),
         ("ASCII85Decode", b"!~>"),

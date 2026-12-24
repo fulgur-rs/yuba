@@ -337,3 +337,147 @@ fn combined_paint_validates_before_writing_the_path_once() {
         }
     }
 }
+
+fn scoped_page() -> std::io::Result<Vec<u8>> {
+    use yuba::{
+        Document, PageBox, PageSettings, PixelFormat, Transparency,
+        geom::{PathBuilder, Rect, Transform},
+        paint::FillRule,
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let image = doc.register_pixels(1, 1, PixelFormat::Rgb, &[255, 0, 0])?;
+    let mut page = doc.start_page_with(
+        PageSettings::from_wh(100., 100.)
+            .unwrap()
+            .fit_media_to_content(),
+    )?;
+    let mut clip = PathBuilder::new();
+    clip.push_rect(Rect::from_xywh(0., 0., 30., 20.).unwrap());
+    clip.push_rect(Rect::from_xywh(10., 5., 10., 10.).unwrap());
+    let clip = clip.finish().unwrap();
+    let result = page.with_transform(Transform::from_translate(20., 10.), |page| {
+        page.with_clip_path(&clip, FillRule::EvenOdd, |page| {
+            page.flush_content()?;
+            page.with_transparency(Transparency::opacity(0.5), |page| {
+                page.draw_image(image, PageBox::new(-10., -10., 45., 25.))?;
+                page.flush_content()
+            })?;
+            Err::<(), _>(std::io::Error::other("stop drawing"))
+        })
+    });
+    assert_eq!(result.unwrap_err().to_string(), "stop drawing");
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 10., 10.)
+        .fill_nonzero();
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn page_scopes_restore_clip_and_transform_on_error_across_flushes() -> std::io::Result<()> {
+    let bytes = scoped_page()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert!(pdf.contains("/MediaBox [0 0 50 30]"));
+    assert!(pdf.contains("W*\nn"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn scoped_image_keeps_clip_hole_and_outside_marks() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        scoped_page()?,
+        50,
+        30,
+        &[
+            (5, 25, [0, 0, 255]),
+            (15, 10, [255; 3]),
+            (25, 10, [255, 127, 127]),
+            (35, 10, [255; 3]),
+            (45, 10, [255, 127, 127]),
+        ],
+        1,
+    )
+}
+
+#[test]
+fn page_scopes_reject_invalid_transforms_and_unbalanced_groups() -> std::io::Result<()> {
+    use yuba::{Document, GroupOptions, PageBox, geom::Transform};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        page.with_transform(
+            Transform::from_translate(f32::NAN, 0.),
+            |_| -> std::io::Result<()> { panic!() }
+        )
+        .is_err()
+    );
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    let bounds = PageBox::new(0., 0., 10., 10.);
+    page.begin_group(bounds)?;
+    let n = page.with_transform(Transform::identity(), |p| {
+        assert!(p.end_group(GroupOptions::default()).is_err());
+        Ok(42)
+    })?;
+    assert_eq!(n, 42);
+    let group = page.end_group(GroupOptions::default())?;
+    page.draw_group(&group)?;
+    assert!(
+        page.with_transform(Transform::identity(), |p| p.begin_group(bounds))
+            .is_err()
+    );
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn scoped_transform_composes_and_restores_without_following_child_forms() -> std::io::Result<()> {
+    use yuba::{Document, GroupOptions, PageBox, Transparency, geom::Transform};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let scale = Transform::from_scale(2., 3.);
+    page.with_transform(scale, |p| {
+        assert_eq!(p.scope_transform(), scale);
+        p.with_transparency(Transparency::opacity(0.8), |p| {
+            p.with_transform(Transform::from_translate(10., 5.), |p| {
+                assert_eq!(
+                    p.scope_transform(),
+                    Transform::from_row(2., 0., 0., 3., 20., 15.)
+                );
+                p.begin_group(PageBox::new(0., 0., 10., 10.))?;
+                assert_eq!(p.scope_transform(), Transform::identity());
+                let group = p.end_group(GroupOptions::default())?;
+                p.draw_group(&group)
+            })
+        })?;
+        assert!(
+            p.with_transform(Transform::from_scale(f32::MAX, 1.), |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(p.scope_transform(), scale);
+        Ok(())
+    })?;
+    assert_eq!(page.scope_transform(), Transform::identity());
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn unfinished_group_does_not_mask_the_drawing_error() -> std::io::Result<()> {
+    use yuba::{Document, PageBox, geom::Transform};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    let err = page
+        .with_transform(Transform::identity(), |p| {
+            p.begin_group(PageBox::new(0., 0., 10., 10.))?;
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(page.finish().is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}

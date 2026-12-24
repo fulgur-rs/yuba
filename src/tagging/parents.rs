@@ -107,23 +107,19 @@ pub(super) struct PendingPage {
 impl PendingPage {
     pub fn write(self, w: &mut Writer<impl Write>) -> Result<()> {
         debug_assert!(self.parents.complete());
-        w.object(self.array, |c| {
-            let mut array = c.indirect(self.array).array();
-            match self.parents.slots {
-                Slots::Empty => {}
-                Slots::Run { start, end, owner } => {
-                    debug_assert_eq!(start, 0);
-                    array.items(std::iter::repeat_n(owner, end as usize));
-                }
-                Slots::Dense(slots) => {
-                    array.items(
-                        slots
-                            .into_iter()
-                            .map(|id| id.expect("all parents assigned")),
-                    );
-                }
+        match self.parents.slots {
+            Slots::Empty => w.references(self.array, std::iter::empty::<Ref>()),
+            Slots::Run { start, end, owner } => {
+                debug_assert_eq!(start, 0);
+                w.references(self.array, std::iter::repeat_n(owner, end as usize))
             }
-        })
+            Slots::Dense(slots) => w.references(
+                self.array,
+                slots
+                    .into_iter()
+                    .map(|id| id.expect("all parents assigned")),
+            ),
+        }
     }
 }
 

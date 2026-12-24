@@ -1,3 +1,4 @@
+mod arrays;
 use pdf_writer::{Chunk, Ref};
 use std::io::{self, Result, Write};
 

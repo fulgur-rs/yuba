@@ -270,9 +270,7 @@ impl Fields {
             )?;
         }
         for node in self.nodes {
-            w.object(node.array, |c| {
-                c.indirect(node.array).array().items(node.kids);
-            })?;
+            w.references(node.array, node.kids.into_iter())?;
         }
         Ok(FormResources {
             roots: self.roots,

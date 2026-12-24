@@ -158,7 +158,7 @@ impl<W: Write> Page<'_, W> {
             group = self.sbix_glyph(id, &raw, &face, gid)?;
         }
         // Mixed outline fonts retain normal subset text for all glyphs.
-        // Use the same PNG validation and metrics as bitmap-only banks.
+        // Use the same image validation and metrics as bitmap-only banks.
         if group.is_none()
             && let Some(raster) = face
                 .tables()

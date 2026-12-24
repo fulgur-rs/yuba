@@ -14,6 +14,7 @@ pub(super) struct Graph<'a> {
     pub input: &'a lopdf::Document,
     pub ids: &'a mut HashMap<ObjectId, Ref>,
     pub limits: Limits,
+    pub stream_limits: StreamLimits,
     #[cfg(feature = "flpdf")]
     pub reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
@@ -65,7 +66,7 @@ impl Graph<'_> {
             let loaded;
             #[cfg(feature = "flpdf")]
             let obj = if let Some(reader) = self.reader {
-                loaded = reader.borrow_mut().resource(old)?;
+                loaded = reader.borrow_mut().resource(old, self.stream_limits)?;
                 Some(&loaded)
             } else {
                 obj
@@ -73,6 +74,7 @@ impl Graph<'_> {
             let obj = obj.ok_or_else(|| invalid("dangling PDF resource"))?;
             match obj {
                 Object::Stream(stream) => {
+                    self.stream_limits.check(self.input, stream)?;
                     if stream.dict.has(b"F") {
                         return Err(invalid("external PDF stream"));
                     }

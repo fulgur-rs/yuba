@@ -127,7 +127,7 @@ impl Segments<'_> {
     fn payload<'a>(&mut self, _id: ObjectId, stream: &'a Stream) -> Result<Cow<'a, Stream>> {
         #[cfg(feature = "flpdf")]
         if let Some(reader) = self.input.reader {
-            let payload = reader.borrow_mut().segment(_id)?;
+            let payload = reader.borrow_mut().segment(_id, self.input.stream_limits)?;
             // A seekable file can change between validation and replay.
             let hash = blake3::hash(&payload.content);
             if *self.fingerprints.entry(_id).or_insert(hash) != hash {
@@ -237,7 +237,7 @@ fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
     });
     let data = Data::get(&pdf, page)?;
     let mut input = Input::Parsed(&pdf);
-    let loaded = input.load(page, Load::Form)?;
+    let loaded = input.load(page, Load::Form, StreamLimits::default())?;
     let FormData::Segmented(mut reader) = data.form_data(&loaded, Limits::default(), false)? else {
         panic!("the complete decoded page was retained");
     };
@@ -288,7 +288,7 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
         });
         let data = Data::get(&pdf, page)?;
         let mut input = Input::Parsed(&pdf);
-        let loaded = input.load(page, Load::Form)?;
+        let loaded = input.load(page, Load::Form, StreamLimits::default())?;
         let expected = [plain.as_slice(), b"q Q", &plain].join(&b'\n');
         let mut limits = Limits {
             max_decoded_bytes: Some(expected.len() - 1),
@@ -373,7 +373,7 @@ fn predictor_rows_resume_without_retaining_decoded_segments() -> Result<()> {
             });
             let data = Data::get(&pdf, page)?;
             let mut input = Input::Parsed(&pdf);
-            let loaded = input.load(page, Load::Form)?;
+            let loaded = input.load(page, Load::Form, StreamLimits::default())?;
             // The preceding segment contributes only its reconstructed
             // content. The current one must also fit all PNG row markers.
             let mut limits = Limits {

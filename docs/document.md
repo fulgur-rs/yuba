@@ -96,6 +96,17 @@ For a final Brotli filter, Yuba decodes up to 64 KiB per block and retains the d
 When the last filter is Flate or LZW, Yuba decodes in blocks of up to 64 KiB, aligned to complete predictor rows. A wider row is processed on its own. PNG prediction retains one previous row across blocks. Large segments are decoded once for validation and again for output. Small decoded segments can be reused for repeated references.
 Each intermediate filter also passes at most 64 KiB at a time, or one complete predictor row if it is wider. Memory usage depends on the number of active filters, their decoder states, predictor rows and the compressed input. Yuba checks every stage’s byte budget and end marker even if a later filter has already finished.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
-These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
+For independent per-stream limits, configure the source before importing the first page. For example, to accept at most 16 MiB of encoded data and two source filters per stream, use
+
+```rust
+source.set_stream_limits(yuba::import::StreamLimits {
+    max_encoded_bytes: Some(16 * 1024 * 1024),
+    max_filters: Some(2),
+});
+```
+
+These optional limits apply to content and resource streams, including streams copied without decoding. With flpdf, Yuba checks the declared length and filter count before requesting the payload. For parsed documents it checks the actual byte slice. Zero filters permits unfiltered streams only. Output filters do not count. Changes apply to future reads and copies, leaving previously emitted forms and resources in place. Discard the output on import failure because some dependencies may already have been written.
+
+These limits exclude input parsing and decoder working memory. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85, Brotli or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
 Import skips annotations, bookmarks and document tags. It does not sanitize unsafe content.

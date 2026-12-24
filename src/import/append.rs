@@ -44,7 +44,7 @@ impl Loaded<'_> {
             }
             pdf.objects
                 .entry(key)
-                .or_insert(reader.borrow_mut().resource(key)?)
+                .or_insert(reader.borrow_mut().resource(key, self.stream_limits)?)
         } else {
             resources
         };
@@ -56,7 +56,7 @@ impl Loaded<'_> {
             }
             pdf.objects
                 .entry(key)
-                .or_insert(reader.borrow_mut().resource(key)?);
+                .or_insert(reader.borrow_mut().resource(key, self.stream_limits)?);
         }
         Ok(self)
     }
@@ -139,7 +139,7 @@ impl<W: Write> Document<W> {
         options: AppendOptions<'_>,
     ) -> Result<(Ref, Option<DeferredAnnotations>)> {
         let old = source.page_id(self, index)?;
-        let input = source.input.load(old, Load::Append)?;
+        let input = source.input.load(old, Load::Append, source.stream_limits)?;
         #[cfg(feature = "flpdf")]
         let input = if options.underlay.is_some() {
             input.with_layer_resources(old)?
@@ -164,6 +164,7 @@ impl<W: Write> Document<W> {
             reader: input.reader,
             ids: &mut source.ids,
             limits: source.limits,
+            stream_limits: source.stream_limits,
         };
         graph
             .copy(self, &data, graph::Target::Page(layer.as_ref()))

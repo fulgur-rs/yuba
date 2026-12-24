@@ -14,9 +14,9 @@ pub(super) use raw::Raw;
 
 pub(super) trait ReadSource {
     fn pipe(&mut self, id: ObjectId, sink: &mut dyn flpdf::Pipeline) -> Result<()>;
-    fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document>;
-    fn resource(&mut self, id: ObjectId) -> Result<Object>;
-    fn segment(&mut self, id: ObjectId) -> Result<Stream>;
+    fn page(&mut self, id: ObjectId, mode: Load, limits: StreamLimits) -> Result<lopdf::Document>;
+    fn resource(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Object>;
+    fn segment(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Stream>;
 }
 
 // Some flpdf stream operations turn I/O failures into generic PDF errors.
@@ -59,16 +59,16 @@ impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
         checked(&self.1, self.0.pipe(id, sink))
     }
 
-    fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document> {
-        checked(&self.1, self.0.page(id, mode))
+    fn page(&mut self, id: ObjectId, mode: Load, limits: StreamLimits) -> Result<lopdf::Document> {
+        checked(&self.1, self.0.page(id, mode, limits))
     }
 
-    fn resource(&mut self, id: ObjectId) -> Result<Object> {
-        checked(&self.1, self.0.resource(id))
+    fn resource(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Object> {
+        checked(&self.1, self.0.resource(id, limits))
     }
 
-    fn segment(&mut self, id: ObjectId) -> Result<Stream> {
-        checked(&self.1, self.0.segment(id))
+    fn segment(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Stream> {
+        checked(&self.1, self.0.segment(id, limits))
     }
 }
 
@@ -113,6 +113,7 @@ impl<W: Write> Document<W> {
             pages,
             owner: self.owner.clone(),
             limits,
+            stream_limits: StreamLimits::default(),
             ids: HashMap::new(),
             forms: HashMap::new(),
         })
@@ -251,7 +252,7 @@ enum Fetch {
     Decode,
 }
 
-fn stream(h: &Handle, fetch: Fetch) -> Result<Stream> {
+fn stream(h: &Handle, fetch: Fetch, limits: StreamLimits) -> Result<Stream> {
     if h.type_name().map_err(malformed)? != "stream" {
         return Err(invalid("expected PDF stream"));
     }
@@ -261,23 +262,33 @@ fn stream(h: &Handle, fetch: Fetch) -> Result<Stream> {
         return Ok(Stream::new(Dictionary::new(), Vec::new()));
     }
     let header = h.try_get_stream_dict().map_err(malformed)?;
+    // Check the original handles before expanding the filter list or
+    // asking flpdf to allocate a buffer for the stream payload.
+    let length = header.try_get_key(b"/Length").map_err(malformed)?;
+    if !length.try_is_integer().map_err(malformed)? {
+        return Err(invalid("invalid PDF stream length"));
+    }
+    let length = length.try_get_int_value().map_err(malformed)?;
+    limits.check_bytes(usize::try_from(length).map_err(malformed)?)?;
+    if limits.max_filters.is_some() {
+        let filter = header.try_get_key(b"/Filter").map_err(malformed)?;
+        let count = if filter.try_is_array().map_err(malformed)? {
+            filter.try_get_array_n_items().map_err(malformed)?
+        } else {
+            usize::from(!filter.try_is_null().map_err(malformed)?)
+        };
+        limits.check_filters(count)?;
+    }
     let dict = dict(&header, 0, true)?;
     if dict.has(b"F") {
         return Err(invalid("external PDF stream"));
     }
-    if matches!(fetch, Fetch::Copy) {
-        let length = header
-            .try_get_key(b"/Length")
-            .map_err(malformed)?
-            .try_get_int_value()
-            .map_err(malformed)?;
-        if length >= crate::writer::BATCH_BYTES as i64 {
-            // Keep the source length with the dictionary for Raw::new.
-            i32::try_from(length).map_err(malformed)?;
-            let mut stream = Stream::new(dict, Vec::new());
-            stream.dict.set("Length", length);
-            return Ok(stream);
-        }
+    if matches!(fetch, Fetch::Copy) && length >= crate::writer::BATCH_BYTES as i64 {
+        // Keep the source length with the dictionary for Raw::new.
+        i32::try_from(length).map_err(malformed)?;
+        let mut stream = Stream::new(dict, Vec::new());
+        stream.dict.set("Length", length);
+        return Ok(stream);
     }
     let bytes = Rc::unwrap_or_clone(h.get_raw_stream_data().map_err(malformed)?);
     Ok(Stream::new(dict, bytes))
@@ -325,10 +336,10 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         check(self)
     }
 
-    fn resource(&mut self, key: ObjectId) -> Result<Object> {
+    fn resource(&mut self, key: ObjectId, limits: StreamLimits) -> Result<Object> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
         let obj = if h.type_name().map_err(malformed)? == "stream" {
-            Object::Stream(stream(&h, Fetch::Copy)?)
+            Object::Stream(stream(&h, Fetch::Copy, limits)?)
         } else {
             value(&h, 0, true)?
         };
@@ -336,15 +347,15 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         Ok(obj)
     }
 
-    fn segment(&mut self, key: ObjectId) -> Result<Stream> {
+    fn segment(&mut self, key: ObjectId, limits: StreamLimits) -> Result<Stream> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
-        let mut content = stream(&h, Fetch::Decode)?;
+        let mut content = stream(&h, Fetch::Decode, limits)?;
         resolve_parameters(self, &mut content)?;
         check(self)?;
         Ok(content)
     }
 
-    fn page(&mut self, key: ObjectId, mode: Load) -> Result<lopdf::Document> {
+    fn page(&mut self, key: ObjectId, mode: Load, limits: StreamLimits) -> Result<lopdf::Document> {
         // Keep just the page attributes used by the shared importer. Never
         // follow annotations, other pages, or document-level actions.
         let mut input = lopdf::Document::new();
@@ -400,6 +411,7 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                                 let content = stream(
                                     &item,
                                     if read { Fetch::Copy } else { Fetch::Reference },
+                                    limits,
                                 )?;
                                 entry.insert(Object::Stream(content));
                             }
@@ -466,7 +478,7 @@ fn shared_dictionaries_stay_indirect_until_graph_copy() -> Result<()> {
     let mut doc = Document::new(Vec::new())?;
     let mut src = doc.open_pdf_source(io::Cursor::new(bytes), Limits::default())?;
     for mode in [Load::Form, Load::Append] {
-        let loaded = src.input.load(page, mode)?;
+        let loaded = src.input.load(page, mode, src.stream_limits)?;
         assert_eq!(loaded.page.objects.len(), 1);
         let dict = loaded.page.get_dictionary(page).unwrap();
         assert_eq!(

@@ -127,7 +127,8 @@ impl<'a> Data<'a> {
 
 // A tolerant iterator can skip a broken child and silently change every
 // subsequent page number. Validate the tree without relying on Count for allocation.
-pub(super) fn index(input: &lopdf::Document) -> Result<Vec<ObjectId>> {
+pub(super) fn index(input: &lopdf::Document, mut tree: PageTreeLimits) -> Result<Vec<ObjectId>> {
+    tree.charge(1, 1)?;
     let root = input
         .catalog()
         .and_then(|d| d.get(b"Pages"))
@@ -136,7 +137,7 @@ pub(super) fn index(input: &lopdf::Document) -> Result<Vec<ObjectId>> {
     if get(input.get_dictionary(root).map_err(malformed)?, b"Parent").is_some() {
         return Err(invalid("root Pages node has a parent"));
     }
-    let children = |id| {
+    let mut children = |id, level| {
         let pages = input.get_dictionary(id).map_err(malformed)?;
         if !pages.has_type(b"Pages") {
             return Err(invalid("invalid page tree node"));
@@ -145,9 +146,10 @@ pub(super) fn index(input: &lopdf::Document) -> Result<Vec<ObjectId>> {
             .get_deref(b"Kids", input)
             .and_then(Object::as_array)
             .map_err(malformed)?;
+        tree.charge(kids.len(), level)?;
         Ok(kids.iter())
     };
-    let mut stack = vec![(root, children(root)?)];
+    let mut stack = vec![(root, children(root, 2)?)];
     let mut seen = std::collections::HashSet::from([root]);
     let mut result = Vec::new();
     while let Some((parent, kids)) = stack.last_mut() {
@@ -171,7 +173,7 @@ pub(super) fn index(input: &lopdf::Document) -> Result<Vec<ObjectId>> {
         if child.has_type(b"Page") {
             result.push(id);
         } else {
-            stack.push((id, children(id)?));
+            stack.push((id, children(id, stack.len() + 2)?));
         }
     }
     Ok(result)

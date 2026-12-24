@@ -91,6 +91,33 @@ fn malformed(err: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("PDF import: {err}"))
 }
 
+/// Optional input page-tree budgets, applied during indexing. Both default
+/// to unlimited. These exclude the input parser's own allocations and the
+/// drawing resources covered by [Limits].
+#[derive(Default, Debug, Clone, Copy)]
+pub struct PageTreeLimits {
+    /// Total number of Pages nodes and Page leaves, including the root.
+    pub max_nodes: Option<usize>,
+    /// Maximum number of levels, counting the root as level one.
+    pub max_depth: Option<usize>,
+}
+
+impl PageTreeLimits {
+    // Account for all siblings before following the first one. Never use
+    // the untrusted Count entry to allocate memory or accept a subtree.
+    fn charge(&mut self, count: usize, level: usize) -> Result<()> {
+        if count != 0 && self.max_depth.is_some_and(|depth| level > depth) {
+            return Err(invalid("PDF page tree exceeds depth budget"));
+        }
+        if let Some(left) = &mut self.max_nodes {
+            *left = left
+                .checked_sub(count)
+                .ok_or_else(|| invalid("PDF page tree exceeds node budget"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Optional budgets independent of the destination PDF version.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Limits {
@@ -157,10 +184,20 @@ impl Source<'_> {
 impl<W: Write> Document<W> {
     /// Bind an unencrypted source to this output document. Page indices start at zero.
     pub fn pdf_source<'a>(&self, input: &'a lopdf::Document, limits: Limits) -> Result<Source<'a>> {
+        self.pdf_source_with_tree_limits(input, limits, PageTreeLimits::default())
+    }
+
+    /// Like [Self::pdf_source], with an independent budget for page indexing.
+    pub fn pdf_source_with_tree_limits<'a>(
+        &self,
+        input: &'a lopdf::Document,
+        limits: Limits,
+        tree: PageTreeLimits,
+    ) -> Result<Source<'a>> {
         if input.is_encrypted() {
             return Err(invalid("encrypted PDF input"));
         }
-        let pages = page::index(input)?;
+        let pages = page::index(input, tree)?;
         if pages.is_empty() {
             return Err(invalid("missing PDF pages"));
         }

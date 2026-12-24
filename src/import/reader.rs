@@ -76,6 +76,18 @@ impl<W: Write> Document<W> {
         reader: R,
         limits: Limits,
     ) -> Result<Source<'static>> {
+        self.open_pdf_source_with_tree_limits(reader, limits, PageTreeLimits::default())
+    }
+
+    /// Like [Self::open_pdf_source], with an independent budget for page indexing.
+    /// The reader may parse the cross-reference index and Kids arrays before
+    /// these budgets are checked.
+    pub fn open_pdf_source_with_tree_limits<R: Read + Seek + 'static>(
+        &self,
+        reader: R,
+        limits: Limits,
+        tree: PageTreeLimits,
+    ) -> Result<Source<'static>> {
         let failure = Failure::default();
         let result = (|| {
             let mut pdf = Pdf::open_with_options(
@@ -95,7 +107,7 @@ impl<W: Write> Document<W> {
                 .map_err(malformed)?
                 .try_get_key(b"/Pages")
                 .map_err(malformed)?;
-            let pages = index(root)?;
+            let pages = index(root, tree)?;
             check(&pdf)?;
             Ok((pdf, pages))
         })();
@@ -126,11 +138,21 @@ fn id(handle: &Handle) -> Result<ObjectId> {
 }
 
 // Avoid page iterators that repair invalid trees or change page numbering.
-fn index(root: Handle) -> Result<Vec<ObjectId>> {
-    let mut stack = vec![(root, None)];
+fn index(root: Handle, mut tree: PageTreeLimits) -> Result<Vec<ObjectId>> {
+    struct Branch {
+        parent: ObjectId,
+        child_level: usize,
+        kids: Handle,
+        remaining: std::ops::Range<i64>,
+    }
+    tree.charge(1, 1)?;
+    let mut stack = Vec::<Branch>::new();
     let mut seen = HashSet::new();
     let mut pages = Vec::new();
-    while let Some((node, parent)) = stack.pop() {
+    let mut node = root;
+    let mut parent = None;
+    let mut level = 1;
+    loop {
         let key = id(&node)?;
         if !seen.insert(key) {
             return Err(invalid("repeated or cyclic PDF page node"));
@@ -158,15 +180,30 @@ fn index(root: Handle) -> Result<Vec<ObjectId>> {
                 if !kids.try_is_array().map_err(malformed)? {
                     return Err(invalid("invalid PDF page children"));
                 }
-                stack.extend(
-                    kids.try_get_array_as_vector()
-                        .map_err(malformed)?
-                        .into_iter()
-                        .rev()
-                        .map(|h| (h, Some(key))),
-                );
+                let count = kids.try_get_array_n_items().map_err(malformed)?;
+                tree.charge(count, level + 1)?;
+                if count != 0 {
+                    stack.push(Branch {
+                        parent: key,
+                        child_level: level + 1,
+                        kids,
+                        remaining: 0..i64::try_from(count).map_err(malformed)?,
+                    });
+                }
             }
             _ => return Err(invalid("invalid page tree node")),
+        }
+        // Keep only ancestors with unvisited siblings. A chain of single
+        // children needs at most one cursor, regardless of its depth.
+        let Some(branch) = stack.last_mut() else {
+            break;
+        };
+        let index = branch.remaining.next().expect("nonempty branch");
+        node = branch.kids.try_get_array_item(index).map_err(malformed)?;
+        parent = Some(branch.parent);
+        level = branch.child_level;
+        if branch.remaining.is_empty() {
+            stack.pop();
         }
     }
     if pages.is_empty() {

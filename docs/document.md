@@ -86,6 +86,9 @@ With `pdf_source`, keep the parsed input in memory during import.
 Enable `flpdf` to use `Document::open_pdf_source(reader, limits)` with a seekable input.
 It checks the page tree up front, retains the index and object cache, and reads stream data on demand.
 It disables automatic repair and rejects encrypted input.
+
+To bound the initial page index, pass `import::PageTreeLimits` as the third argument to `doc.pdf_source_with_tree_limits` or `doc.open_pdf_source_with_tree_limits`. For example, `PageTreeLimits { max_nodes: Some(20_000), max_depth: Some(32) }` allows up to 20,000 page and branch objects in total and 32 levels. The root counts as one node at level one. Both limits default to unlimited. Yuba checks each child array against the remaining budget before following its entries. A declared page count does not determine the allocation. The parser can still allocate its own cross-reference table, child arrays and object cache.
+
 When pages share indirect resource or transparency group dictionaries, the importer copies each dictionary once per source and destination. Adding an underlay also reads the original resource and XObject dictionaries for that page to check the new name and preserve existing entries.
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.

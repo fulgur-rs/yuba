@@ -1,7 +1,7 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
 mod bitmap;
 mod cluster;
-use cluster::{Cluster, Mapping};
+use cluster::{Cluster, Mapping, Mappings};
 mod color;
 mod outline;
 mod pdf14;
@@ -479,7 +479,7 @@ pub(crate) struct Font {
     advances: Option<Advances>,
     color: Option<Box<color::Glyphs>>,
     pub(crate) notdef: Option<crate::validation::Site>,
-    pub(crate) text: BTreeMap<u16, Mapping>,
+    pub(crate) text: Mappings,
 }
 // The font arena owns the buffers and coordinates. Index only slots so
 // neither rehashing nor collisions require duplicating those resources.
@@ -610,7 +610,7 @@ impl<W: Write> Document<W> {
             vertical: None,
             aliases: None,
             notdef: None,
-            text: BTreeMap::new(),
+            text: Mappings::default(),
         });
         if let Some(table) = &mut self.font_index {
             table.insert(&self.fonts, slot);
@@ -1135,14 +1135,14 @@ impl<W: Write> Page<'_, W> {
             } else if !text.is_empty() {
                 font.text
                     .entry(cid)
-                    .or_default()
+                    .get_or_insert_default()
                     .set_explicit(text, source, vertical)
                     && actual_text.is_none()
             } else {
                 if checked {
                     font.text
                         .entry(cid)
-                        .or_insert_with(|| Mapping::empty(source, vertical));
+                        .get_or_insert_with(|| Mapping::empty(source, vertical));
                 }
                 false
             };
@@ -1496,7 +1496,7 @@ impl Font {
                 ..info
             },
         );
-        for (id, text) in self.text {
+        for (id, text) in self.text.into_entries() {
             if !text.value.is_empty() {
                 cmap.pair_with_multiple(id, text.value.chars());
             }

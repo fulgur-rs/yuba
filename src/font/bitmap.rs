@@ -339,7 +339,7 @@ fn blank(blanks: &mut BTreeMap<u32, Ref>, width: f32, w: &mut Writer<impl Write>
 pub(super) fn embed(
     banks: Vec<Bank>,
     mut blanks: BTreeMap<u32, Ref>,
-    text: BTreeMap<u16, Mapping>,
+    text: Mappings,
     w: &mut Writer<impl Write>,
 ) -> Result<()> {
     for (
@@ -364,7 +364,7 @@ pub(super) fn embed(
         let mut names = Vec::with_capacity(entries.len());
         for i in 1..=entries.len() {
             names.push(format!("G{i}"));
-            if let Some(t) = text.get(&((slot * CAPACITY + i - 1) as u16))
+            if let Some(t) = text.get((slot * CAPACITY + i - 1) as u16)
                 && !t.value.is_empty()
             {
                 cmap.pair_with_multiple(i as u8, t.value.chars());

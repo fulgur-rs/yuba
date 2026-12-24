@@ -469,3 +469,74 @@ fn finishing_preserves_properties_or_rejects_conflicts() -> std::io::Result<()> 
     assert!(doc.finish_with(Some(raw), |_| {}).is_err());
     Ok(())
 }
+
+#[test]
+fn large_xmp_streams_in_bounded_writes_with_content_ids() -> Result<(), Box<dyn std::error::Error>>
+{
+    struct Sink(Vec<u8>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(
+                bytes.len() <= 64 * 1024,
+                "oversized write of {} bytes",
+                bytes.len()
+            );
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let value = "調査結果 & ".repeat(8192);
+    for ascii in [false, true] {
+        let sink = Sink(Vec::new());
+        let mut doc = if ascii {
+            Document::new_ascii(sink, (1, 7))?
+        } else {
+            Document::new(sink)?
+        };
+        doc.enable_content_ids()?;
+        doc.start_page(100., 100.)?.finish()?;
+        let Sink(bytes) = doc.finish_with_metadata(
+            &Metadata {
+                document_id: Some("urn:report"),
+                xmp_schemas: &[yuba::XmpSchema {
+                    prefix: "rec",
+                    uri: "urn:record",
+                    properties: &[yuba::XmpProperty {
+                        name: "Report",
+                        value: &value,
+                        description: "Report body",
+                    }],
+                }],
+                ..Default::default()
+            },
+            true,
+            |_| {},
+        )?;
+        assert_eq!(bytes.is_ascii(), ascii);
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let packet = pdf.root_handle()?.try_get_key(b"/Metadata")?;
+        let dict = packet.try_get_stream_dict()?;
+        assert_eq!(dict.try_get_key(b"/Type")?.try_get_name()?, b"/Metadata");
+        assert_eq!(dict.try_get_key(b"/Subtype")?.try_get_name()?, b"/XML");
+        let data = packet.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+        let xml = std::str::from_utf8(&data)?;
+        assert!(xml.contains(&format!(
+            "<rec:Report>{}</rec:Report>",
+            value.replace('&', "&amp;")
+        )));
+        assert!(xml.contains("<xmpMM:DocumentID>urn:report</xmpMM:DocumentID>"));
+        assert!(xml.contains("<xmpMM:InstanceID>urn:uuid:"));
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

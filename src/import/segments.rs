@@ -252,11 +252,14 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
     let lzw = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
         .encode(&plain)
         .unwrap();
+    // brotli -q 4 over the 256 KiB plain stream.
+    let brotli = b"\x5f\xff\xff\x03\x40\x5a\x01\x24\x2a\x4e\x9c\x16\x80\xed\xfd\xc0\x06";
     let hex = [b"7120510A".repeat(65536), vec![b'>']].concat();
     let ascii85 = [b"E?J*c".repeat(65536), b"~>".to_vec()].concat();
     let mut runs = [&[127][..], &plain[..128]].concat().repeat(2048);
     runs.push(128);
     for stream in [
+        Stream::new(dictionary! {"Filter" => "BrotliDecode"}, brotli.to_vec()),
         Stream::new(dictionary! {"Filter" => "ASCIIHexDecode"}, hex),
         Stream::new(dictionary! {"Filter" => "ASCII85Decode"}, ascii85),
         Stream::new(dictionary! {"Filter" => "RunLengthDecode"}, runs),

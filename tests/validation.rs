@@ -136,13 +136,6 @@ mod external {
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
             let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
-            doc.set_version_id("2")?;
-            doc.set_trapped(true);
-            if matches!(archive, A4 | A4e | A4f) {
-                assert!(doc.set_info_field("Case", "100").is_err());
-            } else {
-                doc.set_info_field("Case", "100")?;
-            }
             if matches!(archive, A1a | A1b) {
                 let rgb = doc.register_icc_profile(yuba::SRGB)?;
                 doc.set_output_intent(
@@ -151,6 +144,13 @@ mod external {
                     "sRGB IEC61966-2.1",
                     Some("sRGB"),
                 )?;
+            }
+            doc.set_version_id("2")?;
+            doc.set_trapped(true);
+            if matches!(archive, A4 | A4e | A4f) {
+                assert!(doc.set_info_field("Case", "100").is_err());
+            } else {
+                doc.set_info_field("Case", "100")?;
             }
             let id = doc.register_font(font.clone(), 0, &[])?;
             let root = doc.tag(None, Tag::new(Role::Document))?;

@@ -25,6 +25,10 @@ fn extract<const N: usize, const START: usize, const END: usize>(line: &[u8], ou
     }
 }
 
+fn opacity<const N: usize>(line: &[u8], out: &mut Vec<u8>) {
+    out.extend(line.as_chunks::<N>().0.iter().map(|pixel| pixel[N - 1]));
+}
+
 fn stencil<const N: usize>(line: &[u8], out: &mut Vec<u8>) {
     for block in line.chunks(8 * N) {
         out.push(
@@ -51,9 +55,9 @@ impl<'a> Rows<'a> {
         let rgb = format == PixelFormat::Rgba;
         let extract: Extract = match (rgb, depth, plane) {
             (true, Depth::Eight, Color) => extract::<4, 0, 3>,
-            (true, Depth::Eight, Alpha) => extract::<4, 3, 4>,
+            (true, Depth::Eight, Alpha) => opacity::<4>,
             (false, Depth::Eight, Color) => extract::<2, 0, 1>,
-            (false, Depth::Eight, Alpha) => extract::<2, 1, 2>,
+            (false, Depth::Eight, Alpha) => opacity::<2>,
             (true, Depth::Sixteen, Color) => extract::<8, 0, 6>,
             (true, Depth::Sixteen, Alpha) => extract::<8, 6, 8>,
             (false, Depth::Sixteen, Color) => extract::<4, 0, 2>,

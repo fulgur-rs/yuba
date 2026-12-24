@@ -124,6 +124,33 @@ fn indexed_row<const N: usize>(
     Ok(())
 }
 
+// Interleave opacity for the cache in bounded blocks. With no cache,
+// stop comparing samples as soon as any transparent pixel is found.
+fn keyed_row<const N: usize, const M: usize>(
+    row: &[u8],
+    key: [u8; N],
+    hash: Option<&mut blake3::Hasher>,
+    opaque: &mut bool,
+) {
+    let pixels = row.as_chunks::<N>().0;
+    let Some(hash) = hash else {
+        if *opaque && pixels.contains(&key) {
+            *opaque = false;
+        }
+        return;
+    };
+    let mut scratch = [[0u8; M]; 2048];
+    for block in pixels.chunks(scratch.len()) {
+        for (pixel, output) in block.iter().zip(&mut scratch) {
+            output[..N].copy_from_slice(pixel);
+            let visible = *pixel != key;
+            output[N] = if visible { 255 } else { 0 };
+            *opaque &= visible;
+        }
+        hash.update(scratch[..block.len()].as_flattened());
+    }
+}
+
 impl<W: Write> Document<W> {
     pub(super) fn direct_png(
         &mut self,
@@ -201,9 +228,40 @@ impl<W: Write> Document<W> {
         let mut hash = self.images.hasher();
         let mut reader = decoder.read_info().map_err(err)?;
         let info = reader.info();
-        if info.trns.is_some() || info.animation_control.is_some() || info.frame_control.is_some() {
+        if info.animation_control.is_some() || info.frame_control.is_some() {
             return Ok(None);
         }
+        // Keep the compressed color stream. Expand tRNS only one row at
+        // a time for pixel identity and, when needed, a separate mask.
+        let keyed = info.trns.is_some();
+        let mut key8 = None;
+        let (format, decoded) = if let Some(key) = info.trns.as_deref() {
+            if indexed {
+                return Ok(None);
+            }
+            if key.len() != stride || (bits < 8 && key[0] >= 1 << bits) {
+                return Err(invalid("invalid PNG transparent color"));
+            }
+            if bits == 8 {
+                let mut value = [0; 3];
+                value[..channels].copy_from_slice(key);
+                key8 = Some(value);
+            }
+            let size = decoded
+                .checked_add(u64::from(width) * u64::from(height) * depth.bytes() as u64)
+                .filter(|size| *size <= budget)
+                .ok_or_else(|| invalid("PNG exceeds image allocation budget"))?;
+            let layout = if channels == 1 {
+                PixelFormat::GrayAlpha
+            } else {
+                PixelFormat::Rgba
+            };
+            (layout, size)
+        } else {
+            (format, decoded)
+        };
+        let has_alpha = alpha || keyed;
+        let stride = (channels + usize::from(has_alpha)) * depth.bytes();
         let palette = if indexed {
             let entries = info
                 .palette
@@ -220,7 +278,7 @@ impl<W: Write> Document<W> {
         };
         if options.profile.is_none() {
             if let Some(icc) = info.icc_profile.as_deref() {
-                if (alpha || indexed || bits < 8) && icc.len() as u64 > budget - decoded {
+                if (has_alpha || indexed || bits < 8) && icc.len() as u64 > budget - decoded {
                     return Err(invalid("PNG ICC profile exceeds image allocation budget"));
                 }
                 options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
@@ -255,7 +313,18 @@ impl<W: Write> Document<W> {
         } else {
             Some(source.checked_length(expected)?)
         };
-        let mut samples = (alpha && hash.is_some()).then(blake3::Hasher::new);
+        let replay = || {
+            let mut decoder = decoder_for(true);
+            if keyed {
+                decoder.set_transformations(png::Transformations::EXPAND);
+            }
+            decoder.read_info().map_err(err)
+        };
+        if keyed && key8.is_none() {
+            drop(reader);
+            reader = replay()?;
+        }
+        let mut samples = (has_alpha && hash.is_some()).then(blake3::Hasher::new);
         let mut rgb = Vec::new();
         let mut opaque = true;
         let mut binary = !self.allows_transparency() && depth == Depth::Eight;
@@ -266,7 +335,15 @@ impl<W: Write> Document<W> {
                 .next_row()
                 .map_err(err)?
                 .ok_or_else(|| invalid("missing PNG row"))?;
-            if alpha && (opaque || binary) {
+            if let Some(key) = key8 {
+                if channels == 1 {
+                    keyed_row::<1, 2>(line.data(), [key[0]], samples.as_mut(), &mut opaque);
+                } else {
+                    keyed_row::<3, 4>(line.data(), key, samples.as_mut(), &mut opaque);
+                }
+                continue;
+            }
+            if has_alpha && (opaque || binary) {
                 for pixel in line.data().chunks_exact(stride) {
                     let a = &pixel[stride - depth.bytes()..];
                     opaque &= a.iter().all(|&b| b == 255);
@@ -284,7 +361,9 @@ impl<W: Write> Document<W> {
                     _ => indexed_row::<1>,
                 };
                 process(hash.as_mut(), line.data(), colors, &mut rgb, width as usize)?;
-            } else if let Some(h) = samples.as_mut().or(hash.as_mut()) {
+            } else if let Some(h) = &mut samples {
+                h.update(line.data());
+            } else if let Some(h) = &mut hash {
                 match bits {
                     1 => hash_gray::<8>(h, line.data(), width as usize),
                     2 => hash_gray::<4>(h, line.data(), width as usize),
@@ -314,11 +393,21 @@ impl<W: Write> Document<W> {
                 height,
                 interpolate: options.interpolate,
             };
+            use alpha::{Plane, Rows};
+            let rows = |kind| -> Result<_> { Ok(Rows::new(replay()?, format, depth, kind)) };
+            let mask = if opaque {
+                None
+            } else if binary {
+                Some(plane.write_stencil(&mut self.writer, rows(Plane::Stencil)?)?)
+            } else {
+                plane.soft_mask(&mut self.writer, rows(Plane::Alpha)?, true)?
+            };
+            self.record_image_mask(mask);
             let id = if let Some(length) = length {
                 plane.write(
                     &mut self.writer,
                     space,
-                    None,
+                    mask,
                     PlaneData::Png {
                         samples: &mut source.take(length),
                         bits,
@@ -326,23 +415,6 @@ impl<W: Write> Document<W> {
                     },
                 )?
             } else {
-                use alpha::{Plane, Rows};
-                let rows = |kind| -> Result<_> {
-                    Ok(Rows::new(
-                        decoder_for(true).read_info().map_err(err)?,
-                        format,
-                        depth,
-                        kind,
-                    ))
-                };
-                let mask = if opaque {
-                    None
-                } else if binary {
-                    Some(plane.write_stencil(&mut self.writer, rows(Plane::Stencil)?)?)
-                } else {
-                    plane.soft_mask(&mut self.writer, rows(Plane::Alpha)?, true)?
-                };
-                self.record_image_mask(mask);
                 plane.write(
                     &mut self.writer,
                     space,

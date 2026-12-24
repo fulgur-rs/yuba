@@ -1,4 +1,5 @@
-//! Reuse an opaque PNG's zlib stream with the PDF PNG predictor.
+//! Forward opaque PNG streams and split alpha PNGs by row.
+mod alpha;
 use super::{Depth, ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData};
 use crate::{Document, ImageLimits, writer::invalid};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -60,15 +61,19 @@ impl<W: Write> Document<W> {
     ) -> Result<Option<(ImageId, u32, u32)>> {
         let err = |e| io::Error::new(io::ErrorKind::InvalidData, e);
         let budget = limits.max_alloc.unwrap_or(u64::MAX);
-        let mut decoder = png::Decoder::new_with_limits(
-            Cursor::new(data),
-            png::Limits {
-                bytes: usize::try_from(budget).unwrap_or(usize::MAX),
-            },
-        );
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(options.profile.is_some());
-        decoder.ignore_checksums(false);
+        let decoder_for = |ignore_icc| {
+            let mut decoder = png::Decoder::new_with_limits(
+                Cursor::new(data),
+                png::Limits {
+                    bytes: usize::try_from(budget).unwrap_or(usize::MAX),
+                },
+            );
+            decoder.set_ignore_text_chunk(true);
+            decoder.set_ignore_iccp_chunk(ignore_icc);
+            decoder.ignore_checksums(false);
+            decoder
+        };
+        let mut decoder = decoder_for(options.profile.is_some());
         let header = decoder.read_header_info().map_err(err)?;
         let (width, height) = header.size();
         if width > i32::MAX as u32 || height > i32::MAX as u32 {
@@ -88,14 +93,22 @@ impl<W: Write> Document<W> {
         }
         let (format, channels) = match header.color_type {
             png::ColorType::Grayscale => (PixelFormat::Gray, 1usize),
+            png::ColorType::Rgba => (PixelFormat::Rgba, 3),
+            png::ColorType::GrayscaleAlpha => (PixelFormat::GrayAlpha, 1),
             png::ColorType::Rgb => (PixelFormat::Rgb, 3),
             _ => return Ok(None),
         };
-        let row = u64::from(width) * (channels * depth.bytes()) as u64;
+        let alpha = matches!(format, PixelFormat::Rgba | PixelFormat::GrayAlpha);
+        let stride = (channels + usize::from(alpha)) * depth.bytes();
+        let row = u64::from(width) * stride as u64;
         let expected = (row + 1)
             .checked_mul(u64::from(height))
             .ok_or_else(|| invalid("PNG scanline length overflow"))?;
-        if expected - u64::from(height) > budget {
+        let decoded = expected - u64::from(height);
+        if alpha && decoded < crate::writer::BATCH_BYTES as u64 {
+            return Ok(None);
+        }
+        if decoded > budget {
             return Err(invalid("PNG exceeds image allocation budget"));
         }
         let mut reader = decoder.read_info().map_err(err)?;
@@ -105,6 +118,9 @@ impl<W: Write> Document<W> {
         }
         if options.profile.is_none() {
             if let Some(icc) = info.icc_profile.as_deref() {
+                if alpha && icc.len() as u64 > budget - decoded {
+                    return Err(invalid("PNG ICC profile exceeds image allocation budget"));
+                }
                 options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
             } else if declares_profile(data) {
                 return Err(invalid("invalid or oversized PNG ICC profile"));
@@ -133,7 +149,13 @@ impl<W: Write> Document<W> {
             rest: &data[8..],
             current: &[],
         };
-        let length = source.checked_length(expected)?;
+        let length = if alpha {
+            None
+        } else {
+            Some(source.checked_length(expected)?)
+        };
+        let mut opaque = true;
+        let mut binary = !self.allows_transparency() && depth == Depth::Eight;
         // Hash decoded rows for identity with register_pixels. The PNG reader
         // also validates row filters, framing and chunk CRCs.
         for _ in 0..height {
@@ -141,9 +163,23 @@ impl<W: Write> Document<W> {
                 .next_row()
                 .map_err(err)?
                 .ok_or_else(|| invalid("missing PNG row"))?;
+            if alpha && (opaque || binary) {
+                for pixel in line.data().chunks_exact(stride) {
+                    let a = &pixel[stride - depth.bytes()..];
+                    opaque &= a.iter().all(|&b| b == 255);
+                    binary &= matches!(a[0], 0 | 255);
+                    if !opaque && !binary {
+                        break;
+                    }
+                }
+            }
             if let Some(h) = &mut hash {
                 h.update(line.data());
             }
+        }
+        // Complete frame decoding before starting either output stream.
+        if reader.next_row().map_err(err)?.is_some() {
+            return Err(invalid("unexpected PNG row"));
         }
         reader.finish().map_err(err)?;
         drop(reader);
@@ -157,12 +193,38 @@ impl<W: Write> Document<W> {
                 height,
                 interpolate: options.interpolate,
             };
-            let id = plane.write(
-                &mut self.writer,
-                space,
-                None,
-                PlaneData::Png(&mut source.take(length)),
-            )?;
+            let id = if let Some(length) = length {
+                plane.write(
+                    &mut self.writer,
+                    space,
+                    None,
+                    PlaneData::Png(&mut source.take(length)),
+                )?
+            } else {
+                use alpha::{Plane, Rows};
+                let rows = |kind| -> Result<_> {
+                    Ok(Rows::new(
+                        decoder_for(true).read_info().map_err(err)?,
+                        format,
+                        depth,
+                        kind,
+                    ))
+                };
+                let mask = if opaque {
+                    None
+                } else if binary {
+                    Some(plane.write_stencil(&mut self.writer, rows(Plane::Stencil)?)?)
+                } else {
+                    plane.soft_mask(&mut self.writer, rows(Plane::Alpha)?, true)?
+                };
+                self.record_image_mask(mask);
+                plane.write(
+                    &mut self.writer,
+                    space,
+                    mask,
+                    PlaneData::Samples(&mut rows(Plane::Color)?),
+                )?
+            };
             self.images.record(key, id)
         };
         self.images.last_png = encoded.map(|digest| (digest, image));

@@ -155,12 +155,14 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
         }
     }
     for (ascii, sample) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-        for (kind, stride, alpha) in [
-            (PixelFormat::Rgb, 3, false),
-            (PixelFormat::Cmyk, 4, false),
-            (PixelFormat::Rgba, 4, true),
-            (PixelFormat::GrayAlpha, 2, true),
-            (PixelFormat::Gray, 1, false),
+        for (kind, stride, alpha, encoded) in [
+            (PixelFormat::Rgb, 3, false, false),
+            (PixelFormat::Cmyk, 4, false, false),
+            (PixelFormat::Rgba, 4, true, false),
+            (PixelFormat::GrayAlpha, 2, true, false),
+            (PixelFormat::Gray, 1, false, false),
+            (PixelFormat::Rgba, 4, true, true),
+            (PixelFormat::GrayAlpha, 2, true, true),
         ] {
             let stride = stride * sample;
             let mut doc = if ascii {
@@ -173,6 +175,31 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
             }
             let mut pixels = vec![0; 257 * 331 * stride];
             blake3::Hasher::new().finalize_xof().fill(&mut pixels);
+            let png_id = if encoded {
+                let mut bytes = Vec::new();
+                let mut encoder = png::Encoder::new(&mut bytes, 257, 331);
+                encoder.set_color(if kind == PixelFormat::Rgba {
+                    png::ColorType::Rgba
+                } else {
+                    png::ColorType::GrayscaleAlpha
+                });
+                encoder.set_depth(if sample == 1 {
+                    png::BitDepth::Eight
+                } else {
+                    png::BitDepth::Sixteen
+                });
+                encoder.write_header()?.write_image_data(&pixels)?;
+                Some(doc.register_image_with_options(
+                    &bytes,
+                    Default::default(),
+                    yuba::ImageOptions {
+                        interpolate: true,
+                        profile: None,
+                    },
+                )?)
+            } else {
+                None
+            };
             let mut register = || {
                 if sample == 1 {
                     doc.register_pixels_with_interpolation(257, 331, kind, &pixels, true)
@@ -190,6 +217,9 @@ fn large_planes_use_bounded_writes_and_roundtrip() -> Result<(), Box<dyn std::er
                 }
             };
             let id = register()?;
+            if let Some(png_id) = png_id {
+                assert_eq!(png_id, id);
+            }
             assert_eq!(id, register()?);
             let mut page = doc.start_page(257., 331.)?;
             page.draw_image(id, PageBox::new(0., 0., 257., 331.))?;
@@ -369,7 +399,22 @@ fn archival_binary_masks_preserve_row_padding_and_polarity()
                 }
             }
         }
+        let png_id = if format == PixelFormat::GrayAlpha {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 9, rows);
+            encoder.set_color(png::ColorType::GrayscaleAlpha);
+            encoder.write_header()?.write_image_data(&pixels)?;
+            Some(
+                page.register_sized_image(&bytes, Default::default(), Default::default())?
+                    .0,
+            )
+        } else {
+            None
+        };
         let id = page.register_pixels_with_options(9, rows, format, &pixels, Default::default())?;
+        if let Some(png_id) = png_id {
+            assert_eq!(id, png_id);
+        }
         page.draw_image(id, PageBox::new(0., y, 180., y + 40.))?;
     }
     page.finish()?;

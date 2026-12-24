@@ -337,7 +337,7 @@ impl ImagePlane {
         data: &[u8],
         stride: usize,
     ) -> Result<Mask> {
-        let mut packed = Samples(
+        let packed = Samples(
             data.chunks_exact(self.width as usize * stride)
                 .flat_map(|row| {
                     row.chunks(8 * stride).map(|block| {
@@ -350,6 +350,14 @@ impl ImagePlane {
                     })
                 }),
         );
+        self.write_stencil(writer, packed)
+    }
+
+    fn write_stencil<W: Write>(
+        &self,
+        writer: &mut crate::writer::Writer<W>,
+        mut packed: impl Read,
+    ) -> Result<Mask> {
         let ascii = writer.ascii;
         let (id, ()) = writer.stream(
             |dict| {
@@ -576,6 +584,17 @@ impl<W: Write> Document<W> {
         self.pixel_data(width, height, format, data, options, Depth::Sixteen)
     }
 
+    fn record_image_mask(&mut self, mask: Option<Mask>) {
+        if let Some(Mask::Soft(id)) = mask {
+            self.transparency_checks
+                .image_mask
+                .get_or_insert(crate::validation::Site {
+                    id,
+                    source: self.source,
+                });
+        }
+    }
+
     fn pixel_data(
         &mut self,
         width: u32,
@@ -631,14 +650,7 @@ impl<W: Write> Document<W> {
         } else {
             None
         };
-        if let Some(Mask::Soft(id)) = mask {
-            self.transparency_checks
-                .image_mask
-                .get_or_insert(crate::validation::Site {
-                    id,
-                    source: self.source,
-                });
-        }
+        self.record_image_mask(mask);
         if data.len() >= crate::writer::BATCH_BYTES {
             let emit = |samples: &mut dyn Read| {
                 plane.write(&mut self.writer, space, mask, PlaneData::Samples(samples))
@@ -807,7 +819,9 @@ impl<W: Write> Document<W> {
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.
     /// Unmarked four-component JPEGs use the RGB decoder.
-    /// PNGs are validated by row and hashed when deduplication is enabled.
+    /// Large static non-interlaced RGBA and grayscale-alpha PNGs are validated
+    /// and hashed by row, then decoded again for each required PDF plane.
+    /// The allocation limit still applies to the full decoded sample count.
     pub fn register_image_with_options(
         &mut self,
         data: &[u8],

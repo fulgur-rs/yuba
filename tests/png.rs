@@ -551,3 +551,23 @@ fn interlaced_sixteen_bit_gray_keeps_both_bytes() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn large_opaque_rgba_validates_trailer_and_limits_before_reuse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, 256, 64);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header()?.write_image_data(&[255; 65536])?;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_image(&data, ImageLimits::default())?;
+    assert_eq!(id, doc.register_image(&data, ImageLimits::default())?);
+    let mut limits = ImageLimits::default();
+    limits.max_alloc = Some(65535);
+    assert!(doc.register_image(&data, limits).is_err());
+    *data.last_mut().unwrap() ^= 1;
+    assert!(doc.register_image(&data, ImageLimits::default()).is_err());
+    doc.start_page(1., 1.)?.finish()?;
+    assert!(!doc.finish()?.windows(6).any(|w| w == b"/SMask"));
+    Ok(())
+}

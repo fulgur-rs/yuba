@@ -247,6 +247,8 @@ pub struct Document<W: Write> {
     fonts: Vec<font::Font>,
     #[cfg(feature = "text")]
     plans: text::Plans,
+    #[cfg(feature = "text")]
+    text_buffer: Option<Box<harfrust::Buffer>>,
     retired_fonts: usize,
     font_issues: Option<Box<validation::FontIssues>>,
     font_index: Option<Box<font::Index>>,
@@ -324,6 +326,8 @@ impl<W: Write> Document<W> {
             fonts: Vec::new(),
             #[cfg(feature = "text")]
             plans: Default::default(),
+            #[cfg(feature = "text")]
+            text_buffer: None,
             retired_fonts: 0,
             font_issues: None,
             font_index: None,

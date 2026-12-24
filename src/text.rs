@@ -1,7 +1,7 @@
 //! Shape and draw a single run with the registered font and variation axes.
 //! For paragraph layout, bidirectional itemization, fallback or sideways
 //! glyphs, position runs externally and use [Page::draw_glyphs].
-use crate::{FontId, Glyph, Page, writer::invalid};
+use crate::{Document, FontId, Glyph, GlyphPaint, GlyphStroke, Page, WritingMode, writer::invalid};
 pub use rustybuzz::{Direction, Feature, Language, Script};
 use std::io::{Result, Write};
 
@@ -18,7 +18,142 @@ pub struct TextOptions<'a> {
     pub features: &'a [Feature],
 }
 
+/// A single shaped run that can be placed repeatedly while its font is
+/// registered. The run borrows the source text and owns glyph positions.
+/// It does not retain a page, the document, or the font buffer.
+#[derive(Debug)]
+pub struct TextRun<'a> {
+    font: FontId,
+    size: f32,
+    text: &'a str,
+    writing: WritingMode,
+    shaped: Option<ShapedRun>,
+}
+
+impl<W: Write> Document<W> {
+    /// Shape once for measurement, repeated placement or outline drawing.
+    /// No PDF objects or font subset entries are created until drawing.
+    pub fn shape_text<'a>(
+        &self,
+        font: FontId,
+        size: f32,
+        text: &'a str,
+        options: TextOptions<'_>,
+    ) -> Result<TextRun<'a>> {
+        let registered = self
+            .fonts
+            .get(font.slot)
+            .filter(|f| f.id == font)
+            .ok_or_else(|| invalid("unknown font"))?;
+        if !size.is_finite() || size <= 0. {
+            return Err(invalid("invalid text size"));
+        }
+        let writing = match options.direction {
+            Some(Direction::TopToBottom | Direction::BottomToTop) => WritingMode::Vertical,
+            _ => WritingMode::Horizontal,
+        };
+        let shaped = if text.is_empty() {
+            None
+        } else {
+            Some(ShapedRun::new(registered, size, text, options)?)
+        };
+        Ok(TextRun {
+            font,
+            size,
+            text,
+            writing,
+            shaped,
+        })
+    }
+}
+
+impl TextRun<'_> {
+    /// Total pen displacement in points, with positive Y up.
+    pub fn advance(&self) -> [f32; 2] {
+        self.shaped
+            .as_ref()
+            .map_or([0.; 2], |run| run.advance.map(|v| v as f32))
+    }
+
+    fn end(&self, origin: [f32; 2]) -> Result<[f32; 2]> {
+        let [dx, dy] = self.shaped.as_ref().map_or([0.; 2], |run| run.advance);
+        let end = [
+            (f64::from(origin[0]) + dx) as f32,
+            (f64::from(origin[1]) + dy) as f32,
+        ];
+        if !end.iter().all(|v| v.is_finite()) {
+            return Err(invalid("invalid text origin or advance overflow"));
+        }
+        Ok(end)
+    }
+
+    /// Draw selectable text at the supplied pen origin and return the final
+    /// pen position. Use [GlyphPaint::Invisible] after painting separate
+    /// outlines to supply one logical copy for text extraction.
+    pub fn draw(
+        &self,
+        page: &mut Page<'_, impl Write>,
+        origin: [f32; 2],
+        paint: GlyphPaint<'_>,
+    ) -> Result<[f32; 2]> {
+        let end = self.end(origin)?;
+        let glyphs = self.shaped.iter().flat_map(|r| r.glyphs(origin, self.text));
+        page.draw_clustered_glyphs_with(self.font, self.size, glyphs, self.writing, paint)?;
+        Ok(end)
+    }
+
+    /// Fill the glyph outlines or paint color artwork without adding
+    /// extractable text. Returns the final pen position.
+    pub fn draw_outlines(
+        &self,
+        page: &mut Page<'_, impl Write>,
+        origin: [f32; 2],
+    ) -> Result<[f32; 2]> {
+        let end = self.end(origin)?;
+        page.draw_glyph_outlines(self.font, self.size, self.outlines(origin))?;
+        Ok(end)
+    }
+
+    /// Stroke outlines without adding extractable text. Set `paint_color`
+    /// only when no separate fill pass paints the color artwork.
+    pub fn stroke_outlines<'s>(
+        &self,
+        page: &mut Page<'_, impl Write>,
+        origin: [f32; 2],
+        stroke: impl Into<GlyphStroke<'s>>,
+        paint_color: bool,
+    ) -> Result<[f32; 2]> {
+        let end = self.end(origin)?;
+        page.stroke_mixed_glyph_outlines(
+            self.font,
+            self.size,
+            self.outlines(origin),
+            stroke,
+            paint_color,
+        )?;
+        Ok(end)
+    }
+
+    fn outlines(&self, origin: [f32; 2]) -> impl Iterator<Item = Glyph<'_>> {
+        self.shaped
+            .iter()
+            .flat_map(move |r| r.glyphs(origin, self.text))
+            .map(|(_, g)| g)
+    }
+}
+
 impl<W: Write> Page<'_, W> {
+    /// See [Document::shape_text]. The result can outlive this page.
+    pub fn shape_text<'a>(
+        &self,
+        font: FontId,
+        size: f32,
+        text: &'a str,
+        options: TextOptions<'_>,
+    ) -> Result<TextRun<'a>> {
+        self.doc.shape_text(font, size, text, options)
+    }
+
     /// Draw a single run with automatic script and direction selection.
     /// See [Self::draw_text_with] for coordinates and return value.
     pub fn draw_text(
@@ -43,29 +178,11 @@ impl<W: Write> Page<'_, W> {
         text: &str,
         options: TextOptions<'_>,
     ) -> Result<[f32; 2]> {
-        let registered = self
-            .doc
-            .fonts
-            .get(font.slot)
-            .filter(|f| f.id == font)
-            .ok_or_else(|| invalid("unknown font"))?;
-        if !size.is_finite() || size <= 0. || !origin.iter().all(|v| v.is_finite()) {
-            return Err(invalid("invalid text size or origin"));
+        if !origin.iter().all(|v| v.is_finite()) {
+            return Err(invalid("invalid text origin"));
         }
-        if text.is_empty() {
-            return Ok(origin);
-        }
-        let vertical = matches!(
-            options.direction,
-            Some(Direction::TopToBottom | Direction::BottomToTop)
-        );
-        let run = ShapedRun::new(registered, size, origin, text, options)?;
-        if vertical {
-            self.draw_vertical_clustered_glyphs(font, size, run.glyphs(origin, text))?;
-        } else {
-            self.draw_clustered_glyphs(font, size, run.glyphs(origin, text))?;
-        }
-        Ok(run.end)
+        self.shape_text(font, size, text, options)?
+            .draw(self, origin, GlyphPaint::Fill)
     }
 }
 
@@ -76,14 +193,13 @@ pub(crate) struct ShapedRun {
     shaped: rustybuzz::GlyphBuffer,
     scale: f64,
     reverse: bool,
-    end: [f32; 2],
+    advance: [f64; 2],
 }
 
 impl ShapedRun {
     pub(crate) fn new(
         registered: &crate::font::Font,
         size: f32,
-        origin: [f32; 2],
         text: &str,
         options: TextOptions<'_>,
     ) -> Result<Self> {
@@ -109,7 +225,7 @@ impl ShapedRun {
         let shaped = rustybuzz::shape(&face, options.features, buffer);
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
-        let mut end = origin.map(f64::from);
+        let mut advance = [0.; 2];
         for (i, (g, p)) in infos.iter().zip(positions).enumerate() {
             if g.glyph_id == 0 {
                 return Err(invalid("missing glyph in text run"));
@@ -123,18 +239,17 @@ impl ShapedRun {
                     return Err(invalid("unordered shaping clusters"));
                 }
             }
-            end[0] += f64::from(p.x_advance) * scale;
-            end[1] += f64::from(p.y_advance) * scale;
+            advance[0] += f64::from(p.x_advance) * scale;
+            advance[1] += f64::from(p.y_advance) * scale;
         }
-        let end = end.map(|x| x as f32);
-        if !end.iter().all(|v| v.is_finite()) {
+        if !advance.iter().all(|&v| (v as f32).is_finite()) {
             return Err(invalid("text advance overflow"));
         }
         Ok(Self {
             shaped,
             scale,
             reverse,
-            end,
+            advance,
         })
     }
     pub(crate) fn glyphs<'a>(

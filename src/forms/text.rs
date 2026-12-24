@@ -118,7 +118,6 @@ impl<W: Write> Document<W> {
                 run = Some(crate::text::ShapedRun::new(
                     face,
                     size,
-                    [0., 0.],
                     value,
                     Default::default(),
                 )?);

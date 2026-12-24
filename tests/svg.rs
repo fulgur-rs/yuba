@@ -387,7 +387,8 @@ fn file_backed_svg_fonts_share_active_bytes() -> Result<(), Box<dyn std::error::
         name.extend(words(&[84, 101, 115, 116])); // Test
         fixture(vec![(b"cmap", cmap), (b"name", name)])
     };
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("svg-file.ttf");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let path = directory.path().join("svg-file.ttf");
     let draw = |doc: &mut Document<Vec<u8>>,
                 text: &str|
      -> Result<(), Box<dyn std::error::Error>> {
@@ -417,7 +418,6 @@ fn file_backed_svg_fonts_share_active_bytes() -> Result<(), Box<dyn std::error::
     let changed = doc.stats();
     doc.finish_fonts()?;
     draw(&mut doc, "A")?;
-    std::fs::remove_file(path)?;
     assert_eq!(shared.fonts, 1);
     assert_eq!(shared.glyphs, 2);
     assert_eq!(changed.fonts, 2);

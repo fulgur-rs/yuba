@@ -203,9 +203,6 @@ pub(crate) struct Plans(Mutex<[Option<Arc<Plan>>; 2]>);
 
 struct Plan {
     font: FontId,
-    direction: Direction,
-    script: Option<Script>,
-    language: Option<Language>,
     compiled: harfrust::ShapePlan,
 }
 
@@ -222,36 +219,48 @@ impl Plans {
         }
     }
 
-    fn get(&self, font: FontId, face: &harfrust::Font, buffer: &harfrust::Buffer) -> Arc<Plan> {
+    fn get(
+        &self,
+        font: FontId,
+        face: &harfrust::Font,
+        buffer: &harfrust::Buffer,
+        features: &[Feature],
+    ) -> Option<Arc<Plan>> {
+        // Keep only HarfRust's inline feature capacity. Ranged features
+        // belong to one string and must not evict shared plans.
+        if features.len() > 4
+            || features
+                .iter()
+                .any(|f| f.start != Feature::GLOBAL_START || f.end != Feature::GLOBAL_END)
+        {
+            return None;
+        }
         let direction = buffer.direction();
         let script = buffer.script();
         let language = buffer.language();
+        let key = harfrust::ShapePlanKey::new(face, script, direction)
+            .language(language)
+            .features(features);
         {
             let mut slots = self.0.lock().unwrap();
             if let Some(i) = slots.iter().position(|entry| {
-                entry.as_ref().is_some_and(|p| {
-                    p.font == font
-                        && p.direction == direction
-                        && p.script == script
-                        && p.language.as_ref() == language
-                })
+                entry
+                    .as_ref()
+                    .is_some_and(|p| p.font == font && key.matches(&p.compiled))
             }) {
                 slots.swap(0, i);
-                return slots[0].as_ref().unwrap().clone();
+                return slots[0].clone();
             }
         }
         // Compile and shape outside the lock. Concurrent measurements may
         // populate the same entry independently without sharing buffers.
         let plan = Arc::new(Plan {
             font,
-            direction,
-            script,
-            compiled: harfrust::ShapePlan::new(face, direction, script, language, &[]),
-            language: language.cloned(),
+            compiled: harfrust::ShapePlan::new(face, direction, script, language, features),
         });
         let mut slots = self.0.lock().unwrap();
         slots[1] = slots[0].replace(plan.clone());
-        plan
+        Some(plan)
     }
 }
 
@@ -288,10 +297,7 @@ impl ShapedRun {
             buffer.direction(),
             Direction::RightToLeft | Direction::BottomToTop
         );
-        let plan = options
-            .features
-            .is_empty()
-            .then(|| plans.get(registered.id, face, &buffer));
+        let plan = plans.get(registered.id, face, &buffer, options.features);
         let settings = harfrust::ShapeOptions::default()
             .features(options.features)
             .plan(plan.as_ref().map(|p| &p.compiled));
@@ -417,7 +423,7 @@ mod tests {
         );
         assert!(horizontal.ptr_eq(&latest(&doc)));
         let custom = TextOptions {
-            features: &["kern=0".parse().unwrap()],
+            features: &["kern[0:1]=0".parse().unwrap()],
             ..Default::default()
         };
         doc.shape_text(id, 12., "AB", custom)?;
@@ -425,6 +431,44 @@ mod tests {
         assert!(upright.upgrade().is_some());
         doc.finish_fonts()?;
         assert!(horizontal.upgrade().is_none() && upright.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn global_features_reuse_plans_by_ordered_tag_and_value() -> Result<()> {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(font(), 0, &[])?;
+        let shape = |size, text, features: &[Feature]| -> Result<_> {
+            doc.shape_text(
+                id,
+                size,
+                text,
+                TextOptions {
+                    features,
+                    ..Default::default()
+                },
+            )?;
+            Ok(latest(&doc))
+        };
+        let default = shape(10., "A", &[])?;
+        let off = "kern=0".parse().unwrap();
+        let on = "kern=1".parse().unwrap();
+        let liga = "liga=0".parse().unwrap();
+        let custom = shape(10., "A", &[off])?;
+        assert!(!custom.ptr_eq(&default));
+        assert!(default.ptr_eq(&shape(12., "B", &[])?));
+        assert!(custom.ptr_eq(&shape(14., "BA", &[off])?));
+        let enabled = shape(10., "A", &[on])?;
+        assert!(!enabled.ptr_eq(&custom));
+        assert!(default.upgrade().is_none());
+        assert!(custom.ptr_eq(&shape(10., "A", &[off])?));
+        assert!(!custom.ptr_eq(&shape(10., "A", &[liga])?));
+        let pair = shape(10., "A", &[off, liga])?;
+        let reversed = shape(10., "A", &[liga, off])?;
+        assert!(!pair.ptr_eq(&reversed));
+        assert!(reversed.ptr_eq(&shape(10., "A", &[off; 5])?));
+        doc.finish_fonts()?;
+        assert!(pair.upgrade().is_none() && reversed.upgrade().is_none());
         Ok(())
     }
 

@@ -231,25 +231,20 @@ impl<W: Write> Writer<W> {
             dict(&mut d);
         }
         check_limits(self.version, header.limits())?;
-        // pdf-writer 0.14 only accepts contiguous payloads for Stream.
-        // Keep its dictionary serialization and replace the object terminator.
-        let prefix = header
-            .as_bytes()
-            .strip_suffix(b"\nendobj\n\n")
-            .ok_or_else(|| invalid("unexpected stream dictionary framing"))?;
+        let prefix = stream_prefix(&header)?;
         let limit = self.offset_limit();
         let mut out = StreamOutput {
             writer: self,
             limit,
         };
         out.write_all(prefix)?;
-        out.write_all(b"\nstream\n")?;
+        out.write_all(STREAM_START)?;
         let start = out.writer.pos;
         out.limit = start + i32::MAX as u64;
         let result = body(&mut out)?;
         let len = i32::try_from(out.writer.pos - start).map_err(|_| invalid("stream too long"))?;
         out.limit = limit;
-        out.write_all(b"\nendstream\nendobj\n\n")?;
+        out.write_all(STREAM_END)?;
         self.failed = false;
         self.object(length, |c| c.indirect(length).primitive(len))?;
         Ok(result)
@@ -357,6 +352,18 @@ impl<W: Write> Writer<W> {
         ))
     }
 }
+const STREAM_START: &[u8] = b"\nstream\n";
+const STREAM_END: &[u8] = b"\nendstream\nendobj\n\n";
+
+// pdf-writer 0.14 only accepts contiguous payloads for Stream.
+// Keep its dictionary serialization and replace the object terminator.
+fn stream_prefix(header: &Chunk) -> Result<&[u8]> {
+    header
+        .as_bytes()
+        .strip_suffix(b"\nendobj\n\n")
+        .ok_or_else(|| invalid("unexpected stream dictionary framing"))
+}
+
 struct StreamOutput<'a, W> {
     writer: &'a mut Writer<W>,
     limit: u64,
@@ -404,14 +411,35 @@ pub(crate) struct Tail {
 }
 impl Tail {
     pub fn write(&self, out: &mut impl Write, xml: &str, id: &str) -> Result<()> {
-        i32::try_from(xml.len()).map_err(|_| invalid("metadata too long"))?;
+        let len = i32::try_from(xml.len()).map_err(|_| invalid("metadata too long"))?;
         let mut chunk = Chunk::new();
-        chunk.metadata(self.id, xml.as_bytes());
-        let pos = self
-            .pos
-            .checked_add(chunk.len() as u64)
+        let parts: &[&[u8]] = if xml.len() < BATCH_BYTES {
+            chunk.metadata(self.id, xml.as_bytes());
+            &[chunk.as_bytes()]
+        } else {
+            // Both the verifier and final sink use the same fixed object
+            // index. The XML is complete, so keep Length direct.
+            {
+                let mut dict = chunk.indirect(self.id).dict();
+                dict.pair(pdf_writer::Name(b"Length"), len);
+                crate::metadata::xmp_dictionary(&mut dict);
+            }
+            &[
+                stream_prefix(&chunk)?,
+                STREAM_START,
+                xml.as_bytes(),
+                STREAM_END,
+            ]
+        };
+        let pos = parts
+            .iter()
+            .try_fold(self.pos, |pos, part| pos.checked_add(part.len() as u64))
             .ok_or_else(|| invalid("xref overflow"))?;
-        out.write_all(chunk.as_bytes())?;
+        for part in parts {
+            for bytes in part.chunks(BATCH_BYTES) {
+                out.write_all(bytes)?;
+            }
+        }
         write_index(
             out,
             &self.offsets,
@@ -656,6 +684,47 @@ fn automatic_xref_stream_preserves_large_offsets() -> Result<()> {
             assert_eq!(&bytes[start + 1..start + 6], &offset.to_be_bytes()[3..]);
             assert_eq!(&bytes[start + 6..start + 8], &[0, 0]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_metadata_matches_pdf_writer_in_bounded_writes() -> Result<()> {
+    struct Sink(Vec<u8>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            assert!(bytes.len() <= BATCH_BYTES);
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let id = Ref::new(2);
+    let root = Ref::new(1);
+    let xml = "日本語".repeat(BATCH_BYTES / 2);
+    let mut expected = Chunk::new();
+    expected.metadata(id, xml.as_bytes());
+    for stream in [false, true] {
+        let tail = Tail {
+            options: IndexOptions {
+                limit: OFFSET_MASK,
+                stream,
+                ascii: false,
+            },
+            offsets: vec![0, 12, 100],
+            root,
+            info: None,
+            pos: 100,
+            id,
+        };
+        let mut sink = Sink(Vec::new());
+        tail.write(&mut sink, &xml, "0123456789abcdef0123456789abcdef")?;
+        let index = sink.0.strip_prefix(expected.as_bytes()).unwrap();
+        assert_eq!(index.starts_with(b"3 0 obj\n<< /Type /XRef"), stream);
+        assert!(
+            index.ends_with(format!("startxref\n{}\n%%EOF\n", 100 + expected.len()).as_bytes())
+        );
     }
     Ok(())
 }

@@ -388,6 +388,41 @@ impl Element {
         namespace: Option<Ref>,
     ) -> Result<()> {
         let pdf2 = w.version >= (2, 0);
+        let common_page = compact.then(|| self.children.common_page()).flatten();
+        let block = if common_page.is_some() || matches!(self.children, Children::Elements(_)) {
+            4096
+        } else {
+            512
+        };
+        let kids_id = if self.children.exceeds(block) {
+            let array = w.reserve()?;
+            // Keep a single contiguous page run as a range throughout
+            // serialization, without rebuilding a Child for each MCID.
+            match &self.children {
+                Children::One(Child::Page { page, first, last }) => {
+                    w.array_parts(array, *first..=*last, block, |kids, mcid| {
+                        if common_page.is_some() {
+                            kids.item(mcid);
+                        } else {
+                            kids.push()
+                                .start::<pdf_writer::writers::MarkedRef>()
+                                .page(*page)
+                                .marked_content_id(mcid);
+                        }
+                    })?;
+                }
+                Children::Elements(ids) => w.references(array, ids.iter().copied())?,
+                _ => w.array_parts(
+                    array,
+                    self.children.expanded(self.trailing_annotations),
+                    block,
+                    |kids, child| child.write(kids, common_page.is_some()),
+                )?,
+            }
+            Some(array)
+        } else {
+            None
+        };
         w.object(id, |c| {
             let mut node = c.struct_element(id);
             node.parent(self.parent);
@@ -469,36 +504,16 @@ impl Element {
                     }
                 }
             }
-            if self.children.entry_count() != 0 {
-                let common_page = compact.then(|| self.children.common_page()).flatten();
-                if let Some(page) = common_page {
-                    node.page(page);
-                }
+            if let Some(page) = common_page {
+                node.page(page);
+            }
+            if let Some(array) = kids_id {
+                node.pair(Name(b"K"), array);
+            } else if self.children.entry_count() != 0 {
                 let mut kids = node.children();
-                self.children
-                    .visit(self.trailing_annotations, |child| match child {
-                        Child::Element(id) => {
-                            kids.struct_element(id);
-                        }
-                        Child::Page { page, first, last } => {
-                            for mcid in first..=last {
-                                if common_page.is_some() {
-                                    kids.marked_content_id(mcid);
-                                } else {
-                                    kids.marked_content_ref().page(page).marked_content_id(mcid);
-                                }
-                            }
-                        }
-                        Child::Form { page, stream, mcid } => {
-                            kids.marked_content_ref()
-                                .page(page)
-                                .marked_content_id(mcid)
-                                .stream(stream);
-                        }
-                        Child::Object { page, object } => {
-                            kids.object_ref().page(page).object(object);
-                        }
-                    });
+                for child in self.children.expanded(self.trailing_annotations) {
+                    child.write(&mut kids, common_page.is_some());
+                }
             }
         })
     }
@@ -1612,10 +1627,6 @@ impl<W: Write> Document<W> {
         if !Arc::ptr_eq(&self.owner, &list.owner) {
             return Err(invalid("foreign annotation array"));
         }
-        self.writer.object(list.array, |c| {
-            c.indirect(list.array)
-                .array()
-                .items(list.objects.into_iter().flatten());
-        })
+        self.writer.references(list.array, list.objects.into_iter())
     }
 }

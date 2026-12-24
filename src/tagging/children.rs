@@ -136,25 +136,92 @@ impl Children {
         *total = *total - before + self.bytes();
     }
 
-    pub fn visit(self, trailing: usize, mut emit: impl FnMut(Child)) {
-        match self {
-            Self::Empty => {}
-            Self::One(child) => emit(child),
-            Self::Elements(ids) => ids.into_iter().map(Child::Element).for_each(emit),
-            Self::Split(list) => {
-                // Reserved annotations always come first at insertion time,
-                // so a list starting with elements cannot contain any.
-                debug_assert_eq!(trailing, 0);
-                list.elements
-                    .into_iter()
-                    .map(Child::Element)
-                    .chain(list.rest)
-                    .for_each(emit);
+    // Reserved annotations were inserted first but follow logical content.
+    // Only Mixed can have both reserved annotations and subsequent children.
+    fn ordered(&self, trailing: usize) -> impl Iterator<Item = Child> + '_ {
+        let (elements, rest, annotations): (&[Ref], &[Child], &[Child]) = match self {
+            Self::Empty => (&[], &[], &[]),
+            Self::One(child) => (&[], std::slice::from_ref(child), &[]),
+            Self::Elements(ids) => (ids, &[], &[]),
+            Self::Split(list) => (&list.elements, &list.rest, &[]),
+            Self::Mixed(children) => {
+                let (annotations, rest) = children.split_at(trailing);
+                (&[], rest, annotations)
             }
-            Self::Mixed(mut children) => {
-                // Annotations reserved before the parent follow logical content.
-                children.rotate_left(trailing);
-                children.into_iter().for_each(emit);
+        };
+        elements
+            .iter()
+            .copied()
+            .map(Child::Element)
+            .chain(rest.iter().chain(annotations).copied())
+    }
+
+    pub fn exceeds(&self, limit: usize) -> bool {
+        if self.entry_count() > limit {
+            return true;
+        }
+        if matches!(self, Self::Elements(_)) {
+            return false;
+        }
+        let mut remaining = limit;
+        for child in self.ordered(0) {
+            let count = match child {
+                Child::Page { first, last, .. } => (last - first) as usize + 1,
+                _ => 1,
+            };
+            if count > remaining {
+                return true;
+            }
+            remaining -= count;
+        }
+        false
+    }
+
+    pub fn expanded(&self, trailing: usize) -> impl Iterator<Item = Child> + '_ {
+        self.ordered(trailing).flat_map(|child| {
+            let ids = match child {
+                Child::Page { first, last, .. } => first..=last,
+                _ => 0..=0,
+            };
+            ids.map(move |mcid| match child {
+                Child::Page { page, .. } => Child::Page {
+                    page,
+                    first: mcid,
+                    last: mcid,
+                },
+                other => other,
+            })
+        })
+    }
+}
+
+impl Child {
+    pub fn write(self, kids: &mut pdf_writer::Array<'_>, compact: bool) {
+        use pdf_writer::writers::{MarkedRef, ObjectRef};
+        match self {
+            Self::Element(id) => {
+                kids.item(id);
+            }
+            Self::Page { page, first, last } => {
+                debug_assert_eq!(first, last);
+                if compact {
+                    kids.item(first);
+                } else {
+                    kids.push()
+                        .start::<MarkedRef>()
+                        .page(page)
+                        .marked_content_id(first);
+                }
+            }
+            Self::Form { page, stream, mcid } => {
+                kids.push()
+                    .start::<MarkedRef>()
+                    .page(page)
+                    .marked_content_id(mcid)
+                    .stream(stream);
+            }
+            Self::Object { page, object } => {
+                kids.push().start::<ObjectRef>().page(page).object(object);
             }
         }
     }

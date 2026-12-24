@@ -1,3 +1,4 @@
+mod opacity;
 mod spread;
 use crate::{
     Document, Page, SpotColor,

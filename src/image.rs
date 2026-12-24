@@ -69,6 +69,36 @@ impl Images {
     }
 }
 
+// Match the byte order used by the raw and PNG cache keys. Only the
+// hash sees interleaved samples. The writer still borrows both planes.
+fn hash_planes<const COLOR: usize, const ALPHA: usize, const PIXEL: usize>(
+    colors: &[u8],
+    alpha: &[u8],
+) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    const {
+        assert!(COLOR + ALPHA == PIXEL);
+    }
+    let mut scratch = [0u8; 8192];
+    let batch = scratch.len() / PIXEL;
+    let opacity = alpha.as_chunks::<ALPHA>().0.chunks(batch);
+    for (block, alpha) in colors.as_chunks::<COLOR>().0.chunks(batch).zip(opacity) {
+        let bytes = &mut scratch[..block.len() * PIXEL];
+        for ((out, color), a) in bytes
+            .as_chunks_mut::<PIXEL>()
+            .0
+            .iter_mut()
+            .zip(block)
+            .zip(alpha)
+        {
+            out[..COLOR].copy_from_slice(color);
+            out[COLOR..].copy_from_slice(a);
+        }
+        hash.update(bytes);
+    }
+    hash.finalize()
+}
+
 /// Pull one color or opacity plane into the compressor's input buffer.
 struct Samples<I>(I);
 impl<I: Iterator<Item = u8>> Read for Samples<I> {
@@ -711,16 +741,35 @@ impl<W: Write> Document<W> {
         let mut hash = self.images.hasher();
         let space = self.image_space(colors, options, hash.as_mut())?;
         let key = hash.as_mut().map(|hash| {
-            // Distinguish separate alpha from interleaved and opaque payloads.
-            if separate.is_some() {
-                hash.update(b"PLANES");
-            }
-            hash.update(&[format as u8, interpolate as u8, depth as u8])
+            let layout = match (format, separate) {
+                (Gray, Some(_)) => GrayAlpha,
+                (Rgb, Some(_)) => Rgba,
+                (Cmyk, Some(_)) => {
+                    hash.update(b"PLANES");
+                    Cmyk
+                }
+                _ => format,
+            };
+            hash.update(&[layout as u8, interpolate as u8, depth as u8])
                 .update(&width.to_le_bytes())
-                .update(&height.to_le_bytes())
-                .update(data);
-            if let Some(opacity) = separate {
-                hash.update(opacity);
+                .update(&height.to_le_bytes());
+            // Hash the samples independently so full blocks stay aligned
+            // regardless of dimensions, interpolation and ICC metadata.
+            let samples = match (format, depth, separate) {
+                (Gray, Depth::Eight, Some(a)) => Some(hash_planes::<1, 1, 2>(data, a)),
+                (Gray, Depth::Sixteen, Some(a)) => Some(hash_planes::<2, 2, 4>(data, a)),
+                (Rgb, Depth::Eight, Some(a)) => Some(hash_planes::<3, 1, 4>(data, a)),
+                (Rgb, Depth::Sixteen, Some(a)) => Some(hash_planes::<6, 2, 8>(data, a)),
+                (GrayAlpha | Rgba, _, _) => Some(blake3::hash(data)),
+                _ => None,
+            };
+            if let Some(digest) = samples {
+                hash.update(digest.as_bytes());
+            } else {
+                hash.update(data);
+                if let Some(a) = separate {
+                    hash.update(a);
+                }
             }
             hash.finalize()
         });

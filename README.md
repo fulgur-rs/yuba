@@ -239,7 +239,7 @@ Use `page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` for a 5
 
 In PDF 1.5 and later, use `doc.register_pixels16_be(width, height, format, data, options)?` or the same method on a page for 16-bit channels. Pass the high byte first for each sample, including alpha. For example, a half-transparent red pixel in `PixelFormat::Rgba` is `[0xff, 0xff, 0, 0, 0, 0, 0x80, 0]`. Pass `ImageOptions::default()` to use the document's profiles.
 
-If the color and opacity buffers are already separate, pass both to `doc.register_pixel_planes(planes, options)?` or the same method on a page. Use `PixelPlanes` with `PixelFormat::Gray`, `Rgb` or `Cmyk`. Both slices use the same `SampleDepth` and row order. The cache distinguishes separate and interleaved layouts.
+If the color and opacity buffers are already separate, pass both to `doc.register_pixel_planes(planes, options)?` or the same method on a page. Use `PixelPlanes` with `PixelFormat::Gray`, `Rgb` or `Cmyk`. Both slices use the same `SampleDepth` and row order. Matching grayscale or RGB pixels with alpha share one image across separate buffers, interleaved samples and decoded PNGs. When caching is enabled, separate planes use an 8 KiB scratch buffer for hashing.
 
 To position an encoded image by pixel dimensions, use `let (id, width, height) = page.register_sized_image(data, limits, options)?;`. Before starting a page, use `doc.register_sized_image`.
 

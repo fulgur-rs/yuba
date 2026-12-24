@@ -1703,3 +1703,79 @@ fn separate_alpha_blends_straight_colors() -> Result<(), Box<dyn std::error::Err
     }
     Ok(())
 }
+
+#[test]
+fn pixel_identity_crosses_alpha_layouts_in_both_orders() -> std::io::Result<()> {
+    use yuba::{ImageOptions, PixelPlanes, SampleDepth};
+    for (format, packed, channels) in [
+        (PixelFormat::Rgb, PixelFormat::Rgba, 3),
+        (PixelFormat::Gray, PixelFormat::GrayAlpha, 1),
+    ] {
+        for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+            let sample = depth as usize / 8;
+            let stride = (channels + 1) * sample;
+            let mut data = vec![0; 8193 * stride];
+            blake3::Hasher::new().finalize_xof().fill(&mut data);
+            let colors: Vec<_> = data
+                .chunks_exact(stride)
+                .flat_map(|p| p[..channels * sample].iter().copied())
+                .collect();
+            let mut alpha: Vec<_> = data
+                .chunks_exact(stride)
+                .flat_map(|p| p[channels * sample..].iter().copied())
+                .collect();
+            for first in [false, true] {
+                let mut doc = Document::new(Vec::new())?;
+                let separate = PixelPlanes {
+                    width: 8193,
+                    height: 1,
+                    format,
+                    depth,
+                    colors: &colors,
+                    alpha: Some(&alpha),
+                };
+                let combined = PixelPlanes {
+                    format: packed,
+                    colors: &data,
+                    alpha: None,
+                    ..separate
+                };
+                let (a, b) = if first {
+                    (separate, combined)
+                } else {
+                    (combined, separate)
+                };
+                let id = doc.register_pixel_planes(a, Default::default())?;
+                assert_eq!(doc.register_pixel_planes(b, Default::default())?, id);
+                assert_eq!(doc.stats().images, 1);
+                assert_ne!(
+                    doc.register_pixel_planes(
+                        b,
+                        ImageOptions {
+                            interpolate: true,
+                            profile: None
+                        }
+                    )?,
+                    id
+                );
+                *alpha.last_mut().unwrap() ^= 1;
+                assert_ne!(
+                    doc.register_pixel_planes(
+                        PixelPlanes {
+                            width: 8193,
+                            height: 1,
+                            format,
+                            depth,
+                            colors: &colors,
+                            alpha: Some(&alpha)
+                        },
+                        Default::default()
+                    )?,
+                    id
+                );
+                *alpha.last_mut().unwrap() ^= 1;
+            }
+        }
+    }
+    Ok(())
+}

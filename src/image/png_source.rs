@@ -154,6 +154,7 @@ impl<W: Write> Document<W> {
         } else {
             Some(source.checked_length(expected)?)
         };
+        let mut samples = (alpha && hash.is_some()).then(blake3::Hasher::new);
         let mut opaque = true;
         let mut binary = !self.allows_transparency() && depth == Depth::Eight;
         // Hash decoded rows for identity with register_pixels. The PNG reader
@@ -173,7 +174,7 @@ impl<W: Write> Document<W> {
                     }
                 }
             }
-            if let Some(h) = &mut hash {
+            if let Some(h) = samples.as_mut().or(hash.as_mut()) {
                 h.update(line.data());
             }
         }
@@ -183,6 +184,9 @@ impl<W: Write> Document<W> {
         }
         reader.finish().map_err(err)?;
         drop(reader);
+        if let (Some(samples), Some(h)) = (samples, &mut hash) {
+            h.update(samples.finalize().as_bytes());
+        }
         let key = hash.as_ref().map(blake3::Hasher::finalize);
         let image = if let Some(id) = self.images.lookup(key) {
             id

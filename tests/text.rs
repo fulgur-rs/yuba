@@ -378,3 +378,41 @@ fn vertical_outlines_and_invisible_copy_extract_once_per_page()
     assert!(!parsed.any_warnings());
     Ok(())
 }
+
+#[test]
+fn shaping_parses_shared_bytes_once_per_registration() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Shared {
+        data: Arc<Vec<u8>>,
+        reads: AtomicUsize,
+    }
+    impl AsRef<[u8]> for Shared {
+        fn as_ref(&self) -> &[u8] {
+            self.reads.fetch_add(1, Relaxed);
+            &self.data
+        }
+    }
+    let shared = Arc::new(Shared {
+        data: latin_fixture(),
+        reads: AtomicUsize::new(0),
+    });
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(shared.clone(), 0, &[])?;
+    let registered = shared.reads.load(Relaxed);
+    doc.shape_text(font, 12., "", Default::default())?;
+    assert_eq!(shared.reads.load(Relaxed), registered);
+    let first = doc.shape_text(font, 12., "AB", Default::default())?;
+    let parsed = shared.reads.load(Relaxed);
+    assert!(parsed > registered);
+    let mut page = doc.start_page(100., 100.)?;
+    let later = page.shape_text(font, 10., "BAA", Default::default())?;
+    assert_eq!(later.advance(), [30., 0.]);
+    assert_eq!(shared.reads.load(Relaxed), parsed);
+    page.draw_text(font, 10., [0., 30.], "BA")?;
+    page.finish()?;
+    doc.finish_fonts_from(font)?;
+    assert_eq!(Arc::strong_count(&shared), 1);
+    assert_eq!(first.advance(), [24., 0.]);
+    assert_eq!(later.advance(), [30., 0.]);
+    Ok(())
+}

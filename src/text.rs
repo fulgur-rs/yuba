@@ -222,7 +222,7 @@ impl ShapedRun {
             buffer.direction(),
             Direction::RightToLeft | Direction::BottomToTop
         );
-        let shaped = rustybuzz::shape(&face, options.features, buffer);
+        let shaped = rustybuzz::shape(face, options.features, buffer);
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
         let mut advance = [0.; 2];

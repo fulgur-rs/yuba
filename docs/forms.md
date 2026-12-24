@@ -23,6 +23,24 @@ fn review(out: impl std::io::Write) -> std::io::Result<()> {
 
 Both pages share the `review.approved` value. Use separate fields for independent values. In tagged PDF, pass a `Role::Form` tag per widget. Yuba emits widgets per page and retains field relationships and references until finalization. Empty groups and unplaced fields prevent finalization.
 
+Use `checkbox_with_options` for a distinct reset state, a custom checked value, or submission settings.
+
+```rust
+let approved = doc.checkbox_with_options(None, "approved", "Approved",
+    yuba::CheckboxOptions {
+        checked: true,
+        default_checked: Some(false),
+        on_value: Some("Accepted"),
+        mapping_name: Some("status"),
+        required: true,
+        ..Default::default()
+    })?;
+```
+
+This checkbox starts checked and clears on reset. Omitting `default_checked` restores the initial state. The checked name defaults to `Yes`. The unchecked name is always `Off`. All checkboxes share the same pair of appearance streams, including fields with different checked names.
+
+For a checkbox that must clear on reset, test repeated placements with the target viewer. Poppler GLib 26.08.0 reported the correct reset value for both widgets but saved the unchecked appearance only on the first widget in the field’s child array. The other widget still appeared checked when the file was reopened. A single placement avoids this issue.
+
 ## Fields for printing
 
 PDF 1.6 and later support `PrintField` attributes for handwritten responses. Specify the field type with `Tag::print_field(FieldRole::TextField)`, for example. Checkboxes and radio buttons can also specify state. This example draws an empty checkbox and records a description in the structure tree without creating an interactive widget.

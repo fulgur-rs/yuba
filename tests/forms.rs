@@ -62,6 +62,105 @@ fn repeated_widgets_share_a_field_and_appearances() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn checkbox_custom_states_share_appearances_and_reset_independently()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::CheckboxOptions;
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().bytes_written;
+    for value in ["", " ", "Off", "a\0b", "a\nb"] {
+        let invalid = CheckboxOptions {
+            on_value: Some(value),
+            ..Default::default()
+        };
+        assert!(
+            doc.checkbox_with_options(None, "review", "Review", invalid)
+                .is_err()
+        );
+        assert_eq!(before, doc.stats().bytes_written);
+    }
+    let review = doc.checkbox_with_options(
+        None,
+        "review",
+        "Review",
+        CheckboxOptions {
+            on_value: Some("Accepted"),
+            default_checked: Some(true),
+            required: true,
+            mapping_name: Some("status"),
+            ..Default::default()
+        },
+    )?;
+    let locked = doc.checkbox_with_options(
+        None,
+        "locked",
+        "Locked",
+        CheckboxOptions {
+            on_value: Some("A/B #1"),
+            checked: true,
+            default_checked: Some(false),
+            read_only: true,
+            no_export: true,
+            ..Default::default()
+        },
+    )?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.checkbox(&review, area(), None)?;
+        page.checkbox(&locked, PageBox::new(40., 10., 60., 30.), None)?;
+        page.finish()?;
+    }
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/Subtype /Form")
+            .count(),
+        2
+    );
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let fields = pdf
+        .root_handle()?
+        .try_get_key(b"/AcroForm")?
+        .try_get_key(b"/Fields")?;
+    let review = fields.try_get_array_item(0)?;
+    assert_eq!(
+        review.try_get_key(b"/TM")?.try_get_string_value()?,
+        b"status"
+    );
+    for (field, on, value, reset, flags) in [
+        (review, "/Accepted", "/Off", "/Accepted", 2),
+        (
+            fields.try_get_array_item(1)?,
+            "/A/B #1",
+            "/A/B #1",
+            "/Off",
+            5,
+        ),
+    ] {
+        assert_eq!(field.try_get_key(b"/V")?.try_get_name()?, value.as_bytes());
+        assert_eq!(field.try_get_key(b"/DV")?.try_get_name()?, reset.as_bytes());
+        assert_eq!(field.try_get_key(b"/Ff")?.try_get_int_value()?, flags);
+        let widgets = field.try_get_key(b"/Kids")?;
+        for i in 0..2 {
+            let widget = widgets.try_get_array_item(i)?;
+            assert_eq!(
+                widget.try_get_key(b"/AS")?.try_get_name()?,
+                value.as_bytes()
+            );
+            let ap = widget.try_get_key(b"/AP")?.try_get_key(b"/N")?;
+            assert!(ap.try_has_key(on.as_bytes())? && ap.try_has_key(b"/Off")?);
+        }
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
 fn fields_require_unique_names_valid_owners_and_widgets() -> std::io::Result<()> {
     let mut first = Document::new(Vec::new())?;
     let group = first.field_group(None, "parent")?;
@@ -102,7 +201,18 @@ fn tagged_checkbox_and_radio_buttons() -> Result<(), Box<dyn std::error::Error>>
         },
         verifier,
     )?;
-    let field = doc.checkbox(None, "accepted", "Accepted", true)?;
+    let field = doc.checkbox_with_options(
+        None,
+        "accepted",
+        "Accepted",
+        yuba::CheckboxOptions {
+            checked: true,
+            default_checked: Some(false),
+            on_value: Some("Approved"),
+            required: true,
+            ..Default::default()
+        },
+    )?;
     let choice = doc.radio_group(
         None,
         "priority",

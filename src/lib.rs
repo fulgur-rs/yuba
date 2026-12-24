@@ -35,6 +35,7 @@ pub use tagging::{
 };
 pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;
+pub use forms::CheckboxOptions;
 pub use forms::{
     Checkbox, ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, FieldFont,
     FieldGroup, RadioGroup, RadioOptions, TextField, TextFieldOptions,

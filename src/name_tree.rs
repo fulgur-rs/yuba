@@ -15,20 +15,22 @@ pub fn write(
     w: &mut Writer<impl Write>,
     entries: std::collections::BTreeMap<Vec<u8>, Ref>,
 ) -> Result<Option<Ref>> {
-    write_sorted(w, entries.into_iter(), std::iter::empty())
+    write_sorted(w, entries.into_iter())
 }
 
-// Keys must be unique and sorted by their serialized bytes.
-pub(crate) fn write_sorted(
+// Keys must be unique and sorted by their serialized bytes. Chained exact
+// iterators retain an exact size hint but do not implement ExactSizeIterator.
+pub(crate) fn write_sorted<K: AsRef<[u8]> + Clone>(
     w: &mut Writer<impl Write>,
-    first: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
-    second: impl ExactSizeIterator<Item = (Vec<u8>, Ref)>,
+    mut entries: impl Iterator<Item = (K, Ref)>,
 ) -> Result<Option<Ref>> {
-    let count = first.len() + second.len();
+    let (count, upper) = entries.size_hint();
+    if upper != Some(count) {
+        return Err(crate::writer::invalid("unknown name tree length"));
+    }
     if count == 0 {
         return Ok(None);
     }
-    let mut entries = first.chain(second);
     let mut span = FANOUT;
     while count > span {
         span *= FANOUT;
@@ -37,21 +39,21 @@ pub(crate) fn write_sorted(
 }
 
 const FANOUT: usize = 32;
-struct Node {
+struct Node<K> {
     id: Ref,
-    first: Vec<u8>,
-    last: Vec<u8>,
+    first: K,
+    last: K,
 }
 
 // Consume the sorted map one leaf at a time. Only keep child references
 // and the outer bounds of each open branch.
-fn node(
+fn node<K: AsRef<[u8]> + Clone>(
     w: &mut Writer<impl Write>,
-    entries: &mut impl Iterator<Item = (Vec<u8>, Ref)>,
+    entries: &mut impl Iterator<Item = (K, Ref)>,
     count: usize,
     span: usize,
     root: bool,
-) -> Result<Node> {
+) -> Result<Node<K>> {
     let id = w.reserve()?;
     if span == FANOUT {
         let mut leaf: Vec<_> = entries.take(count).collect();
@@ -62,12 +64,12 @@ fn node(
             if !root {
                 d.insert(Name(b"Limits"))
                     .array()
-                    .item(Str(first))
-                    .item(Str(last));
+                    .item(Str(first.as_ref()))
+                    .item(Str(last.as_ref()));
             }
             let mut names = d.insert(Name(b"Names")).array();
             for (key, value) in &leaf {
-                names.item(Str(key)).item(*value);
+                names.item(Str(key.as_ref())).item(*value);
             }
         })?;
         let last = leaf.pop().unwrap().0;
@@ -97,8 +99,8 @@ fn node(
         if !root {
             d.insert(Name(b"Limits"))
                 .array()
-                .item(Str(&first))
-                .item(Str(&last));
+                .item(Str(first.as_ref()))
+                .item(Str(last.as_ref()));
         }
         d.insert(Name(b"Kids")).array().items(kids);
     })?;

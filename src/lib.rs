@@ -27,8 +27,8 @@ mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
 pub use tagging::{
     AnnotationParent, AnnotationSlot, AnnotationTag, ArtifactSubtype, ArtifactType, ContentId,
-    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, TableHeaderScope,
-    TableHeaders, Tag, TagId,
+    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, StructureId,
+    TableHeaderScope, TableHeaders, Tag, TagId,
 };
 mod forms;
 pub use forms::{
@@ -183,7 +183,11 @@ pub struct DocumentStats {
     pub glyphs: u64,
     /// Logical elements whose attributes and child references are still live.
     pub open_tags: usize,
-    /// Note references retained for the structure ID tree.
+    /// Explicit structure identifiers, excluding table header associations.
+    pub structure_ids: usize,
+    /// Serialized key bytes of explicit structure identifiers, excluding map overhead.
+    pub structure_id_bytes: usize,
+    /// Automatically generated note references retained for the structure ID tree.
     pub note_ids: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
@@ -368,6 +372,8 @@ impl<W: Write> Document<W> {
             .map(tagging::Structure::header_stats)
             .unwrap_or_default();
         DocumentStats {
+            structure_ids: self.tags.as_ref().map_or(0, |tree| tree.identifier_count()),
+            structure_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.identifier_bytes),
             table_header_ids,
             note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,

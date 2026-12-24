@@ -1,4 +1,5 @@
 //! Nonembedded Type 1 faces for PDF 1.x.
+mod symbols;
 use crate::{Document, Page, font::SEGMENT_GLYPHS, invalid};
 use pdf_writer::{Name, Str};
 use std::io::{Result, Write};
@@ -59,6 +60,18 @@ impl StandardFont {
             Self::ZapfDingbats => "ZapfDingbats",
         }
     }
+    /// Returns the single-byte code accepted by [Page::draw_standard_text].
+    /// Symbol uses the native glyph meanings, including U+2206 (increment),
+    /// U+2126 (ohm sign) and U+00B5 (micro sign). Their Greek lookalikes
+    /// are not aliases. Use an embedded font for arbitrary Unicode.
+    pub fn encode(self, c: char) -> Option<u8> {
+        match self {
+            Self::Symbol => symbols::symbol(c),
+            Self::ZapfDingbats => symbols::dingbats(c),
+            _ => encode(c),
+        }
+    }
+
     pub(crate) const fn bit(self) -> u16 {
         1 << self as u8
     }
@@ -127,9 +140,9 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
-    /// Draw one Unicode line using WinAnsi. Unsupported characters and
-    /// symbolic faces return an error before the run is emitted. This
-    /// includes nonbreaking space and soft hyphen, which WinAnsi aliases.
+    /// Draw a Unicode line using WinAnsi or the native Symbol or ZapfDingbats
+    /// encoding. Characters outside [StandardFont::encode] cause an error
+    /// before any part of the run is emitted.
     pub fn draw_standard_text(
         &mut self,
         font: StandardFont,
@@ -137,21 +150,29 @@ impl<W: Write> Page<'_, W> {
         origin: [f32; 2],
         text: &str,
     ) -> Result<()> {
-        if !font.win_ansi() {
-            return Err(invalid("use font-specific codes for symbolic fonts"));
-        }
-        if text.bytes().all(|c| matches!(c, b' '..=b'~')) {
+        if font.win_ansi() && text.bytes().all(|c| matches!(c, b' '..=b'~')) {
             return self.draw_standard_codes(font, size, origin, text.as_bytes());
         }
-        if text.chars().any(|c| encode(c).is_none()) {
-            return Err(invalid("text outside WinAnsi"));
+        let mut count = 0;
+        for c in text.chars() {
+            if font.encode(c).is_none() {
+                return Err(invalid("text outside standard font encoding"));
+            }
+            count += 1;
         }
-        self.standard_run(font, size, origin, text.chars().count(), |page| {
-            let mut codes = text.chars().filter_map(encode);
+        self.standard_run(font, size, origin, count, |page| {
+            let mut codes = text.chars().filter_map(|c| font.encode(c));
             let mut block = [0u8; SEGMENT_GLYPHS];
             loop {
                 let mut len = 0;
-                for b in codes.by_ref().take(block.len()) {
+                // Fill the current segment before starting another Tj.
+                let used = page.drawing.segment_glyphs.unwrap_or(0);
+                let capacity = if used == SEGMENT_GLYPHS {
+                    SEGMENT_GLYPHS
+                } else {
+                    SEGMENT_GLYPHS - used
+                };
+                for b in codes.by_ref().take(capacity) {
                     block[len] = b;
                     len += 1;
                 }

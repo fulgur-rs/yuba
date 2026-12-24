@@ -37,7 +37,17 @@ cargo run --example text -- /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc > 
 
 ## Standard 14 fonts
 
-In PDF 1.x, use `page.draw_standard_text(yuba::StandardFont::Helvetica, 12., [20., 40.], "Résumé")?` for Western text. Yuba rejects characters outside WinAnsi before drawing. `page.draw_standard_codes(yuba::StandardFont::Symbol, 12., [20., 60.], b"abg")?` draws αβγ using Symbol codes. ZapfDingbats also uses its own encoding. Both APIs take the baseline start in PDF coordinates with a bottom-left origin.
+In PDF 1.x, pass Unicode text to any of the fourteen standard fonts. The baseline starts in PDF coordinates with a bottom-left origin.
+
+```rust
+use yuba::StandardFont::{Helvetica, Symbol, ZapfDingbats};
+
+page.draw_standard_text(Helvetica, 12., [20., 80.], "Résumé")?;
+page.draw_standard_text(Symbol, 12., [20., 60.], "αβγ ≤ ∞")?;
+page.draw_standard_text(ZapfDingbats, 12., [20., 40.], "✓ ✂")?;
+```
+
+Check individual characters with `StandardFont::encode`. Latin faces use WinAnsi. Symbol and ZapfDingbats use their own encodings, excluding private-use glyphs and ambiguous aliases. For example, Symbol accepts the micro sign `µ` (U+00B5) and rejects Greek mu `μ` (U+03BC). Unsupported text fails before the run starts. Use `draw_standard_codes` for native bytes or embed a font for broader Unicode support.
 
 Standard fonts depend on the viewer, so appearance and advances may vary. Register and embed fonts for Japanese, PDF 2.0, PDF/A, PDF/UA or documents requiring consistent typography.
 

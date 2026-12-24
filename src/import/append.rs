@@ -139,7 +139,7 @@ impl<W: Write> Document<W> {
         options: AppendOptions<'_>,
     ) -> Result<(Ref, Option<DeferredAnnotations>)> {
         let old = source.page_id(self, index)?;
-        let input = source.input.load(old, false)?;
+        let input = source.input.load(old, Load::Append)?;
         #[cfg(feature = "flpdf")]
         let input = if options.underlay.is_some() {
             input.with_layer_resources(old)?
@@ -150,13 +150,10 @@ impl<W: Write> Document<W> {
         if self.open {
             return Err(invalid("unfinished page"));
         }
-        if data.unit != 1. && self.version() < (1, 6) {
-            return Err(invalid("UserUnit requires PDF 1.6"));
-        }
         if options.rotation.is_some() {
             data.settings = data.settings.with_rotation(options.rotation);
-            data.settings.validate()?;
         }
+        data.settings.validate_version(self.version())?;
         let layer = options
             .underlay
             .map(|(name, form)| Layer::new(self, &input.page, &data, name, form))
@@ -173,9 +170,6 @@ impl<W: Write> Document<W> {
             .inspect_err(|_| self.writer.invalidate())?;
         self.write_page_inner(options.defer_annotations, |p| {
             data.settings.write(p);
-            if data.unit != 1. {
-                p.user_unit(data.unit);
-            }
             if let Some(layer) = layer {
                 layer.write(&graph, p);
                 if let Some(group) = data.group {

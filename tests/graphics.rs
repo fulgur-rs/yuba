@@ -481,3 +481,42 @@ fn unfinished_group_does_not_mask_the_drawing_error() -> std::io::Result<()> {
     assert!(doc.finish().is_err());
     Ok(())
 }
+
+#[test]
+fn page_units_are_validated_before_opening_and_preserve_coordinates() -> std::io::Result<()> {
+    use yuba::{Document, PageBox, PageSettings};
+    let settings = PageSettings::from_wh(120., 240.)
+        .unwrap()
+        .with_crop_box(Some(PageBox::new(-10., 20., 80., 300.)))
+        .with_rotation(Some(-90));
+    assert_eq!(settings.visible_size()?, [220., 80.]);
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let before = doc.stats().objects;
+        for unit in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
+            let invalid = settings.with_user_unit(unit);
+            assert!(invalid.visible_size().is_err());
+            assert!(doc.start_page_with(invalid).is_err());
+        }
+        let large = settings.with_user_unit(2.5);
+        assert_eq!(large.visible_size()?, [550., 200.]);
+        if version < (1, 6) {
+            assert!(doc.start_page_with(large).is_err());
+            assert_eq!(doc.stats().objects, before);
+        } else {
+            doc.start_page_with(large)?.finish()?;
+        }
+        doc.start_page_with(settings)?.finish()?;
+        let bytes = doc.finish()?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            pdf.matches("/UserUnit 2.5").count(),
+            usize::from(version >= (1, 6))
+        );
+        assert_eq!(
+            pdf.matches("/MediaBox [0 0 120 240]").count(),
+            1 + usize::from(version >= (1, 6))
+        );
+    }
+    Ok(())
+}

@@ -220,7 +220,7 @@ fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
     });
     let data = Data::get(&pdf, page)?;
     let mut input = Input::Parsed(&pdf);
-    let loaded = input.load(page, true)?;
+    let loaded = input.load(page, Load::Form)?;
     let FormData::Segmented(mut reader) = data.form_data(&loaded, Limits::default(), false)? else {
         panic!("the complete decoded page was retained");
     };
@@ -261,7 +261,7 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
         });
         let data = Data::get(&pdf, page)?;
         let mut input = Input::Parsed(&pdf);
-        let loaded = input.load(page, true)?;
+        let loaded = input.load(page, Load::Form)?;
         let expected = [plain.as_slice(), b"q Q", &plain].join(&b'\n');
         let mut limits = Limits {
             max_decoded_bytes: Some(expected.len() - 1),

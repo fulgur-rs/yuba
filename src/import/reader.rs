@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) trait ReadSource {
-    fn page(&mut self, id: ObjectId, form: bool) -> Result<lopdf::Document>;
+    fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document>;
     fn resource(&mut self, id: ObjectId) -> Result<Object>;
     fn segment(&mut self, id: ObjectId) -> Result<Stream>;
 }
@@ -51,8 +51,8 @@ fn checked<T>(failure: &Failure, result: Result<T>) -> Result<T> {
 }
 
 impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
-    fn page(&mut self, id: ObjectId, form: bool) -> Result<lopdf::Document> {
-        checked(&self.1, self.0.page(id, form))
+    fn page(&mut self, id: ObjectId, mode: Load) -> Result<lopdf::Document> {
+        checked(&self.1, self.0.page(id, mode))
     }
 
     fn resource(&mut self, id: ObjectId) -> Result<Object> {
@@ -304,7 +304,7 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         Ok(content)
     }
 
-    fn page(&mut self, key: ObjectId, form: bool) -> Result<lopdf::Document> {
+    fn page(&mut self, key: ObjectId, mode: Load) -> Result<lopdf::Document> {
         // Keep just the page attributes used by the shared importer. Never
         // follow annotations, other pages, or document-level actions.
         let mut input = lopdf::Document::new();
@@ -326,7 +326,8 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                 b"/Contents",
             ] {
                 let attr = name(k)?;
-                if page.has(attr)
+                if (mode == Load::Geometry && matches!(attr, b"Contents" | b"Group" | b"Resources"))
+                    || page.has(attr)
                     || (!leaf
                         && !matches!(attr, b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources"))
                 {
@@ -348,7 +349,7 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                         } else {
                             vec![v]
                         };
-                        let segmented = form && items.len() > 1;
+                        let read = mode == Load::Form && items.len() == 1;
                         let mut refs = Vec::new();
                         for item in items {
                             let r = id(&item)?;
@@ -356,7 +357,7 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                                 input.objects.entry(r)
                             {
                                 // Split forms fetch each payload during validation.
-                                let content = stream(&item, form && !segmented)?;
+                                let content = stream(&item, read)?;
                                 entry.insert(Object::Stream(content));
                             }
                             refs.push(Object::Reference(r));
@@ -421,8 +422,8 @@ fn shared_dictionaries_stay_indirect_until_graph_copy() -> Result<()> {
     pdf.save_to(&mut bytes)?;
     let mut doc = Document::new(Vec::new())?;
     let mut src = doc.open_pdf_source(io::Cursor::new(bytes), Limits::default())?;
-    for form in [true, false] {
-        let loaded = src.input.load(page, form)?;
+    for mode in [Load::Form, Load::Append] {
+        let loaded = src.input.load(page, mode)?;
         assert_eq!(loaded.page.objects.len(), 1);
         let dict = loaded.page.get_dictionary(page).unwrap();
         assert_eq!(

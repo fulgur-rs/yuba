@@ -347,6 +347,126 @@ fn broken_or_oversized_flate_cannot_silently_drop_page_content() -> Test {
 }
 
 #[test]
+fn page_settings_match_imported_forms_and_can_be_reused() -> Test {
+    let mut input = source();
+    let page = input.page_iter().next().unwrap();
+    let unit = input.add_object(Object::Real(2.5));
+    input.get_dictionary_mut(page)?.set("UserUnit", unit);
+    for name in ["TrimBox", "BleedBox", "ArtBox"] {
+        input
+            .get_dictionary_mut(page)?
+            .set(name, vec![80.into(), 55.into(), 15.into(), 25.into()]);
+    }
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let mut doc = Document::new(Vec::new())?;
+    for mut src in [
+        doc.pdf_source(&input, Limits::default())?,
+        #[cfg(feature = "flpdf")]
+        doc.open_pdf_source(Cursor::new(bytes), Limits::default())?,
+    ] {
+        let before = doc.stats().objects;
+        assert!(src.page_settings(2).is_err());
+        let settings = src.page_settings(0)?;
+        assert_eq!(settings.user_unit(), 2.5);
+        assert_eq!(settings.rotation(), 90);
+        assert_eq!(settings.media_box(), PageBox::new(0., 0., 100., 100.));
+        assert_eq!(settings.crop_box(), Some(PageBox::new(10., 20., 90., 60.)));
+        let print_box = Some(PageBox::new(15., 25., 80., 55.));
+        assert_eq!(settings.trim_box(), print_box);
+        assert_eq!(settings.bleed_box(), print_box);
+        assert_eq!(settings.art_box(), print_box);
+        assert_eq!(settings.visible_size()?, [100., 200.]);
+        assert_eq!(src.page_settings(1)?.visible_size()?, [80., 40.]);
+        assert_eq!(doc.stats().objects, before);
+        let imported = doc.import_page(&mut src, 0)?;
+        assert_eq!(imported.size(), settings.visible_size()?);
+        doc.start_page_with(settings)?.finish()?;
+        doc.append_pdf_page(&mut src, 0)?;
+    }
+    let mut pdf = flpdf::Pdf::open_with_options(
+        Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    for id in flpdf::pages::page_refs(&mut pdf)? {
+        let page = pdf.get_object_handle(id);
+        assert_eq!(
+            page.try_get_key(b"/UserUnit")?.try_get_numeric_value()?,
+            2.5
+        );
+        assert_eq!(page.try_get_key(b"/Rotate")?.try_get_int_value()?, 90);
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn page_settings_scale_rotated_artwork_without_loading_it_first() -> Test {
+    for (angle, w, h, red, blue) in [
+        (0, 160, 80, (20, 40), (140, 40)),
+        (90, 80, 160, (40, 20), (40, 140)),
+        (180, 160, 80, (140, 40), (20, 40)),
+        (-90, 80, 160, (40, 140), (40, 20)),
+    ] {
+        let mut input = source();
+        let id = input.page_iter().next().unwrap();
+        let page = input.get_dictionary_mut(id)?;
+        page.set("Rotate", angle);
+        page.set("UserUnit", 2);
+        let mut bytes = Vec::new();
+        input.save_to(&mut bytes)?;
+        let mut doc = Document::with_header(Vec::new(), (1, 5), false)?;
+        let mut src = doc.open_pdf_source(Cursor::new(bytes), Limits::default())?;
+        let settings = src.page_settings(0)?;
+        let size = settings.visible_size()?;
+        assert_eq!(size, [w as f32, h as f32]);
+        // The original UserUnit needs 1.6. A form can bake it into its matrix.
+        assert!(doc.append_pdf_page(&mut src, 0).is_err());
+        let form = doc.import_page(&mut src, 0)?;
+        let mut page = doc.start_page(size[0], size[1])?;
+        page.draw_pdf_page(&form, PageBox::new(0., 0., size[0], size[1]))?;
+        page.finish()?;
+        common::check_pixels(
+            doc.finish()?,
+            w,
+            h,
+            &[(red.0, red.1, [255, 0, 0]), (blue.0, blue.1, [0, 0, 255])],
+            2,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn page_settings_are_independent_of_artwork() -> Test {
+    let mut input = source();
+    let page = input.page_iter().next().unwrap();
+    input
+        .get_dictionary_mut(page)?
+        .set("Contents", Object::Reference((995, 0)));
+    input.get_dictionary_mut(page)?.set("Resources", false);
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let mut doc = Document::new(Vec::new())?;
+    for mut src in [
+        doc.pdf_source(&input, Limits::default())?,
+        #[cfg(feature = "flpdf")]
+        doc.open_pdf_source(Cursor::new(bytes), Limits::default())?,
+    ] {
+        let before = doc.stats().objects;
+        assert_eq!(src.page_settings(0)?.visible_size()?, [40., 80.]);
+        assert!(doc.import_page(&mut src, 0).is_err());
+        assert_eq!(doc.stats().objects, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_inherited_rotation_fails_before_copying_resources() -> Test {
     let mut input = source();
     let root = input.catalog()?.get(b"Pages")?.as_reference()?;
@@ -354,6 +474,7 @@ fn invalid_inherited_rotation_fails_before_copying_resources() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let mut src = doc.pdf_source(&input, Limits::default())?;
     let before = doc.stats().objects;
+    assert!(src.page_settings(0).is_err());
     assert!(doc.append_pdf_page(&mut src, 0).is_err());
     assert!(doc.import_page(&mut src, 0).is_err());
     assert_eq!(doc.stats().objects, before);
@@ -756,6 +877,9 @@ fn flpdf_skips_unselected_page_payload_and_rejects_repair() -> Test {
         Guarded(Cursor::new(bytes.clone()), start + 65536..start + 900000),
         Limits::default(),
     )?;
+    let before = doc.stats().objects;
+    assert_eq!(src.page_settings(1)?.visible_size()?, [20., 20.]);
+    assert_eq!(doc.stats().objects, before);
     doc.append_pdf_page(&mut src, 0)?;
     assert!(doc.finish()?.len() < 65536);
     let mut doc = Document::new(Vec::new())?;

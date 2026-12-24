@@ -90,7 +90,8 @@ impl DeferredForm {
     }
 }
 
-/// Physical page boundaries, in PDF points with y increasing upwards.
+/// Page boundaries in default user space with y increasing upwards.
+/// One unit equals one PDF point unless [Self::with_user_unit] changes it.
 /// Optional boxes are omitted when absent, preserving PDF inheritance.
 #[derive(Clone, Copy, Debug)]
 pub struct PageSettings {
@@ -100,6 +101,7 @@ pub struct PageSettings {
     trim: Option<Rect>,
     art: Option<Rect>,
     rotation: Option<i32>,
+    unit: f32,
     fit: bool,
 }
 impl PageSettings {
@@ -111,6 +113,7 @@ impl PageSettings {
             trim: None,
             art: None,
             rotation: None,
+            unit: 1.,
             fit: false,
         }
     }
@@ -155,6 +158,74 @@ impl PageSettings {
         self
     }
 
+    /// Physical page boundary in unrotated user coordinates.
+    pub fn media_box(&self) -> Rect {
+        self.media
+    }
+
+    /// Explicit crop boundary, before clipping to the media box.
+    pub fn crop_box(&self) -> Option<Rect> {
+        self.crop
+    }
+
+    /// Bleed boundary in unrotated user coordinates.
+    pub fn bleed_box(&self) -> Option<Rect> {
+        self.bleed
+    }
+
+    /// Trim boundary in unrotated user coordinates.
+    pub fn trim_box(&self) -> Option<Rect> {
+        self.trim
+    }
+
+    /// Artwork boundary in unrotated user coordinates.
+    pub fn art_box(&self) -> Option<Rect> {
+        self.art
+    }
+
+    /// Set the physical size of one user coordinate unit in points.
+    /// The default is 1. Other positive values require PDF 1.6 or later.
+    /// This scales the entire page, including its boxes and annotations.
+    #[must_use]
+    pub fn with_user_unit(mut self, points: f32) -> Self {
+        self.unit = points;
+        self
+    }
+
+    /// Points per user coordinate unit, before applying drawing transforms.
+    pub fn user_unit(&self) -> f32 {
+        self.unit
+    }
+
+    pub(crate) fn effective_crop(&self) -> Rect {
+        let m = self.media;
+        let c = self.crop.unwrap_or(m);
+        Rect::new(
+            c.x1.max(m.x1),
+            c.y1.max(m.y1),
+            c.x2.min(m.x2),
+            c.y2.min(m.y2),
+        )
+    }
+
+    /// Visible width and height in points after clipping the crop box to
+    /// the media box and applying UserUnit and rotation. Uses the initial
+    /// media box when automatic fitting is enabled.
+    pub fn visible_size(&self) -> Result<[f32; 2]> {
+        self.validate()?;
+        let r = self.effective_crop();
+        let w = (r.x2 - r.x1) * self.unit;
+        let h = (r.y2 - r.y1) * self.unit;
+        if w <= 0. || h <= 0. {
+            return Err(invalid("empty visible page area"));
+        }
+        Ok(if matches!(self.rotation(), 90 | 270) {
+            [h, w]
+        } else {
+            [w, h]
+        })
+    }
+
     /// Clockwise display and print rotation in degrees. The page boxes and
     /// drawing coordinate system stay unchanged. Only multiples of 90 are
     /// accepted by [`Document::start_page_with`]. Pass `None` to omit Rotate.
@@ -169,7 +240,17 @@ impl PageSettings {
         self.rotation.unwrap_or(0)
     }
 
+    pub(crate) fn validate_version(&self, version: (u8, u8)) -> Result<()> {
+        if self.unit != 1. && version < (1, 6) {
+            return Err(invalid("UserUnit requires PDF 1.6"));
+        }
+        self.validate()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        if !self.unit.is_finite() || self.unit <= 0. {
+            return Err(invalid("invalid PDF UserUnit"));
+        }
         if self.rotation() % 90 != 0 {
             return Err(invalid("invalid PDF rotation"));
         }
@@ -177,8 +258,8 @@ impl PageSettings {
             .into_iter()
             .flatten()
         {
-            let w = r.x2 - r.x1;
-            let h = r.y2 - r.y1;
+            let w = (r.x2 - r.x1) * self.unit;
+            let h = (r.y2 - r.y1) * self.unit;
             if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
                 return Err(invalid("invalid page box"));
             }
@@ -187,6 +268,9 @@ impl PageSettings {
     }
     pub(crate) fn write(self, page: &mut pdf_writer::writers::Page<'_>) {
         page.media_box(self.media);
+        if self.unit != 1. {
+            page.user_unit(self.unit);
+        }
         if let Some(angle) = self.rotation {
             page.rotate(angle);
         }

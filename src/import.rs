@@ -22,6 +22,13 @@ mod graph;
 #[cfg(feature = "flpdf")]
 mod reader;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Load {
+    Geometry,
+    Form,
+    Append,
+}
+
 enum Input<'a> {
     Parsed(&'a lopdf::Document),
     #[cfg(feature = "flpdf")]
@@ -59,7 +66,7 @@ impl Loaded<'_> {
 }
 
 impl Input<'_> {
-    fn load(&mut self, _id: ObjectId, _form: bool) -> Result<Loaded<'_>> {
+    fn load(&mut self, _id: ObjectId, _mode: Load) -> Result<Loaded<'_>> {
         use std::borrow::Cow;
         match self {
             Self::Parsed(doc) => Ok(Loaded {
@@ -69,7 +76,7 @@ impl Input<'_> {
             }),
             #[cfg(feature = "flpdf")]
             Self::File(pdf) => Ok(Loaded {
-                page: Cow::Owned(pdf.get_mut().page(_id, _form)?),
+                page: Cow::Owned(pdf.get_mut().page(_id, _mode)?),
                 reader: Some(pdf),
             }),
         }
@@ -121,10 +128,25 @@ impl Source<'_> {
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
+    /// Inspect a zero-based page without copying artwork or reserving output
+    /// objects. Inherited boxes and rotation are resolved. The returned crop
+    /// box is clipped to the media box. This does not validate the artwork.
+    /// Use [PageSettings::visible_size] to plan placement in points.
+    pub fn page_settings(&mut self, index: usize) -> Result<PageSettings> {
+        let id = self.index(index)?;
+        let input = self.input.load(id, Load::Geometry)?;
+        let page = input.page.get_dictionary(id).map_err(malformed)?;
+        let (settings, _) = page::attributes(&input.page, page)?;
+        Ok(settings)
+    }
+
     fn page_id(&self, doc: &Document<impl Write>, index: usize) -> Result<ObjectId> {
         if !Arc::ptr_eq(&doc.owner, &self.owner) {
             return Err(invalid("foreign PDF source"));
         }
+        self.index(index)
+    }
+    fn index(&self, index: usize) -> Result<ObjectId> {
         self.pages
             .get(index)
             .copied()
@@ -187,7 +209,7 @@ impl<W: Write> Document<W> {
         old: ObjectId,
         reserved: Option<Ref>,
     ) -> Result<ImportedPage> {
-        let input = source.input.load(old, true)?;
+        let input = source.input.load(old, Load::Form)?;
         let data = input.data(old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;

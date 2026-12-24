@@ -30,6 +30,8 @@ Yuba streams large color and alpha buffers separately, omits opaque soft masks a
 
 For static, non-interlaced PNGs without transparency, Yuba can embed the original compressed data for grayscale (1, 2, 4, 8 or 16 bits) and RGB (8 or 16 bits per component). It validates the decompressed length, checksums and scanlines first. For grayscale below 8 bits, the image budget counts one byte per pixel. With caching enabled, Yuba expands one row at a time to match equivalent 8-bit grayscale images.
 
+For the same grayscale and RGB formats with a transparent color (PNG `tRNS`), Yuba preserves the compressed color stream and counts the extra alpha channel against the decoded image budget. Yuba generates the opacity mask by row, comparing all sample bits before interpolation. Fully opaque images omit the mask.
+
 For static non-interlaced gray-alpha and RGBA PNGs with at least 64 KiB of decoded samples, Yuba validates the image by row and decodes it again for each required plane. The decoded size still counts against the image budget. Repeating the last row-processed PNG with identical settings can skip decompression.
 
 For static, non-interlaced palette PNGs without transparency or interpolation, Yuba embeds the original compressed indices and uses the RGB palette with the selected color profile. It checks the palette length and every pixel index. Row padding is ignored. The image budget counts three bytes per pixel. Yuba uses up to 24 KiB of scratch space to match equivalent RGB images. Other PNGs, GIFs and WebP images require decoded pixel buffers.

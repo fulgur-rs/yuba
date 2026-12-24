@@ -179,23 +179,145 @@ fn direct_png_uses_all_rows_with_large_compressed_input() -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn keyed_rgb() -> (Vec<u8>, Vec<u8>) {
+    let mut raw = vec![0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255];
+    raw.push(2);
+    raw.extend([0; 12]);
+    let compressed = zip(&raw);
+    let data = with_key(png(3, &compressed), &[0, 255, 0, 0, 0, 0]);
+    (data, compressed)
+}
+
+fn with_key(mut data: Vec<u8>, value: &[u8]) -> Vec<u8> {
+    let mut key = Vec::new();
+    chunk(&mut key, b"tRNS", value);
+    data.splice(33..33, key);
+    data
+}
+
 #[test]
-fn png_color_key_transparency_uses_a_soft_mask() -> Result<(), Box<dyn std::error::Error>> {
-    let mut data = Vec::new();
-    let mut enc = png::Encoder::new(&mut data, 2, 1);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_trns(vec![0, 255, 0, 0, 0, 0]);
-    enc.write_header()?
-        .write_image_data(&[255, 0, 0, 0, 0, 255])?;
+fn png_color_key_keeps_compression_and_pixel_identity() -> std::io::Result<()> {
+    let (data, compressed) = keyed_rgb();
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_image(&data, Default::default())?;
-    assert_eq!(
-        id,
-        doc.register_pixels(2, 1, PixelFormat::Rgba, &[255, 0, 0, 0, 0, 0, 255, 255])?
-    );
+    let mut limits = ImageLimits::default();
+    limits.max_alloc = Some(31);
+    assert!(doc.register_image(&data, limits).is_err());
+    let pixels = [255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255].repeat(2);
+    assert_eq!(id, doc.register_pixels(4, 2, PixelFormat::Rgba, &pixels)?);
     doc.start_page(10., 10.)?.finish()?;
     let out = doc.finish()?;
-    assert!(String::from_utf8_lossy(&out).contains("/SMask "));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("/SMask "));
+    assert_eq!(text.matches("/Subtype /Image").count(), 2);
+    assert!(out.windows(compressed.len()).any(|w| w == compressed));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn color_keys_compare_original_samples() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new_ascii(Vec::new(), (1, 7))?;
+    doc.set_image_cache_limit(Some(0));
+    let mut ids = Vec::new();
+    for image in [
+        with_key(packed_gray(2, &zip(&[0, 0x50, 0, 2, 0, 0])), &[0, 1]),
+        keyed_rgb().0,
+        with_key(png16(0, &[0, 0, 1, 0, 2]), &[0, 1]),
+    ] {
+        ids.push(doc.register_image(&image, Default::default())?);
+    }
+    let mut page = doc.start_page(100., 120.)?;
+    for (id, y) in ids.into_iter().zip([80., 40., 0.]) {
+        page.draw_image(id, PageBox::new(0., y, 100., y + 40.))?;
+    }
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(pdf.is_ascii());
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches("/Predictor 15")
+            .count(),
+        3
+    );
+    common::check_pixels(
+        pdf,
+        100,
+        120,
+        &[
+            (10, 20, [255; 3]),
+            (80, 20, [0; 3]),
+            (10, 60, [255; 3]),
+            (80, 60, [0, 0, 255]),
+            (10, 100, [255; 3]),
+            (80, 100, [0; 3]),
+        ],
+        1,
+    )
+}
+
+#[test]
+fn gray_key_matches_raw_samples_across_blocks() -> Result<(), Box<dyn std::error::Error>> {
+    for transparent in [false, true] {
+        let mut data = Vec::new();
+        let mut row = vec![127; 4097];
+        if transparent {
+            row[4096] = 128;
+        }
+        let mut encoder = png::Encoder::new(&mut data, 4097, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_trns(vec![0, 128]);
+        encoder.write_header()?.write_image_data(&row)?;
+        for cache in [None, Some(0)] {
+            let mut doc = Document::new(Vec::new())?;
+            doc.set_image_cache_limit(cache);
+            let id = doc.register_image(&data, Default::default())?;
+            if cache.is_none() {
+                let raw: Vec<_> = row
+                    .iter()
+                    .flat_map(|&v| [v, if v == 128 { 0 } else { 255 }])
+                    .collect();
+                assert_eq!(
+                    id,
+                    doc.register_pixels(4097, 1, PixelFormat::GrayAlpha, &raw)?
+                );
+            }
+            doc.start_page(100., 40.)?.finish()?;
+            let pdf = doc.finish()?;
+            let text = String::from_utf8_lossy(&pdf);
+            assert_eq!(text.contains("/SMask "), transparent);
+            assert!(text.contains("/Predictor 15"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interpolated_color_key_keeps_a_separate_mask_and_checks_corruption() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let (mut data, compressed) = keyed_rgb();
+    let options = yuba::ImageOptions {
+        interpolate: true,
+        ..Default::default()
+    };
+    let id = doc.register_image_with_options(&data, Default::default(), options)?;
+    let before = doc.stats().objects;
+    *data.last_mut().unwrap() ^= 1;
+    assert!(
+        doc.register_image_with_options(&data, Default::default(), options)
+            .is_err()
+    );
+    let bad = with_key(packed_gray(1, &zip(&[0, 0x38, 2, 0])), &[0, 2]);
+    assert!(doc.register_image(&bad, Default::default()).is_err());
+    assert_eq!(before, doc.stats().objects);
+    let mut page = doc.start_page(80., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 80., 40.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/SMask "));
+    assert_eq!(text.matches("/Interpolate true").count(), 2);
+    assert!(pdf.windows(compressed.len()).any(|w| w == compressed));
     Ok(())
 }
 
@@ -396,7 +518,9 @@ fn sixteen_bit_alpha_and_color_key_match_big_endian_samples() -> std::io::Result
     let pdf = doc.finish()?;
     let text = String::from_utf8_lossy(&pdf);
     assert_eq!(text.matches("/SMask ").count(), 3);
-    assert_eq!(text.matches("/BitsPerComponent 16").count(), 7);
+    // The forwarded 16-bit color stream also declares its predictor depth.
+    assert_eq!(text.matches("/Predictor 15").count(), 1);
+    assert_eq!(text.matches("/BitsPerComponent 16").count(), 8);
     Ok(())
 }
 
@@ -941,7 +1065,8 @@ fn indexed_transparency_and_interpolation_use_expanded_samples() -> std::io::Res
 #[cfg(feature = "verapdf")]
 #[test]
 #[ignore = "requires veraPDF"]
-fn indexed_icc_profile_is_the_base_space() -> Result<(), Box<dyn std::error::Error>> {
+fn archival_indexed_and_keyed_rgb_use_embedded_profiles() -> Result<(), Box<dyn std::error::Error>>
+{
     use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
     let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
     let mut doc = Document::new_checked(
@@ -957,10 +1082,14 @@ fn indexed_icc_profile_is_the_base_space() -> Result<(), Box<dyn std::error::Err
     let mut icc = Vec::new();
     chunk(&mut icc, b"iCCP", &profile);
     let mut data = indexed(2, &zip(&[0, 5, 0x40, 2, 0, 0]), PALETTE);
-    data.splice(33..33, icc);
+    data.splice(33..33, icc.iter().copied());
     let id = doc.register_image(&data, Default::default())?;
+    let (mut keyed, _) = keyed_rgb();
+    keyed.splice(33..33, icc);
+    let transparent = doc.register_image(&keyed, Default::default())?;
     let mut page = doc.start_page(100., 40.)?;
     page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.draw_image(transparent, PageBox::new(0., 0., 100., 40.))?;
     page.finish()?;
     let (pdf, issues) = doc.finish_checked(
         &yuba::Metadata {
@@ -972,7 +1101,10 @@ fn indexed_icc_profile_is_the_base_space() -> Result<(), Box<dyn std::error::Err
         |_| {},
     )?;
     assert!(issues.is_empty(), "{issues:?}");
-    assert!(String::from_utf8_lossy(&pdf).contains("/Indexed [/ICCBased"));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Indexed [/ICCBased"));
+    assert!(text.contains("/ImageMask true"));
+    assert!(!text.contains("/SMask "));
     Ok(())
 }
 

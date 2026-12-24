@@ -5,14 +5,17 @@ use super::*;
 use std::borrow::Cow;
 mod simple;
 
-/// Return the largest decoded stage so repeated references can reuse the
-/// bytes without bypassing a smaller remaining budget.
+pub(super) struct Decoded {
+    // Include intermediate stages when checking cached bytes against the budget.
+    pub peak: usize,
+    pub more: Option<Box<Decoder>>,
+}
 pub(super) fn append(
     pdf: &lopdf::Document,
     stream: &Stream,
     out: &mut Vec<u8>,
     remaining: usize,
-) -> Result<usize> {
+) -> Result<Decoded> {
     let mut peak = 0;
     let filters = resolve(pdf, stream.dict.get(b"Filter").map_err(malformed)?)?;
     let filters = match filters {
@@ -53,15 +56,30 @@ pub(super) fn append(
             b"ASCII85Decode" => simple::ascii85(&input, target, remaining)?,
             b"RunLengthDecode" => simple::run_length(&input, target, remaining)?,
             b"FlateDecode" | b"LZWDecode" => {
-                if name == b"FlateDecode" {
-                    inflate(&input, target, remaining)?;
+                let mut decoder = if name == b"FlateDecode" {
+                    Decoder::Flate(flate2::Decompress::new(true))
                 } else {
                     let early = params
                         .and_then(|d| d.get(b"EarlyChange").ok())
                         .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
                         .transpose()?
                         .unwrap_or(1);
-                    lzw(&input, target, remaining, early)?;
+                    use weezl::{BitOrder, decode::Decoder as Lzw};
+                    let decoder = match early {
+                        0 => Lzw::new(BitOrder::Msb, 8),
+                        1 => Lzw::with_tiff_size_switch(BitOrder::Msb, 8),
+                        _ => return Err(invalid("invalid LZW EarlyChange")),
+                    };
+                    Decoder::Lzw { decoder, offset: 0 }
+                };
+                // Chained filters need the preceding stage, and predictors need
+                // complete rows. Plain streams can pause at any byte offset.
+                let chunked = filters.len() == 1 && predictor(pdf, params)? == 1;
+                if !decoder.fill(&input, target, remaining, chunked)? {
+                    return Ok(Decoded {
+                        peak: target.len() - start,
+                        more: Some(Box::new(decoder)),
+                    });
                 }
                 // PNG row markers disappear during reconstruction.
                 peak = peak.max(target.len() - start);
@@ -73,7 +91,15 @@ pub(super) fn append(
         peak = peak.max(target.len() - start);
         input = Cow::Owned(intermediate);
     }
-    Ok(peak)
+    Ok(Decoded { peak, more: None })
+}
+
+fn predictor(pdf: &lopdf::Document, params: Option<&Dictionary>) -> Result<i64> {
+    params
+        .and_then(|d| d.get(b"Predictor").ok())
+        .map(|v| resolve(pdf, v)?.as_i64().map_err(malformed))
+        .transpose()
+        .map(|p| p.unwrap_or(1))
 }
 
 // Reconstruct each row over its own encoded bytes. No allocation depends
@@ -92,7 +118,7 @@ fn unfilter(
         let n = resolve(pdf, value)?.as_i64().map_err(malformed)?;
         usize::try_from(n).map_err(malformed)
     };
-    let predictor = number(b"Predictor", 1)?;
+    let predictor = predictor(pdf, Some(params))?;
     if predictor == 1 {
         return Ok(());
     }
@@ -227,47 +253,76 @@ fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
     }
 }
 
-fn inflate(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
-    use flate2::{Decompress, FlushDecompress, Status};
-    let mut decoder = Decompress::new(true);
-    let mut buf = [0; 16384];
-    loop {
-        let start = decoder.total_in() as usize;
-        let before = decoder.total_out();
-        let capacity = buf.len().min(remaining.saturating_add(1));
-        let status = decoder
-            .decompress(&input[start..], &mut buf[..capacity], FlushDecompress::None)
-            .map_err(malformed)?;
-        let count = (decoder.total_out() - before) as usize;
-        emit(out, &mut remaining, &buf[..count])?;
-        if status == Status::StreamEnd {
-            return Ok(());
-        }
-        if count == 0 && decoder.total_in() as usize == start {
-            return Err(invalid("incomplete Flate content"));
-        }
-    }
+// Keep offsets into the compressed payload rather than borrowing a file
+// reader's temporary stream across calls to Segments::read.
+pub(super) enum Decoder {
+    Flate(flate2::Decompress),
+    Lzw {
+        decoder: weezl::decode::Decoder,
+        offset: usize,
+    },
 }
 
-fn lzw(mut input: &[u8], out: &mut Vec<u8>, mut remaining: usize, early: i64) -> Result<()> {
-    use weezl::{BitOrder, LzwStatus, decode::Decoder};
-    let mut decoder = match early {
-        0 => Decoder::new(BitOrder::Msb, 8),
-        1 => Decoder::with_tiff_size_switch(BitOrder::Msb, 8),
-        _ => return Err(invalid("invalid LZW EarlyChange")),
-    };
-    let mut buf = [0; 16384];
-    loop {
-        let capacity = buf.len().min(remaining.saturating_add(1));
-        let result = decoder.decode_bytes(input, &mut buf[..capacity]);
-        let status = result.status.map_err(malformed)?;
-        input = &input[result.consumed_in..];
-        emit(out, &mut remaining, &buf[..result.consumed_out])?;
-        match status {
-            LzwStatus::Done => return Ok(()),
-            LzwStatus::NoProgress => return Err(invalid("incomplete LZW content")),
-            LzwStatus::Ok => (),
+impl Decoder {
+    fn step(&mut self, input: &[u8], buf: &mut [u8]) -> Result<(usize, bool)> {
+        match self {
+            Self::Flate(decoder) => {
+                use flate2::{FlushDecompress, Status};
+                let start = decoder.total_in() as usize;
+                let before = decoder.total_out();
+                let status = decoder
+                    .decompress(&input[start..], buf, FlushDecompress::None)
+                    .map_err(malformed)?;
+                let count = (decoder.total_out() - before) as usize;
+                if count == 0 && decoder.total_in() as usize == start && status != Status::StreamEnd
+                {
+                    return Err(invalid("incomplete Flate content"));
+                }
+                Ok((count, status == Status::StreamEnd))
+            }
+            Self::Lzw { decoder, offset } => {
+                use weezl::LzwStatus;
+                let result = decoder.decode_bytes(&input[*offset..], buf);
+                *offset += result.consumed_in;
+                match result.status.map_err(malformed)? {
+                    LzwStatus::Done => Ok((result.consumed_out, true)),
+                    LzwStatus::NoProgress => Err(invalid("incomplete LZW content")),
+                    LzwStatus::Ok => Ok((result.consumed_out, false)),
+                }
+            }
         }
+    }
+
+    /// Return true only after reading the end marker. At the exact byte
+    /// budget allow one probe byte so overflow cannot look like EOF.
+    pub(super) fn fill(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        mut remaining: usize,
+        chunked: bool,
+    ) -> Result<bool> {
+        let mut batch = if chunked {
+            crate::writer::BATCH_BYTES
+        } else {
+            usize::MAX
+        };
+        let mut buf = [0; 16384];
+        while batch != 0 {
+            let capacity = buf.len().min(batch).min(remaining.saturating_add(1));
+            let (n, done) = self.step(input, &mut buf[..capacity])?;
+            // LZW can return short blocks. Do not let geometric Vec growth
+            // double the scratch allocation for the last few bytes.
+            if chunked && !done {
+                out.reserve_exact(batch.min(remaining));
+            }
+            emit(out, &mut remaining, &buf[..n])?;
+            if done {
+                return Ok(true);
+            }
+            batch -= n;
+        }
+        Ok(false)
     }
 }
 
@@ -287,7 +342,7 @@ mod tests {
         let plain = b"q 0 0 10 10 re f Q";
         let mut out = vec![42];
         assert_eq!(
-            append(&pdf, &stream, &mut out, plain.len()).unwrap(),
+            append(&pdf, &stream, &mut out, plain.len()).unwrap().peak,
             plain.len()
         );
         assert_eq!(out[0], 42);
@@ -312,7 +367,10 @@ mod tests {
             encoded,
         );
         let mut out = Vec::new();
-        assert_eq!(append(&pdf, &stream, &mut out, BR.len()).unwrap(), BR.len());
+        assert_eq!(
+            append(&pdf, &stream, &mut out, BR.len()).unwrap().peak,
+            BR.len()
+        );
         assert_eq!(out, b"q 0 0 10 10 re f Q");
         assert!(append(&pdf, &stream, &mut Vec::new(), BR.len() - 1).is_err());
     }
@@ -326,7 +384,7 @@ mod tests {
             b"\x0f\x02\x80\x02q Q\x80\x03".to_vec(),
         );
         let mut out = Vec::new();
-        assert_eq!(append(&pdf, &stream, &mut out, 5).unwrap(), 5);
+        assert_eq!(append(&pdf, &stream, &mut out, 5).unwrap().peak, 5);
         assert_eq!(out, b"q Q");
         assert!(append(&pdf, &stream, &mut Vec::new(), 4).is_err());
     }
@@ -350,7 +408,7 @@ mod tests {
             let mut target = vec![42];
             let result = append(&pdf, &stream, &mut target, rows.len());
             if method == 4 {
-                assert_eq!(result.unwrap(), rows.len());
+                assert_eq!(result.unwrap().peak, rows.len());
                 assert_eq!(target, [42, 255, 20, 30, 1, 25, 36, 0, 22, 33, 1, 27, 39]);
                 assert!(append(&pdf, &stream, &mut Vec::new(), rows.len() - 1).is_err());
             } else {

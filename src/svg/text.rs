@@ -14,7 +14,6 @@ struct Font {
     default: Option<FontId>,
     upem: f32,
     color: bool,
-    bitmap: bool,
 }
 fn coordinates(
     axes: &[ttf_parser::VariationAxis],
@@ -93,10 +92,6 @@ impl Fonts {
             .map_err(|_| invalid("invalid SVG font"))?;
         let tables = face.tables();
         let upem = f32::from(face.units_per_em());
-        let bitmap = tables.cbdt.is_some()
-            && tables.glyf.is_none()
-            && tables.cff.is_none()
-            && tables.cff2.is_none();
         let color = tables.colr.is_some()
             || tables.svg.is_some()
             || tables.sbix.is_some()
@@ -108,7 +103,6 @@ impl Fonts {
             default: None,
             upem,
             color,
-            bitmap,
         };
         Ok(slot.insert(font))
     }
@@ -193,9 +187,6 @@ impl Fonts {
                 .chunk_by(|a, b| a.font == b.font && a.font_size() == b.font_size())
             {
                 let font = self.resolve(db, face[0].font)?;
-                if font.bitmap {
-                    continue;
-                }
                 let size = face[0].font_size();
                 let id = font.instance(page, span, size)?;
                 let scale = font.upem / size;

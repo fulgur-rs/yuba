@@ -3,11 +3,43 @@
 use super::*;
 use ttf_parser::RasterImageFormat;
 
-pub(super) fn supported(face: &Face<'_>) -> bool {
+pub(super) fn has_strikes(face: &Face<'_>) -> bool {
+    use read_fonts::{FontRead, tables::eblc::Eblc};
+    // Keep batched text for CJK fonts with only monochrome hinting strikes.
     face.tables().cbdt.is_some()
-        && face.tables().glyf.is_none()
-        && face.tables().cff.is_none()
-        && face.tables().cff2.is_none()
+        || (face.tables().ebdt.is_some()
+            && face
+                .raw_face()
+                .table(Tag::from_bytes(b"EBLC"))
+                .and_then(|bytes| {
+                    let table = Eblc::read(bytes.into()).ok()?;
+                    // Bound the 48-byte BitmapSize records before computing the
+                    // array end on 32-bit targets.
+                    (table.num_sizes() as usize <= bytes.get(8..)?.len() / 48).then_some(table)
+                })
+                .is_some_and(|table| table.bitmap_sizes().iter().any(|s| s.bit_depth() == 32)))
+}
+
+// EBDT may contain monochrome hints for ordinary outline fonts. Only use
+// its PNG images, and prefer dedicated color strikes when both exist.
+pub(super) fn color_strike<'a>(
+    face: &Face<'a>,
+    glyph: GlyphId,
+) -> Option<ttf_parser::RasterGlyphImage<'a>> {
+    let tables = face.tables();
+    tables
+        .cbdt
+        .and_then(|table| table.get(glyph, u16::MAX))
+        .or_else(|| {
+            tables
+                .ebdt?
+                .get(glyph, u16::MAX)
+                .filter(|image| image.format == RasterImageFormat::PNG)
+        })
+}
+
+pub(super) fn has_outlines(face: &Face<'_>) -> bool {
+    face.tables().glyf.is_some() || face.tables().cff.is_some() || face.tables().cff2.is_some()
 }
 
 pub(super) struct Bank {
@@ -62,14 +94,14 @@ fn straight_rgba(bgra: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl<W: Write> Document<W> {
-    /// Configure decoder limits for subsequent bitmap glyphs (CBDT and sbix).
+    /// Configure decoder limits for subsequent bitmap glyphs (CBDT, EBDT and sbix).
     /// Cached glyphs are not decoded again. Image dimensions are strict,
     /// while decoder allocation limits are best effort.
     pub fn set_glyph_image_limits(&mut self, limits: crate::ImageLimits) {
         self.glyph_image_limits = limits;
     }
 
-    pub(super) fn cbdt_image(
+    pub(super) fn bitmap_strike_image(
         &mut self,
         raster: ttf_parser::RasterGlyphImage<'_>,
         units: f32,
@@ -170,9 +202,9 @@ impl<W: Write> Document<W> {
             .sbix
             .and_then(|table| table.best_strike(u16::MAX))
             .and_then(|strike| strike.get(glyph))
-            .or_else(|| tables.cbdt?.get(glyph, u16::MAX));
+            .or_else(|| color_strike(&face, glyph));
         let image = if let Some(raster) = raster {
-            let (key, [x, y, w, h]) = self.cbdt_image(raster, 1000.)?;
+            let (key, [x, y, w, h]) = self.bitmap_strike_image(raster, 1000.)?;
             bounds = [x, y, x + w, y + h];
             content
                 .transform([w, 0., 0., h, x, y])

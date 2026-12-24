@@ -33,7 +33,7 @@ impl Glyphs {
             .table(Tag::from_bytes(b"COLR"))
             .is_some_and(|v| matches!(v, [0, 0 | 1, ..]));
         let sbix = face.tables().sbix.is_some();
-        let mixed = face.tables().cbdt.is_some() && !bitmap::supported(face);
+        let mixed = bitmap::has_outlines(face) && bitmap::has_strikes(face);
         let svg = cfg!(feature = "svg") && face.tables().svg.is_some();
         if !colr && !sbix && !mixed && !svg && palette == 0 {
             return Ok(None);
@@ -160,14 +160,11 @@ impl<W: Write> Page<'_, W> {
         // Mixed outline fonts retain normal subset text for all glyphs.
         // Use the same image validation and metrics as bitmap-only banks.
         if group.is_none()
-            && let Some(raster) = face
-                .tables()
-                .cbdt
-                .and_then(|table| table.get(GlyphId(gid), u16::MAX))
+            && let Some(raster) = bitmap::color_strike(&face, GlyphId(gid))
         {
             let (key, [x, y, w, h]) = self
                 .doc
-                .cbdt_image(raster, f32::from(face.units_per_em()))?;
+                .bitmap_strike_image(raster, f32::from(face.units_per_em()))?;
             let bounds = Rect::new(x, y, x + w, y + h);
             self.begin_group(bounds)?;
             self.draw_image(key, bounds)?;

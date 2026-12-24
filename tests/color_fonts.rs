@@ -10,7 +10,7 @@ type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[path = "common/test_font.rs"]
 mod test_font;
-use test_font::{cbdt_fixture, fixture, words};
+use test_font::{Strike, cbdt_fixture, fixture, words};
 
 // Minimal outline font. The base glyph is a solid square. Its color
 // replacement consists of two separate bars and a foreground stripe.
@@ -936,12 +936,95 @@ fn invisible_bitmap_program_streams_before_the_font_dictionary() -> Test {
 
 fn bgra_font(scalable: bool) -> Arc<Vec<u8>> {
     // Half opaque orange (255, 128, 0), stored as premultiplied BGRA.
-    test_font::bitmap_fixture(1, scalable, 1, &[0, 64, 128, 128].repeat(16), false)
+    test_font::bitmap_fixture(1, scalable, 1, &[0, 64, 128, 128].repeat(16), Strike::Color)
+}
+
+#[test]
+fn ebdt_png_shared_across_pages() -> Test {
+    for scalable in [true, false] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(
+            test_font::png_strike(1, scalable, Strike::Embedded)?,
+            0,
+            &[],
+        )?;
+        for _ in 0..2 {
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_glyphs(id, 100., &[GLYPH])?;
+            page.finish()?;
+        }
+        assert_eq!(doc.stats().images, 1);
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ebdt_png_obeys_image_limits() -> Test {
+    for scalable in [true, false] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(3);
+        doc.set_glyph_image_limits(limits);
+        let id = doc.register_font(
+            test_font::png_strike(1, scalable, Strike::Embedded)?,
+            0,
+            &[],
+        )?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert_eq!(
+            page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        drop(page);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn ebdt_mono_preserves_outlines() -> Test {
+    let font = test_font::bitmap_fixture(1, true, 1, &[0xf0; 4], Strike::Embedded);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(font, 0, &[])?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH, Glyph { x: 100., ..GLYPH }])?;
+    page.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    let bytes = doc.finish()?;
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(" Tm").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn ebdt_png_renders_and_extracts() -> Test {
+    for scalable in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(
+            test_font::png_strike(1, scalable, Strike::Embedded)?,
+            0,
+            &[],
+        )?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(id, 100., &[GLYPH])?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        check_extraction(&bytes, "山")?;
+        common::check_pixels(
+            bytes,
+            100,
+            100,
+            &[(10, 70, [255; 3]), (30, 70, [255, 0, 0])],
+            0,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
 fn cbdt_takes_priority_over_monochrome_strikes() -> Test {
-    let font = test_font::png_strike(1, false, true)?;
+    let font = test_font::png_strike(1, false, Strike::ColorWithMono)?;
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(font, 0, &[])?;
     let mut p = doc.start_page(100., 100.)?;
@@ -981,7 +1064,7 @@ fn cbdt_bgra_checks_premultiplication_and_image_limits() -> Test {
         limits.max_image_width = Some(width);
         limits.max_alloc = Some(bytes);
         doc.set_glyph_image_limits(limits);
-        let font = test_font::bitmap_fixture(1, false, 1, &pixel.repeat(16), false);
+        let font = test_font::bitmap_fixture(1, false, 1, &pixel.repeat(16), Strike::Color);
         let id = doc.register_font(font, 0, &[])?;
         let mut p = doc.start_page(100., 100.)?;
         assert_eq!(

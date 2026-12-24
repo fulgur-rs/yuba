@@ -76,13 +76,20 @@ pub fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
 }
 
 pub fn cbdt_fixture(gid: u16, scalable: bool) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
-    png_strike(gid, scalable, false)
+    png_strike(gid, scalable, Strike::Color)
+}
+
+#[allow(dead_code)]
+pub enum Strike {
+    Color,
+    ColorWithMono,
+    Embedded,
 }
 
 pub fn png_strike(
     gid: u16,
     scalable: bool,
-    mono: bool,
+    kind: Strike,
 ) -> Result<Arc<Vec<u8>>, Box<dyn std::error::Error>> {
     use image::ImageEncoder;
     let mut png = Vec::new();
@@ -94,7 +101,7 @@ pub fn png_strike(
     )?;
     let mut data = (png.len() as u32).to_be_bytes().to_vec();
     data.extend(png);
-    Ok(bitmap_fixture(gid, scalable, 17, &data, mono))
+    Ok(bitmap_fixture(gid, scalable, 17, &data, kind))
 }
 
 pub fn bitmap_fixture(
@@ -102,7 +109,7 @@ pub fn bitmap_fixture(
     scalable: bool,
     format: u16,
     pixels: &[u8],
-    mono: bool,
+    kind: Strike,
 ) -> Arc<Vec<u8>> {
     // One small-metrics strike at (2,1) in a 10 ppem cell.
     let strike = |version, depth: u16, format, pixels: &[u8]| {
@@ -131,9 +138,15 @@ pub fn bitmap_fixture(
         ]));
         (data, index)
     };
-    let (cbdt, cblc) = strike(3, 32, format, pixels);
-    let mut tables = vec![(b"CBDT", cbdt), (b"CBLC", cblc)];
-    if mono {
+    let mut tables = Vec::new();
+    if matches!(kind, Strike::Embedded) {
+        let (data, index) = strike(2, if format == 1 { 1 } else { 32 }, format, pixels);
+        tables.extend([(b"EBDT", data), (b"EBLC", index)]);
+    } else {
+        let (data, index) = strike(3, 32, format, pixels);
+        tables.extend([(b"CBDT", data), (b"CBLC", index)]);
+    }
+    if matches!(kind, Strike::ColorWithMono) {
         let (ebdt, eblc) = strike(2, 1, 1, &[0xf0; 4]);
         tables.extend([(b"EBDT", ebdt), (b"EBLC", eblc)]);
     }

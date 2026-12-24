@@ -41,7 +41,7 @@ impl<W: Write> Page<'_, W> {
     /// operators, font resources or Unicode mappings are added. Useful for a
     /// second clipped view of the same line on another page. Glyphs without
     /// an outline (including spaces) leave no mark in scalable fonts.
-    /// For bitmap-only CBDT fonts this paints the image directly.
+    /// For bitmap-only CBDT or EBDT fonts this paints the image directly.
     pub fn draw_glyph_outlines<'t>(
         &mut self,
         id: FontId,

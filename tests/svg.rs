@@ -89,6 +89,94 @@ fn pattern_dashes_and_alpha_gradient() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
+fn svg_operand_placement_errors_allow_retry() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#,
+        &Default::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(50., 50.)?;
+    let options = Options::default();
+    let svg = page.register_svg(&tree, &options)?;
+    let half = 1_073_741_824.;
+    let invalid = PageBox::new(0., -half, 1., half);
+    assert!(page.draw_svg(&tree, invalid, &options).is_err());
+    assert!(page.draw_registered_svg(&svg, invalid).is_err());
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    let valid = PageBox::new(0., 0., 10., 10.);
+    page.draw_registered_svg(&svg, valid)?;
+    page.draw_svg(&tree, valid, &options)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn svg_operand_viewport_is_checked_before_clipping() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2147483648" height="10"><rect width="4" height="2"/></svg>"#,
+        &Default::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(50., 50.)?;
+    let valid = PageBox::new(0., 0., 10., 10.);
+    assert!(page.draw_svg(&tree, valid, &Options::default()).is_err());
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn svg_operand_group_scale_fails_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    for opacity in ["1", "0.5"] {
+        let tree = usvg::Tree::from_str(
+            &format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><g transform="scale(-2147483648,1)" opacity="{opacity}"><rect x="-0.00000001" width="0.00000001" height="10"/></g></svg>"#
+            ),
+            &Default::default(),
+        )?;
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(50., 50.)?;
+        let err = page
+            .draw_svg(&tree, PageBox::new(0., 0., 10., 10.), &Options::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(page);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn svg_operand_filter_flip_precedes_rasterization() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="-256" width="20" height="512">
+          <feOffset dx="1"/>
+        </filter>
+        <g filter="url(#f)" transform="translate(0,-1073741824)">
+          <rect width="20" y="-256" height="512"/>
+        </g></svg>"#,
+        &Default::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(50., 50.)?;
+    let options = Options {
+        filter_scale: Some(1.),
+        ..Default::default()
+    };
+    let error = page
+        .draw_svg(&tree, PageBox::new(0., 0., 50., 50.), &options)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "invalid SVG filter translation");
+    drop(page);
+    assert_eq!(doc.stats().images, 0);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
 fn configurable_node_budget() {
     let tree=usvg::Tree::from_str(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M0 0H90V90Z"/></svg>"#,&usvg::Options::default()).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();

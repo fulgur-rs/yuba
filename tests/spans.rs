@@ -103,8 +103,11 @@ fn outer_replacement_survives_cluster_and_stream_boundaries() -> io::Result<()> 
         y: 50.,
         text,
     };
-    for deferred in [false, true] {
+    for (deferred, disabled) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut doc = Document::new(Vec::new())?;
+        if disabled {
+            doc.disable_tagging()?;
+        }
         let font = doc.register_font(data.clone(), 0, &[])?;
         let root = doc.tag(None, Tag::new(Role::Document))?;
         let p = doc.tag(Some(&root), Tag::new(Role::P))?;
@@ -138,7 +141,7 @@ fn outer_replacement_survives_cluster_and_stream_boundaries() -> io::Result<()> 
         let pdf = doc.finish()?;
         assert_eq!(
             String::from_utf8_lossy(&pdf).matches("/ActualText").count(),
-            2
+            if disabled { 3 } else { 2 }
         );
         let mut child = Command::new("pdftotext")
             .args(["-raw", "-", "-"])
@@ -153,7 +156,11 @@ fn outer_replacement_survives_cluster_and_stream_boundaries() -> io::Result<()> 
                 .unwrap()
                 .split_whitespace()
                 .collect::<String>(),
-            "東京都内"
+            if disabled {
+                "東京nested内"
+            } else {
+                "東京都内"
+            }
         );
     }
     Ok(())

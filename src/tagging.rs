@@ -23,11 +23,18 @@ use std::{
     sync::Arc,
 };
 
-/// Document-local handle. Clones become unusable when the element is closed.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Policy {
+    Optional,
+    Required,
+    Disabled,
+}
+
+/// Document-local handle. With tagging enabled, closing the element invalidates its clones.
 #[derive(Clone, Debug)]
 pub struct TagId {
     owner: Arc<()>,
-    id: Ref,
+    id: Option<Ref>,
 }
 
 /// A serialized layout dictionary. It can be reused in this document even
@@ -35,7 +42,7 @@ pub struct TagId {
 #[derive(Debug, Clone)]
 pub struct TagLayoutId {
     owner: Arc<()>,
-    id: Ref,
+    id: Option<Ref>,
 }
 
 /// Reserved structure element for annotations emitted before their logical
@@ -43,7 +50,7 @@ pub struct TagLayoutId {
 #[must_use = "unresolved annotation tags prevent document completion"]
 pub struct AnnotationTag {
     owner: Arc<()>,
-    id: Ref,
+    id: Option<Ref>,
     // Most links have just one annotation. Keep it inline until the tag opens.
     first: Option<(Ref, Ref)>,
     more: Vec<(Ref, Ref)>,
@@ -76,7 +83,7 @@ impl<'a> From<&'a mut AnnotationTag> for AnnotationParent<'a> {
 #[must_use = "deferred content must be attached to a structure element"]
 pub struct ContentId {
     owner: Arc<()>,
-    source: Ref,
+    source: Option<Ref>,
     mcid: i32,
 }
 
@@ -623,6 +630,10 @@ pub(crate) struct Structure {
     next: i32,
 }
 impl Structure {
+    fn role_of(&self, tag: &TagId) -> Option<Role> {
+        self.open.get(&tag.id?).map(|element| element.tag.role)
+    }
+
     pub(crate) fn invalid_open_form(&self) -> Option<Site> {
         self.open.iter().find_map(|(&id, node)| {
             node.invalid_form().then_some(Site {
@@ -720,16 +731,36 @@ impl Structure {
 }
 
 impl<W: Write> Document<W> {
-    fn check_tag(&self, id: &TagId) -> Result<()> {
-        if !Arc::ptr_eq(&self.owner, &id.owner)
-            || !self
-                .tags
-                .as_ref()
-                .is_some_and(|s| s.open.contains_key(&id.id))
+    /// Omit structural markup while using the same drawing code.
+    ///
+    /// Call before the first page or structure element. This choice is permanent.
+    /// Checked profiles requiring structure reject it. Tags, layout attributes,
+    /// spans and artifacts then produce no PDF objects or operators. The handles
+    /// still belong to this document and sequences must still be balanced.
+    /// Tag properties and reading order are ignored, including span replacements.
+    /// Annotations, widgets and glyph-level text extraction remain active.
+    pub fn disable_tagging(&mut self) -> Result<()> {
+        if self.tagging == Policy::Required {
+            return Err(invalid("conformance profile requires tagging"));
+        }
+        if self.tags.is_some() || self.open || self.pages != 0 {
+            return Err(invalid(
+                "disable tagging before starting pages or structure",
+            ));
+        }
+        self.tagging = Policy::Disabled;
+        Ok(())
+    }
+
+    fn check_tag(&self, tag: &TagId) -> Result<Option<Ref>> {
+        if !Arc::ptr_eq(&self.owner, &tag.owner)
+            || tag
+                .id
+                .is_some_and(|id| !self.tags.as_ref().is_some_and(|s| s.open.contains_key(&id)))
         {
             return Err(invalid("foreign or closed structure element"));
         }
-        Ok(())
+        Ok(tag.id)
     }
     /// Create the single Document root with no parent, then add its descendants.
     /// Child elements and marked sequences are appended in call order. Create
@@ -742,19 +773,22 @@ impl<W: Write> Document<W> {
         &mut self,
         tag: &TagId,
         get: impl FnOnce(&mut Writer<W>) -> Result<Ref>,
-    ) -> Result<Ref> {
+    ) -> Result<Option<Ref>> {
+        let Some(id) = tag.id else {
+            return self.check_tag(tag);
+        };
         let element = self
             .tags
             .as_mut()
             .filter(|_| Arc::ptr_eq(&self.owner, &tag.owner))
-            .and_then(|tree| tree.open.get_mut(&tag.id))
+            .and_then(|tree| tree.open.get_mut(&id))
             .ok_or_else(|| invalid("foreign or closed structure element"))?;
         if element.layout.is_some() {
             return Err(invalid("element already has layout attributes"));
         }
         let id = get(&mut self.writer)?;
         element.layout = Some(id);
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Describe the layout of an open element once. The dictionary is
@@ -782,19 +816,25 @@ impl<W: Write> Document<W> {
         if !Arc::ptr_eq(&self.owner, &layout.owner) {
             return Err(invalid("foreign tag layout"));
         }
-        self.assign_layout(tag, |_| Ok(layout.id))?;
+        self.assign_layout(tag, |_| {
+            layout.id.ok_or_else(|| invalid("missing tag layout"))
+        })?;
         Ok(())
     }
 
     /// Reserve a non-root element after creating the Document root.
     /// Use [Self::add_reserved_annotation] to emit annotations immediately.
     pub fn reserve_annotation_tag(&mut self) -> Result<AnnotationTag> {
-        if self.tags.is_none() {
+        let id = if self.tagging == Policy::Disabled {
+            None
+        } else if self.tags.is_none() {
             return Err(invalid("missing Document root"));
-        }
+        } else {
+            Some(self.writer.reserve()?)
+        };
         Ok(AnnotationTag {
             owner: self.owner.clone(),
-            id: self.writer.reserve()?,
+            id,
             first: None,
             more: Vec::new(),
             visible_link: None,
@@ -813,7 +853,7 @@ impl<W: Write> Document<W> {
         if !Arc::ptr_eq(&self.owner, &reserved.owner) {
             return Err(invalid("foreign annotation tag"));
         }
-        if tag.table_headers.is_some() {
+        if self.tagging != Policy::Disabled && tag.table_headers.is_some() {
             return Err(invalid("annotation tag cannot reserve table headers"));
         }
         self.create_tag(Some(parent), tag, Some(reserved))
@@ -825,6 +865,15 @@ impl<W: Write> Document<W> {
         mut tag: Tag,
         reserved: Option<AnnotationTag>,
     ) -> Result<TagId> {
+        if self.tagging == Policy::Disabled {
+            if let Some(parent) = parent {
+                self.check_tag(parent)?;
+            }
+            return Ok(TagId {
+                owner: self.owner.clone(),
+                id: None,
+            });
+        }
         tag.validate(self.version())?;
         if let Some(key) = &tag.identifier
             && self
@@ -849,11 +898,13 @@ impl<W: Write> Document<W> {
             }
         }
         let (id, parent, logical_role, table) = if let Some(parent) = parent {
-            self.check_tag(parent)?;
+            let parent = self
+                .check_tag(parent)?
+                .ok_or_else(|| invalid("missing tag parent"))?;
             let tree = self.tags.as_mut().unwrap();
-            let element = tree.open.get_mut(&parent.id).unwrap();
+            let element = tree.open.get_mut(&parent).unwrap();
             let id = if let Some(slot) = &reserved {
-                slot.id
+                slot.id.ok_or_else(|| invalid("missing annotation tag"))?
             } else if let Some(links) = &tag.table_headers {
                 let table = element
                     .table
@@ -878,7 +929,7 @@ impl<W: Write> Document<W> {
             element
                 .children
                 .push(Child::Element(id), &mut tree.child_bytes);
-            (id, parent.id, logical_role, table)
+            (id, parent, logical_role, table)
         } else {
             if tag.role != Role::Document || self.tags.is_some() {
                 return Err(invalid("expected one Document root"));
@@ -975,22 +1026,27 @@ impl<W: Write> Document<W> {
         );
         Ok(TagId {
             owner: self.owner.clone(),
-            id,
+            id: Some(id),
         })
     }
     /// Insert previously emitted content at this position in the logical
     /// element. Once all assignments on a page are known, its reverse index
     /// is emitted immediately, even if earlier pages are still unresolved.
     pub fn attach_tag(&mut self, tag: &TagId, content: &ContentId) -> Result<()> {
-        self.check_tag(tag)?;
         if !Arc::ptr_eq(&self.owner, &content.owner) {
             return Err(invalid("foreign marked content"));
         }
+        let Some(id) = self.check_tag(tag)? else {
+            return Ok(());
+        };
+        let source = content
+            .source
+            .ok_or_else(|| invalid("missing marked content"))?;
         let tree = self.tags.as_mut().unwrap();
         let mcid = content.mcid;
-        let (page, stream) = match tree.form_pages.get(&content.source) {
-            Some(&page) => (page, Some(content.source)),
-            None => (content.source, None),
+        let (page, stream) = match tree.form_pages.get(&source) {
+            Some(&page) => (page, Some(source)),
+            None => (source, None),
         };
         let pending = tree
             .pending
@@ -998,10 +1054,10 @@ impl<W: Write> Document<W> {
             .ok_or_else(|| invalid("no pending marks for page"))?;
         let parents = &mut pending.parents;
         let before = parents.bytes();
-        parents.assign(mcid as usize, tag.id)?;
+        parents.assign(mcid as usize, id)?;
         tree.parent_bytes += parents.bytes() - before;
         tree.open
-            .get_mut(&tag.id)
+            .get_mut(&id)
             .unwrap()
             .children
             .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
@@ -1032,27 +1088,24 @@ impl<W: Write> Document<W> {
     /// Emit this element now and release its metadata. Existing children may
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
-        self.check_tag(tag)?;
+        let Some(id) = self.check_tag(tag)? else {
+            return Ok(());
+        };
         let tree = self.tags.as_mut().unwrap();
-        let element = tree.open.remove(&tag.id).unwrap();
+        let element = tree.open.remove(&id).unwrap();
         tree.child_bytes -= element.children.bytes();
         if let Some(checks) = &mut self.ua_checks {
-            checks.headings.close(tag.id);
-            checks.siblings.close(tag.id);
-            checks.tables.close(tag.id);
+            checks.headings.close(id);
+            checks.siblings.close(id);
+            checks.tables.close(id);
             if element.invalid_form() {
                 checks.form_child.get_or_insert(Site {
-                    id: tag.id,
+                    id,
                     source: element.source,
                 });
             }
         }
-        element.write(
-            &mut self.writer,
-            tag.id,
-            self.compact_tag_refs,
-            tree.namespace,
-        )
+        element.write(&mut self.writer, id, self.compact_tag_refs, tree.namespace)
     }
 }
 
@@ -1270,15 +1323,18 @@ impl<W: Write> Page<'_, W> {
 
     fn begin_attached(&mut self, tag: &TagId, span: Option<Span<'_>>) -> Result<()> {
         self.check_sequence()?;
-        self.doc.check_tag(tag)?;
+        let Some(id) = self.doc.check_tag(tag)? else {
+            self.drawing.marks.active = true;
+            return Ok(());
+        };
         let properties = span.unwrap_or_default();
         let (page, stream, mcid) = self.mark_location(properties)?;
         let marks = &mut self.drawing.marks;
         let tree = self.doc.tags.as_mut().unwrap();
-        let node = tree.open.get_mut(&tag.id).unwrap();
+        let node = tree.open.get_mut(&id).unwrap();
         node.children
             .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
-        marks.parents.push(tag.id);
+        marks.parents.push(id);
         let mut buffer = [0; 6];
         // /Artifact in a content stream is reserved for decorations outside
         // the parent tree. A structure element named Artifact still has MCIDs.
@@ -1302,6 +1358,14 @@ impl<W: Write> Page<'_, W> {
     /// The document retains only the parent reference slot after page delivery.
     pub fn begin_deferred_span(&mut self, span: Span<'_>) -> Result<ContentId> {
         self.check_sequence()?;
+        if self.doc.tagging == Policy::Disabled {
+            self.drawing.marks.active = true;
+            return Ok(ContentId {
+                owner: self.doc.owner.clone(),
+                source: None,
+                mcid: 0,
+            });
+        }
         if self.doc.tags.is_none() {
             return Err(invalid("missing structure root"));
         }
@@ -1312,7 +1376,7 @@ impl<W: Write> Page<'_, W> {
         marks.active = true;
         Ok(ContentId {
             owner: self.doc.owner.clone(),
-            source: stream.unwrap_or(page),
+            source: Some(stream.unwrap_or(page)),
             mcid,
         })
     }
@@ -1321,7 +1385,9 @@ impl<W: Write> Page<'_, W> {
         if !self.drawing.marks.active {
             return Err(invalid("no open marked content"));
         }
-        self.drawing.content.end_marked_content();
+        if self.doc.tagging != Policy::Disabled {
+            self.drawing.content.end_marked_content();
+        }
         self.drawing.marks.active = false;
         self.drawing.marks.actual_text = false;
         Ok(())
@@ -1450,7 +1516,7 @@ impl<W: Write> Document<W> {
         if outside_crop(area, crop) {
             return;
         }
-        if tag.is_none_or(|t| self.tags.as_ref().unwrap().open[&t.id].tag.role != Role::Form) {
+        if tag.and_then(|t| self.tags.as_ref()?.role_of(t)) != Some(Role::Form) {
             checks.widget_owner.get_or_insert(Site {
                 id: object,
                 source: self.source,
@@ -1486,7 +1552,7 @@ impl<W: Write> Document<W> {
                 });
             }
             AnnotationParent::Open(tag)
-                if self.tags.as_ref().unwrap().open[&tag.id].tag.role == Role::Link => {}
+                if self.tags.as_ref().and_then(|tree| tree.role_of(tag)) == Some(Role::Link) => {}
             _ => {
                 checks.link_owner.get_or_insert(Site {
                     id: object,
@@ -1502,14 +1568,12 @@ impl<W: Write> Document<W> {
         tag: Option<&TagId>,
         write: impl FnOnce(&mut Annotation<'_>),
     ) -> Result<Ref> {
-        if let Some(tag) = tag {
-            self.check_tag(tag)?;
-        }
-        let object = self.write_annotation(page, tag.map(|t| t.id), write)?;
-        if let Some(tag) = tag {
+        let id = tag.map(|t| self.check_tag(t)).transpose()?.flatten();
+        let object = self.write_annotation(page, id, write)?;
+        if let Some(id) = id {
             let tree = self.tags.as_mut().unwrap();
             tree.open
-                .get_mut(&tag.id)
+                .get_mut(&id)
                 .unwrap()
                 .children
                 .push(Child::Object { page, object }, &mut tree.child_bytes);
@@ -1558,7 +1622,10 @@ impl<W: Write> Document<W> {
         if !Arc::ptr_eq(&self.owner, &reserved.owner) {
             return Err(invalid("foreign annotation tag"));
         }
-        let object = self.write_annotation(page, Some(reserved.id), write)?;
+        let object = self.write_annotation(page, reserved.id, write)?;
+        if reserved.id.is_none() {
+            return Ok(object);
+        }
         if reserved.first.is_none() {
             reserved.first = Some((page, object));
         } else {

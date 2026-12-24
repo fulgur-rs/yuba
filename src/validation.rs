@@ -563,6 +563,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             // forms can be defined after the page has left the writer.
             doc.colors.page_blending = version != crate::PdfVersion::V1_4;
         }
+        if targets.requires_tagging() {
+            doc.tagging = crate::tagging::Policy::Required;
+        }
         if targets.ua1 {
             doc.ua_checks = Some(Box::default());
         }

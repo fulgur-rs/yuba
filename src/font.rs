@@ -286,7 +286,8 @@ struct GlyphString {
     len: usize,
     adjustments: Vec<(usize, f32)>,
     unit: f64,
-    origin_x: f64,
+    line_origin: f64,
+    vertical_travel: f64,
     fractional: u8,
     next_position: f64,
     cross_axis: f32,
@@ -297,7 +298,8 @@ impl GlyphString {
         Self {
             vertical,
             unit: f64::from(size) / 1000.,
-            origin_x: 0.,
+            line_origin: 0.,
+            vertical_travel: 0.,
             fractional: 0,
             adjustments: Vec::new(),
             codes: [0; 256],
@@ -356,16 +358,39 @@ impl GlyphString {
         code: [u8; 2],
         advance: Option<f64>,
     ) {
+        let mut relative = false;
         if self.len != 0 {
             if self.cross_axis != x {
+                // Td is relative to the start of the line, independent of
+                // any glyph advances or TJ adjustments since the last move.
+                let dx = x - self.cross_axis;
+                let dy = y - self.line_origin as f32;
                 self.flush(content);
+                // The shortest PDF decimals round-trip through f32, but
+                // double-precision readers may accumulate their differences.
+                // Bound the total travel before resetting the line matrix.
+                let travel = self.vertical_travel + f64::from(dx.abs().max(dy.abs()));
+                if travel * f64::from(f32::EPSILON) <= TOLERANCE
+                    && dx.abs() <= 32767.
+                    && dy.abs() <= 32767.
+                    && f64::from(self.cross_axis) + f64::from(dx) == f64::from(x)
+                    && self.line_origin + f64::from(dy) == f64::from(y)
+                {
+                    content.next_line(dx, dy);
+                    self.vertical_travel = travel;
+                    relative = true;
+                }
             } else if (self.next_position - f64::from(y)).abs() > TOLERANCE {
                 self.adjust(content, f64::from(y));
             }
         }
         if self.len == 0 {
-            content.set_text_matrix([1., 0., 0., 1., x, y]);
-            self.next_position = f64::from(y);
+            if !relative {
+                content.set_text_matrix([1., 0., 0., 1., x, y]);
+                self.vertical_travel = f64::from(x.abs().max(y.abs()));
+            }
+            self.line_origin = f64::from(y);
+            self.next_position = self.line_origin;
             self.cross_axis = x;
         }
         self.append(content, code, advance);
@@ -385,7 +410,7 @@ impl GlyphString {
             // matrix, ignoring the preceding glyph's horizontal advance.
             let dy = g.y - self.cross_axis;
             let vertical = self.len == 2
-                && self.origin_x == x
+                && self.line_origin == x
                 && f64::from(self.cross_axis) + f64::from(dy) == f64::from(g.y);
             self.flush(content);
             if vertical {
@@ -398,8 +423,8 @@ impl GlyphString {
             // Some interpreters round each fractional advance internally.
             // Periodically restore the pen from the line matrix, independent
             // of that drift, without repeating the baseline or scale.
-            let dx = (x - self.origin_x) as f32;
-            let actual = self.origin_x + f64::from(dx);
+            let dx = (x - self.line_origin) as f32;
+            let actual = self.line_origin + f64::from(dx);
             self.flush(content);
             if (actual - x).abs() <= TOLERANCE {
                 content.next_line(dx, 0.);
@@ -410,8 +435,8 @@ impl GlyphString {
             if relative_x.is_none() {
                 content.set_text_matrix([1., 0., 0., 1., g.x, g.y]);
             }
-            self.origin_x = relative_x.unwrap_or(x);
-            self.next_position = self.origin_x;
+            self.line_origin = relative_x.unwrap_or(x);
+            self.next_position = self.line_origin;
             self.cross_axis = g.y;
         }
         self.append(content, code, advance);
@@ -1581,6 +1606,37 @@ mod string_tests {
         assert_eq!(s.matches("(AB) '").count(), 1, "{s}");
         assert_eq!(s.matches(" TD").count(), 3, "{s}");
         assert_eq!(s.matches("(AB)").count(), 6, "{s}");
+    }
+
+    #[test]
+    fn vertical_cross_axis_moves_use_the_line_origin() {
+        let mut content = pdf_writer::Content::new();
+        let mut run = GlyphString::new(10., true);
+        for (x, y) in [(30., 100.), (30., 88.), (32.5, 78.), (30., 68.), (30., 58.)] {
+            run.push_vertical(&mut content, x, y, *b"AB", Some(-10.));
+        }
+        run.flush(&mut content);
+        run.push_vertical(&mut content, 32.5, 48., *b"AB", None);
+        let buf = content.finish();
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert!(s.contains("[200 "), "{s}");
+        assert!(s.contains("2.5 -22 Td"), "{s}");
+        assert!(s.contains("-2.5 -10 Td"), "{s}");
+        assert_eq!(s.matches(" Tm").count(), 2, "{s}");
+    }
+
+    #[test]
+    fn vertical_moves_reset_for_lossy_or_distant_deltas() {
+        let mut content = pdf_writer::Content::new();
+        let mut run = GlyphString::new(10., true);
+        for x in [0.001, 12000., -12000., 12000., -24000.] {
+            run.push_vertical(&mut content, x, 50., *b"AB", Some(-10.));
+        }
+        run.flush(&mut content);
+        let buf = content.finish();
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(s.matches(" Tm").count(), 4, "{s}");
+        assert_eq!(s.matches("-24000 0 Td").count(), 1, "{s}");
     }
 
     #[test]

@@ -1355,3 +1355,73 @@ fn bitmap_only_sbix_origins_and_extraction() -> Test {
         2,
     )
 }
+
+fn set_first_strike_height(data: &mut Arc<Vec<u8>>, ppem: u8) {
+    let face = ttf_parser::Face::parse(data, 0).unwrap();
+    let record = face
+        .raw_face()
+        .table_records
+        .into_iter()
+        .find(|r| matches!(&r.tag.to_bytes(), b"CBLC" | b"EBLC"))
+        .unwrap();
+    // First size record starts at byte 8, with ppemY at byte 45.
+    Arc::make_mut(data)[record.offset as usize + 8 + 45] = ppem;
+}
+
+#[test]
+fn bitmap_strike_requires_vertical_resolution() -> Test {
+    for scalable in [false, true] {
+        let mut data = cbdt_fixture(1, scalable)?;
+        set_first_strike_height(&mut data, 0);
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        let result = page.draw_glyphs(font, 100., &[GLYPH]);
+        if scalable {
+            // Ignore the unusable strike and keep the outline.
+            result?;
+            page.finish()?;
+            assert_eq!(doc.stats().images, 0);
+            doc.finish()?;
+        } else {
+            assert!(result.is_err());
+            drop(page);
+            assert_eq!(doc.stats().images, 0);
+            assert!(doc.finish().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn rectangular_strike_pixels_scale_each_axis_independently() -> Test {
+    for scalable in [false, true] {
+        for kind in [Strike::Color, Strike::Embedded] {
+            let mut data = test_font::png_strike(1, scalable, kind)?;
+            // The 4 by 4 pixel image starts at (2, 1) in a 10 by 20 ppem strike.
+            set_first_strike_height(&mut data, 20);
+            let mut doc = Document::new(Vec::new())?;
+            let font = doc.register_font(data, 0, &[])?;
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_glyphs(font, 100., &[GLYPH])?;
+            page.finish()?;
+            let pdf = doc.finish()?;
+            check_extraction(&pdf, "山")?;
+            common::check_pixels(
+                pdf,
+                100,
+                100,
+                &[
+                    (30, 70, [255; 3]),
+                    (30, 92, [255, 0, 0]),
+                    (15, 85, [255; 3]),
+                    (55, 85, [255, 0, 0]),
+                    (65, 85, [255; 3]),
+                ],
+                2,
+            )?;
+        }
+    }
+    Ok(())
+}

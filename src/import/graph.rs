@@ -111,7 +111,8 @@ impl Graph<'_> {
         skip: impl Fn(&[u8]) -> bool,
     ) -> Result<()> {
         if matches!(
-            dict.get(b"Type").and_then(Object::as_name),
+            dict.get_deref(b"Type", self.input)
+                .and_then(Object::as_name),
             Ok(b"Catalog" | b"Pages" | b"Page" | b"Annot" | b"Action")
         ) {
             return Err(invalid("non-drawing PDF resource"));

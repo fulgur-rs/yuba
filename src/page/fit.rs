@@ -305,7 +305,11 @@ impl Fit {
                     self.text_bounds()?;
                 }
                 b"ET" => self.inside_text = false,
-                b"BI" => return Err(invalid("inline images require fixed page size")),
+                b"BI" => {
+                    bytes = crate::inline_image::after(bytes)
+                        .ok_or_else(|| invalid("unknown inline image extent"))?;
+                    self.paint(mapped(t, Rect::new(0., 0., 1., 1.))?);
+                }
                 _ => {}
             }
             n = 0;

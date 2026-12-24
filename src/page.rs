@@ -118,8 +118,10 @@ impl PageSettings {
     /// defines the surface origin and is kept for blank pages. Coordinates
     /// and explicit print boxes are unchanged. Curves, clips, text and
     /// strokes use conservative bounds. Supply extents for raw forms via
-    /// [Page::draw_bounded_form]. Use the text and image APIs instead of
-    /// raw text objects or inline images. Unbounded shading requires a clip.
+    /// [Page::draw_bounded_form]. Use the text API for text objects.
+    /// Inline masks and device color images must fit in one content chunk
+    /// and use raw samples, ASCIIHex or ASCII85. Register other images.
+    /// Unbounded shading requires a clip.
     #[must_use]
     pub fn fit_media_to_content(mut self) -> Self {
         self.fit = true;

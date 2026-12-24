@@ -279,3 +279,87 @@ fn mixed_numbers_and_marked_content_do_not_confuse_geometry() -> Result<()> {
     assert_eq!(media(doc.finish()?), [10.25, -2.5, 22.25, 18.25]);
     Ok(())
 }
+
+#[test]
+fn inline_pixels_use_the_transformed_unit_square_and_preserve_following_marks() -> Result<()> {
+    for op in [
+        "BI /W 8 /H 1 /BPC 8 /CS /G ID \n EI Q Q EI",
+        "BI /Width 1 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 4 ID abcd EI",
+        "BI /W 9 /H 2 /IM true /D [1 0] ID abcd EI",
+        "BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 20> EI",
+        "BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 2 > EI",
+        "BI /W 1 /H 1 /BPC 8 /CS /CMYK /F /A85 ID z~> EI",
+        "BI /W 1 /H 1 /ImageMask true % comment\nID\r\n  EI",
+        "BI /W 1 /H 1 /BPC 8 /CS /G /F /ASCII85Decode ID +9~> EI",
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content()
+            .save_state()
+            .transform([0., 7., -5., 0., 20., 30.])
+            .op(op);
+        page.content()
+            .restore_state()
+            .rect(18., 40., 10., 6.)
+            .fill_nonzero();
+        page.flush_content()?;
+        page.finish()?;
+        assert_eq!(media(doc.finish()?), [15., 30., 28., 46.], "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_inline_images_fail_on_fitted_pages() -> Result<()> {
+    for op in [
+        "BI /W 1 /H 1 ID X EI",
+        "BI /W 1 /H 1 /BPC 8 /CS /Named ID X EI",
+        "BI /W 1 /H 1 /IM true ID X EIx",
+        "BI /W 1 /H 1 /IM true ID  EI",
+        "BI /W 1 /H 1 /IM true ID X EIgarbage EI",
+        "BI /W 18446744073709551615 /H 2 /IM true ID X EI",
+        "BI /W 1 /H 1 /IM true /F /Fl ID X EI",
+        "BI /W 1 /H 1 /IM true /F /AHx ID 01 EI",
+        "BI /W 2 /H 1 /BPC 8 /CS /G /F /AHx ID 01> EI",
+        "BI /W 1 /H 1 /IM true /F /AHx ID xx> EI",
+        "BI /W 1 /H 1 /IM true /F /A85 ID !~> EI",
+        "BI /W 1 /H 1 /IM true /F /A85 ID z~> EI",
+        "BI /W 1 /H 1 /IM true /F /A85 ID !z~> EI",
+        "BI /W 1 /H 1 /IM true /D [0 1 ID X EI ] ID X EI",
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content().op(op);
+        assert!(page.finish().is_err(), "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn fitted_inline_image_and_path_render_after_flush()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.compress_content(true);
+    let mut page = doc.start_page_with(fit())?;
+    page.content()
+        .save_state()
+        .transform([20., 0., 0., 30., -35., 150.])
+        .op("BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF0000> EI");
+    page.content().restore_state();
+    page.flush_content()?;
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(-15., 150., 20., 30.)
+        .fill_nonzero();
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(media(bytes.clone()), [-35., 150., 5., 180.]);
+    common::check_pixels(
+        bytes,
+        40,
+        30,
+        &[(5, 5, [255, 0, 0]), (35, 25, [0, 0, 255])],
+        0,
+    )
+}

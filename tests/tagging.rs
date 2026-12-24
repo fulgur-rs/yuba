@@ -1486,8 +1486,10 @@ fn compact_page_marks_keep_logical_order_and_reverse_links()
         page.end_mark()?;
         page.finish()?;
         let mut page = doc.start_page(100., 100.)?;
-        page.begin_tag(&across)?;
-        page.end_mark()?;
+        for _ in 0..5 {
+            page.begin_tag(&across)?;
+            page.end_mark()?;
+        }
         page.finish()?;
         doc.attach_tag(&late, &b)?;
         doc.attach_tag(&late, &a)?;
@@ -1520,15 +1522,67 @@ fn compact_page_marks_keep_logical_order_and_reverse_links()
             }
         }
         let items = kids.try_get_array_item(2)?.try_get_key(b"/K")?;
-        for i in 0..2 {
+        assert_eq!(items.try_get_array_n_items()?, 6);
+        for i in 0..6 {
             let mark = items.try_get_array_item(i)?;
+            assert_eq!(
+                mark.try_get_key(b"/MCID")?.try_get_int_value()?,
+                if i == 0 { 3 } else { i - 1 }
+            );
             assert_eq!(mark.try_get_key(b"/Type")?.try_get_name()?, b"/MCR");
             assert_eq!(
                 mark.try_get_key(b"/Pg")?
                     .try_get_key(b"/StructParents")?
                     .try_get_int_value()?,
-                i
+                i64::from(i != 0)
             );
+        }
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
+fn consecutive_page_marks_use_one_inline_run() -> Result<(), Box<dyn std::error::Error>> {
+    for compact in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.compact_tag_references(compact);
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
+        let mut page = doc.start_page(100., 100.)?;
+        for i in 0..1024 {
+            if i == 512 {
+                page.flush_content()?;
+            }
+            page.begin_tag(&paragraph)?;
+            page.end_mark()?;
+        }
+        page.finish()?;
+        assert_eq!(doc.stats().open_tag_child_bytes, 0);
+        doc.close_tag(&paragraph)?;
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(doc.finish()?),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let kids = pdf
+            .root_handle()?
+            .try_get_key(b"/StructTreeRoot")?
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?
+            .try_get_key(b"/K")?;
+        assert_eq!(kids.try_get_array_n_items()?, 1024);
+        for index in 0..1024 {
+            let child = kids.try_get_array_item(index)?;
+            let id = if compact {
+                child
+            } else {
+                child.try_get_key(b"/MCID")?
+            };
+            assert_eq!(id.try_get_int_value()?, index);
         }
         assert!(!pdf.any_warnings());
     }

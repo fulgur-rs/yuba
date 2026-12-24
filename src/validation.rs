@@ -651,6 +651,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         fonts.inspect(&self.fonts);
         let tags = self.tags.as_ref().map(|tree| tree.checks);
         let display_title = self.view.display_title;
+        let properties = self.properties.take();
         let writer = self.prepare_catalog(|catalog| {
             catalog.metadata(id);
             if let Some(lang) = metadata.language {
@@ -667,7 +668,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             },
             tail,
         ) = writer.split_tail(id, root, info)?;
-        let mut xmp = metadata.xmp(version, pages);
+        let mut xmp = metadata.xmp(version, pages, properties.as_deref());
         targets.declare(&mut xmp, metadata.xmp_schemas);
         let candidate = xmp.finish(None);
         let digest = hash
@@ -710,7 +711,9 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             tail.write(&mut out, &candidate, file_id)?;
         } else if mode == Mode::Report {
             drop(candidate);
-            let plain = metadata.xmp(version, pages).finish(None);
+            let plain = metadata
+                .xmp(version, pages, properties.as_deref())
+                .finish(None);
             let digest = hash.update(plain.as_bytes()).finalize().to_hex();
             tail.write(&mut out, &plain, &digest[..32])?;
         } else {

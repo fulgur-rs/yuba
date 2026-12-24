@@ -37,6 +37,8 @@ fn claims_are_gated_by_validation() {
         let mut candidate = vec![];
         let mut doc =
             Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, pass)).unwrap();
+        doc.set_version_id("release-2").unwrap();
+        doc.set_trapped(false);
         doc.tag(None, yuba::Tag::new(yuba::Role::Document)).unwrap();
         doc.start_page(100., 100.).unwrap().finish().unwrap();
         doc.flush().unwrap();
@@ -80,6 +82,11 @@ fn claims_are_gated_by_validation() {
         }
         assert!(String::from_utf8_lossy(&candidate).contains("pdfuaid:part"));
         assert_eq!(String::from_utf8_lossy(&out).contains("pdfuaid:part"), pass);
+        if pass || mode == Mode::Report {
+            let pdf = String::from_utf8_lossy(&out);
+            assert!(pdf.contains("<xmpMM:VersionID>release-2</xmpMM:VersionID>"));
+            assert!(pdf.contains("<pdf:Trapped>False</pdf:Trapped>"));
+        }
     }
 }
 #[test]
@@ -129,6 +136,13 @@ mod external {
                 ua1: matches!(archive, A2a | A2b | A2u | A3a | A3b | A3u),
             };
             let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            doc.set_version_id("2")?;
+            doc.set_trapped(true);
+            if matches!(archive, A4 | A4e | A4f) {
+                assert!(doc.set_info_field("Case", "100").is_err());
+            } else {
+                doc.set_info_field("Case", "100")?;
+            }
             if matches!(archive, A1a | A1b) {
                 let rgb = doc.register_icc_profile(yuba::SRGB)?;
                 doc.set_output_intent(

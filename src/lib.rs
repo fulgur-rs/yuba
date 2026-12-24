@@ -220,6 +220,7 @@ pub struct Document<W: Write> {
     view: ViewerPreferences,
     labels: labels::Labels,
     custom_xmp_limit: Option<usize>,
+    properties: Option<Box<metadata::Properties>>,
     fields: Option<Box<forms::Fields>>,
     files: attachment::Files,
     destinations: navigation::Destinations,
@@ -288,6 +289,7 @@ impl<W: Write> Document<W> {
             view: Default::default(),
             labels: Default::default(),
             custom_xmp_limit: None,
+            properties: None,
             fields: None,
             files: Default::default(),
             destinations: Default::default(),
@@ -436,7 +438,17 @@ impl<W: Write> Document<W> {
         self.finish_with(None, |_| {})
     }
     /// Attach document-level entries after all page references are known.
+    /// A raw Info reference cannot be combined with managed document properties.
+    /// With managed properties and no raw Info, this also emits XMP.
     pub fn finish_with(self, info: Option<Ref>, extra: impl FnOnce(&mut Catalog<'_>)) -> Result<W> {
+        if self.properties.is_some() {
+            if info.is_some() {
+                return Err(writer::invalid(
+                    "raw Info conflicts with managed properties",
+                ));
+            }
+            return self.finish_with_metadata(&Metadata::default(), true, extra);
+        }
         let root = self.catalog;
         self.prepare_catalog(extra)?.finish(root, info)
     }

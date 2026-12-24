@@ -67,6 +67,10 @@ impl Budget {
     }
 }
 
+pub(super) fn validate_text(value: &str) -> io::Result<()> {
+    Budget(i32::MAX as usize).text(value)
+}
+
 pub(super) fn validate(schemas: &[XmpSchema<'_>], limit: Option<usize>) -> io::Result<()> {
     let mut budget = Budget(limit.unwrap_or(usize::MAX).min(i32::MAX as usize));
     let mut prefixes = BTreeSet::new();

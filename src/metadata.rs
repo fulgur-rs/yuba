@@ -158,7 +158,63 @@ pub struct Metadata<'a> {
     pub xmp_schemas: &'a [XmpSchema<'a>],
 }
 
+#[derive(Default)]
+pub(crate) struct Properties {
+    version_id: Option<String>,
+    trapped: Option<bool>,
+    fields: std::collections::BTreeMap<String, String>,
+}
+
 impl<W: Write> Document<W> {
+    /// Set the XMP revision label independently of the document and instance IDs.
+    /// Requires XMP when using [Self::finish_with_metadata].
+    pub fn set_version_id(&mut self, id: &str) -> io::Result<()> {
+        if id.is_empty() {
+            return Err(invalid("empty XMP version ID"));
+        }
+        schema::validate_text(id)?;
+        self.properties
+            .get_or_insert_with(Default::default)
+            .version_id = Some(id.to_owned());
+        Ok(())
+    }
+
+    /// Record whether trapping was applied during print preparation.
+    /// Omit this call for unknown status. PDF 2.0 stores this in XMP only.
+    pub fn set_trapped(&mut self, trapped: bool) {
+        self.properties.get_or_insert_with(Default::default).trapped = Some(trapped);
+    }
+
+    /// Set or replace a private text entry in the document information dictionary.
+    /// Keys are PDF names without the leading slash. Standard keys are reserved.
+    /// For properties readable from XMP use [Metadata::xmp_schemas] instead.
+    pub fn set_info_field(&mut self, name: &str, value: &str) -> io::Result<()> {
+        if name.contains('\0')
+            || matches!(
+                name,
+                "" | "Title"
+                    | "Author"
+                    | "Subject"
+                    | "Keywords"
+                    | "Creator"
+                    | "Producer"
+                    | "CreationDate"
+                    | "ModDate"
+                    | "Trapped"
+            )
+        {
+            return Err(invalid("invalid or reserved document information key"));
+        }
+        if self.archival && self.version() == (2, 0) {
+            return Err(invalid("PDF/A-4 omits the document information dictionary"));
+        }
+        self.properties
+            .get_or_insert_with(Default::default)
+            .fields
+            .insert(name.to_owned(), value.to_owned());
+        Ok(())
+    }
+
     /// Set a budget for custom XMP in bytes, checked before building XML.
     /// Counts namespace declarations, serialized text elements (including
     /// repeated prefixes), and escaped descriptions even outside PDF/A.
@@ -185,15 +241,25 @@ impl<W: Write> Document<W> {
         include_xmp: bool,
         extra: impl FnOnce(&mut Catalog<'_>),
     ) -> io::Result<W> {
-        if !include_xmp && !metadata.xmp_schemas.is_empty() {
+        if !include_xmp
+            && (!metadata.xmp_schemas.is_empty()
+                || self.properties.as_ref().is_some_and(|p| {
+                    p.version_id.is_some() || (p.trapped.is_some() && self.version().0 == 2)
+                }))
+        {
             return Err(invalid("custom properties require XMP"));
         }
         metadata.validate_schemas(self.custom_xmp_limit)?;
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
-        let xmp = include_xmp.then(|| metadata.xmp(self.version(), self.pages));
+        let xmp = include_xmp
+            .then(|| metadata.xmp(self.version(), self.pages, self.properties.as_deref()));
         let generate = include_xmp && metadata.instance_id.is_none() && self.writer.hashing();
-        let seed = generate.then(|| metadata.xmp(self.version(), self.pages).finish(None));
+        let seed = generate.then(|| {
+            metadata
+                .xmp(self.version(), self.pages, self.properties.as_deref())
+                .finish(None)
+        });
         let root = self.catalog;
         let mut writer = self.prepare_catalog(|catalog| {
             if let Some(id) = packet {
@@ -235,9 +301,13 @@ impl<W: Write> Document<W> {
             metadata.creator,
             metadata.producer,
         ];
-        let info = if metadata.created.is_some() || (legacy && fields.iter().any(Option::is_some)) {
-            let id = self.reserve()?;
-            self.object(id, |c| {
+        let properties = self.properties.as_deref();
+        let info = if metadata.created.is_some()
+            || (legacy && fields.iter().any(Option::is_some))
+            || properties.is_some_and(|p| !p.fields.is_empty() || (legacy && p.trapped.is_some()))
+        {
+            let id = self.writer.reserve()?;
+            self.writer.object(id, |c| {
                 let mut info = c.indirect(id).start::<DocumentInfo>();
                 if legacy {
                     if let Some(v) = metadata.title {
@@ -259,6 +329,19 @@ impl<W: Write> Document<W> {
                         info.producer(TextStr(v));
                     }
                 }
+                if let Some(props) = properties {
+                    if legacy && let Some(trapped) = props.trapped {
+                        use pdf_writer::types::TrappingStatus;
+                        info.trapped(if trapped {
+                            TrappingStatus::Trapped
+                        } else {
+                            TrappingStatus::NotTrapped
+                        });
+                    }
+                    for (key, value) in &props.fields {
+                        info.pair(Name(key.as_bytes()), TextStr(value));
+                    }
+                }
                 if let Some(created) = metadata.created {
                     let date = created.pdf_date();
                     info.pair(Name(b"CreationDate"), Str(date.as_bytes()))
@@ -278,7 +361,12 @@ impl<'a> Metadata<'a> {
         schema::validate(self.xmp_schemas, limit)
     }
 
-    pub(crate) fn xmp(&self, version: (u8, u8), pages: u32) -> XmpWriter<'a> {
+    pub(crate) fn xmp(
+        &self,
+        version: (u8, u8),
+        pages: u32,
+        properties: Option<&Properties>,
+    ) -> XmpWriter<'a> {
         let mut x = XmpWriter::new();
         let authors = (!self.authors.is_empty() && version.0 == 1).then(|| self.authors.join(", "));
         let keywords = (!self.keywords.is_empty()).then(|| self.keywords.join(", "));
@@ -312,6 +400,14 @@ impl<'a> Metadata<'a> {
             let date = created.to_string();
             x.element("CreateDate", Namespace::Xmp).value(date.as_str());
             x.element("ModifyDate", Namespace::Xmp).value(date.as_str());
+        }
+        if let Some(props) = properties {
+            if let Some(v) = &props.version_id {
+                x.version_id(v);
+            }
+            if let Some(trapped) = props.trapped {
+                x.trapped(trapped);
+            }
         }
         if let Some(v) = self.instance_id {
             x.instance_id(v);

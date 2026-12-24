@@ -105,7 +105,7 @@ fn choices(out: impl std::io::Write) -> std::io::Result<()> {
 
 `top` and selection indices are zero-based. Use unique export values for single selection. Multiple selection allows duplicate export values, but reset cannot select only a subset of duplicates. `ChoiceKind::Combo` restricts input to listed options. `ChoiceKind::EditableCombo` also accepts free text and displays the corresponding label when input matches an export value.
 
-Registration writes the options as one PDF object, so temporary memory scales with list size. The handle borrows options and pages draw only visible rows. Use `FieldFont::Embedded` for Japanese. Embedded fonts make the field read-only and include only drawn glyphs in the subset.
+Large option lists and selection arrays are written in blocks during registration. A single long entry can exceed the block size. The handle borrows the options and sorted selection indices. Unsorted indices require a sorted copy. Checking ambiguous exports may allocate a temporary set of borrowed values. Pages draw only visible rows. Use `FieldFont::Embedded` for Japanese. Embedded fonts make the field read-only and include only drawn glyphs in the subset.
 
 ## Single-line text fields
 

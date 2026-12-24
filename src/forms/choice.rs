@@ -1,11 +1,15 @@
 use super::{FieldFont, FieldGroup, Handle, text};
-use crate::{Document, Page, TagId, invalid};
+use crate::{
+    Document, Page, TagId, invalid,
+    writer::{BATCH_BYTES, Writer},
+};
 use pdf_writer::{
-    Rect, Ref, TextStr,
+    Name, Rect, Ref, TextStr,
     types::{FieldFlags as Flags, FieldType},
     writers::Field,
 };
 use std::{
+    borrow::Cow,
     io::{Result, Write},
     sync::Arc,
 };
@@ -53,6 +57,7 @@ pub enum ChoiceValue<'a> {
     #[default]
     None,
     Index(usize),
+    /// Sorted indices are borrowed. Unsorted indices are copied and sorted.
     Indices(&'a [usize]),
     Text(&'a str),
 }
@@ -73,14 +78,14 @@ pub struct ChoiceOptions<'a> {
 
 #[derive(Debug)]
 struct Selection<'a> {
-    indices: Vec<usize>,
+    indices: Cow<'a, [usize]>,
     custom: Option<&'a str>,
 }
 impl<'a> Selection<'a> {
     fn new(value: ChoiceValue<'a>, options: ChoiceOptions<'a>) -> Result<Self> {
-        let mut indices = match value {
-            ChoiceValue::None => vec![],
-            ChoiceValue::Index(i) => vec![i],
+        let mut indices: Cow<'a, [usize]> = match value {
+            ChoiceValue::None => Cow::Borrowed(&[]),
+            ChoiceValue::Index(i) => Cow::Owned(vec![i]),
             ChoiceValue::Indices(ids) => {
                 if ids.len() > options.items.len()
                     || (ids.len() > 1
@@ -88,21 +93,23 @@ impl<'a> Selection<'a> {
                 {
                     return Err(invalid("too many selected indices"));
                 }
-                ids.to_vec()
+                Cow::Borrowed(ids)
             }
             ChoiceValue::Text(s) if matches!(options.kind, ChoiceKind::EditableCombo { .. }) => {
                 if let Some(index) = options.items.iter().position(|i| i.value() == s) {
-                    vec![index]
+                    Cow::Owned(vec![index])
                 } else {
                     return Ok(Self {
-                        indices: vec![],
+                        indices: Cow::Borrowed(&[]),
                         custom: Some(s),
                     });
                 }
             }
             ChoiceValue::Text(_) => return Err(invalid("custom text requires editable combo")),
         };
-        indices.sort_unstable();
+        if !indices.is_sorted() {
+            indices.to_mut().sort_unstable();
+        }
         if indices.last().is_some_and(|&i| i >= options.items.len())
             || indices.windows(2).any(|w| w[0] == w[1])
         {
@@ -112,6 +119,22 @@ impl<'a> Selection<'a> {
             indices,
             custom: None,
         })
+    }
+    fn stream_values(
+        &self,
+        w: &mut Writer<impl Write>,
+        items: &[ChoiceItem<'_>],
+    ) -> Result<Option<Ref>> {
+        if self.indices.len() < 2 {
+            return Ok(None);
+        }
+        let id = w.reserve()?;
+        w.array_blocks(id, self.indices.iter(), BATCH_BYTES, |array, &i| {
+            let value = items[i].value();
+            array.item(TextStr(value));
+            text_cost(value)
+        })?;
+        Ok(Some(id))
     }
     fn write(&self, f: &mut Field<'_>, items: &[ChoiceItem<'_>], reset: bool) {
         let mut values = self
@@ -140,9 +163,73 @@ impl<'a> Selection<'a> {
     }
 }
 
+// UTF-16 hex strings cost at most four bytes per input byte, plus
+// the byte order mark, delimiters and separator.
+fn text_cost(text: &str) -> usize {
+    text.len().saturating_mul(4).saturating_add(7)
+}
+
+fn item_cost(item: &ChoiceItem<'_>) -> usize {
+    text_cost(item.label).saturating_add(item.export.map_or(0, |s| text_cost(s).saturating_add(3)))
+}
+
+#[derive(Default)]
+struct Arrays {
+    options: Option<Ref>,
+    current: Option<Ref>,
+    reset: Option<Ref>,
+    indices: Option<Ref>,
+}
+impl Arrays {
+    fn prepare(
+        w: &mut Writer<impl Write>,
+        items: &[ChoiceItem<'_>],
+        selected: &Selection<'_>,
+        reset: &Selection<'_>,
+    ) -> Result<Self> {
+        // The current and reset arrays each reference at most one copy
+        // of each item. Keep ordinary short lists in the field dictionary.
+        let mut budget = BATCH_BYTES / 4;
+        if items.iter().all(|item| {
+            budget = budget.saturating_sub(item_cost(item));
+            budget > 0
+        }) {
+            return Ok(Self::default());
+        }
+        let id = w.reserve()?;
+        w.array_blocks(id, items.iter(), BATCH_BYTES, |array, item| {
+            if let Some(export) = item.export {
+                array
+                    .push()
+                    .array()
+                    .item(TextStr(export))
+                    .item(TextStr(item.label));
+            } else {
+                array.item(TextStr(item.label));
+            }
+            item_cost(item)
+        })?;
+        let indices = if selected.indices.len() > 4096 {
+            let id = w.reserve()?;
+            w.array_parts(id, selected.indices.iter(), 4096, |array, &i| {
+                array.item(i as i32);
+            })?;
+            Some(id)
+        } else {
+            None
+        };
+        Ok(Self {
+            options: Some(id),
+            current: selected.stream_values(w, items)?,
+            reset: reset.stream_values(w, items)?,
+            indices,
+        })
+    }
+}
+
 #[derive(Debug)]
 enum Display<'a> {
-    List(&'a [ChoiceItem<'a>], usize, Vec<usize>),
+    List(&'a [ChoiceItem<'a>], usize, Cow<'a, [usize]>),
     Combo(&'a str),
 }
 #[derive(Debug)]
@@ -213,11 +300,12 @@ impl<W: Write> Document<W> {
             if items.iter().any(|item| !seen.insert(item.value())) {
                 return Err(invalid("ambiguous single-choice export"));
             }
-        } else if !reset.indices.is_empty() {
+        } else if !reset.indices.is_empty() && reset.indices.len() < items.len() {
             let defaults: std::collections::HashSet<_> =
                 reset.indices.iter().map(|&i| items[i].value()).collect();
+            let mut included = reset.indices.iter().copied().peekable();
             for (i, item) in items.iter().enumerate() {
-                if defaults.contains(item.value()) && reset.indices.binary_search(&i).is_err() {
+                if included.next_if_eq(&i).is_none() && defaults.contains(item.value()) {
                     return Err(invalid("ambiguous reset export"));
                 }
             }
@@ -271,33 +359,50 @@ impl<W: Write> Document<W> {
                 }
             }
         }
-        let handle = self.field(parent, name, |f| {
-            f.field_type(FieldType::Choice)
-                .alternate_name(TextStr(label))
-                .field_flags(flags);
-            if let Some(name) = options.mapping_name {
-                f.mapping_name(TextStr(name));
-            }
-            text::appearance(f, &key, size);
-            {
-                let mut opt = f.choice_options();
-                for item in items {
-                    if let Some(export) = item.export {
-                        opt.export(TextStr(item.label), TextStr(export));
-                    } else {
-                        opt.option(TextStr(item.label));
+        let handle = self.field_with_data(
+            parent,
+            name,
+            |w| Arrays::prepare(w, items, &selected, &reset),
+            |f, arrays| {
+                f.field_type(FieldType::Choice)
+                    .alternate_name(TextStr(label))
+                    .field_flags(flags);
+                if let Some(name) = options.mapping_name {
+                    f.mapping_name(TextStr(name));
+                }
+                text::appearance(f, &key, size);
+                if let Some(id) = arrays.options {
+                    f.pair(Name(b"Opt"), id);
+                } else {
+                    let mut opt = f.choice_options();
+                    for item in items {
+                        if let Some(export) = item.export {
+                            opt.export(TextStr(item.label), TextStr(export));
+                        } else {
+                            opt.option(TextStr(item.label));
+                        }
                     }
                 }
-            }
-            selected.write(f, items, false);
-            reset.write(f, items, true);
-            if let ChoiceKind::List { multiple, top } = options.kind {
-                f.choice_top_index(top as i32);
-                if multiple && !selected.indices.is_empty() {
-                    f.choice_indices(selected.indices.iter().map(|&i| i as i32));
+                if let Some(id) = arrays.current {
+                    f.pair(Name(b"V"), id);
+                } else {
+                    selected.write(f, items, false);
                 }
-            }
-        })?;
+                if let Some(id) = arrays.reset {
+                    f.pair(Name(b"DV"), id);
+                } else {
+                    reset.write(f, items, true);
+                }
+                if let ChoiceKind::List { multiple, top } = options.kind {
+                    f.choice_top_index(top as i32);
+                    if let Some(id) = arrays.indices {
+                        f.pair(Name(b"I"), id);
+                    } else if multiple && !selected.indices.is_empty() {
+                        f.choice_indices(selected.indices.iter().map(|&i| i as i32));
+                    }
+                }
+            },
+        )?;
         let display = match options.kind {
             ChoiceKind::List { top, .. } => Display::List(&items[top..], top, selected.indices),
             _ => Display::Combo(

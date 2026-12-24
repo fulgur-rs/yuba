@@ -71,6 +71,17 @@ impl<W: Write> Document<W> {
         name: &str,
         write: impl FnOnce(&mut pdf_writer::writers::Field<'_>),
     ) -> Result<Handle> {
+        self.field_with_data(parent, name, |_| Ok(()), |f, ()| write(f))
+    }
+
+    // Resolve the parent and claim the name before emitting any auxiliary arrays.
+    fn field_with_data<T>(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        prepare: impl FnOnce(&mut Writer<W>) -> Result<T>,
+        write: impl FnOnce(&mut pdf_writer::writers::Field<'_>, T),
+    ) -> Result<Handle> {
         if name.trim().is_empty() || name.contains('.') || name.chars().any(char::is_control) {
             return Err(invalid("invalid partial field name"));
         }
@@ -80,6 +91,7 @@ impl<W: Write> Document<W> {
         if !fields.names.insert((parent, name.into())) {
             return Err(invalid("duplicate field name"));
         }
+        let data = prepare(&mut self.writer)?;
         // Only the child references are unknown. Emit the dictionary before
         // any pages so labels and values never accumulate in the document.
         let id = self.writer.reserve()?;
@@ -90,7 +102,7 @@ impl<W: Write> Document<W> {
             if let Some(p) = parent {
                 f.parent(fields.nodes[p].id);
             }
-            write(&mut f);
+            write(&mut f, data);
         })?;
         if let Some(p) = parent {
             fields.nodes[p].kids.push(id);

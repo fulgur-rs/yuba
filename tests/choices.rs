@@ -256,3 +256,112 @@ fn displayed_values_resolve_exports_and_clip_hidden_rows() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn large_choices_stream_options_values_and_indices_in_order() -> Test {
+    #[derive(Default)]
+    struct Sink(Vec<u8>, usize);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1 = self.1.max(bytes.len());
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut doc = Document::new_ascii(Sink::default(), (1, 7))?;
+    let names: Vec<_> = (0..12000).map(|i| format!("支店({i})")).collect();
+    let items: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if i == 0 {
+                ChoiceItem::new("First")
+            } else {
+                ChoiceItem::new("Café (north) \\ branch").export(name)
+            }
+        })
+        .collect();
+    let ids: Vec<_> = (0..items.len()).rev().collect();
+    let opts = ChoiceOptions {
+        items: &items,
+        value: ChoiceValue::Indices(&ids),
+        default_value: ChoiceValue::Indices(&ids[1..]),
+        ..list()
+    };
+    let field = doc.choice_field(None, "branch", "Branch", FONT, 12., opts)?;
+    let stats = doc.stats();
+    assert!(
+        doc.choice_field(None, "branch", "Branch", FONT, 12., opts)
+            .is_err()
+    );
+    assert_eq!(stats, doc.stats());
+    let mut page = doc.start_page(120., 70.)?;
+    page.choice_field(&field, area(), None)?;
+    page.finish()?;
+    let Sink(bytes, peak) = doc.finish()?;
+    assert!(peak <= 96 * 1024, "largest write was {peak} bytes");
+    assert!(bytes.is_ascii());
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let field = pdf
+        .root_handle()?
+        .try_get_key(b"/AcroForm")?
+        .try_get_key(b"/Fields")?
+        .try_get_array_item(0)?;
+    let options = field.try_get_key(b"/Opt")?;
+    let values = field.try_get_key(b"/V")?;
+    let reset = field.try_get_key(b"/DV")?;
+    let indices = field.try_get_key(b"/I")?;
+    assert_eq!(options.try_get_array_n_items()?, items.len());
+    assert_eq!(values.try_get_array_n_items()?, items.len());
+    assert_eq!(reset.try_get_array_n_items()?, items.len() - 1);
+    assert_eq!(indices.try_get_array_n_items()?, items.len());
+    assert_eq!(
+        options.try_get_array_item(0)?.try_get_utf8_value()?,
+        b"First"
+    );
+    for i in [1, 4095, 4096, 8192, 11998, 11999] {
+        let pair = options.try_get_array_item(i)?;
+        let name = names[i as usize].as_bytes();
+        assert_eq!(pair.try_get_array_item(0)?.try_get_utf8_value()?, name);
+        assert_eq!(
+            pair.try_get_array_item(1)?.try_get_utf8_value()?,
+            items[i as usize].label.as_bytes()
+        );
+        assert_eq!(values.try_get_array_item(i)?.try_get_utf8_value()?, name);
+        if i < 11999 {
+            assert_eq!(reset.try_get_array_item(i)?.try_get_utf8_value()?, name);
+        }
+        assert_eq!(indices.try_get_array_item(i)?.try_get_int_value()?, i);
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn failed_choice_array_write_prevents_finalization() -> Test {
+    let items = vec![ChoiceItem::new("Branch number").export("zone"); 8191];
+    let mut storage = vec![0u8; 50000];
+    let mut doc = Document::with_header(storage.as_mut_slice(), (1, 4), false)?;
+    let opts = ChoiceOptions {
+        items: &items,
+        kind: ChoiceKind::List {
+            multiple: true,
+            top: 0,
+        },
+        ..Default::default()
+    };
+    let err = doc
+        .choice_field(None, "branch", "Branch", FONT, 12., opts)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    assert!(doc.finish().is_err());
+    Ok(())
+}

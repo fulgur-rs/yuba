@@ -231,7 +231,7 @@ struct XObject {
 }
 
 pub(crate) struct Drawing {
-    pub(crate) scopes: usize,
+    scope: Option<crate::geom::Transform>,
     pub(crate) glyph_foreground: [u8; 3],
     pub(crate) marks: crate::tagging::Marks,
     settings: PageSettings,
@@ -265,7 +265,7 @@ impl Drawing {
 
     fn new(settings: PageSettings) -> Self {
         Self {
-            scopes: 0,
+            scope: None,
             glyph_foreground: [0; 3],
             marks: Default::default(),
             settings,
@@ -323,8 +323,8 @@ impl<'a, W: Write> Page<'a, W> {
     }
 
     pub(crate) fn take_group(&mut self) -> Result<Page<'_, W>> {
-        if self.drawing.scopes != 0 {
-            return Err(invalid("active transparency scope"));
+        if self.drawing.scope.is_some() {
+            return Err(invalid("active graphics scope"));
         }
         let parent = self.parents.pop().ok_or_else(|| invalid("no open group"))?;
         let drawing = std::mem::replace(&mut self.drawing, parent);
@@ -344,6 +344,72 @@ impl<'a, W: Write> Page<'a, W> {
             self.drawing.marks.pending_groups.insert(group.id);
         }
         Ok(group)
+    }
+
+    /// The combined transform of active [Self::with_transform] calls in
+    /// this page or group. Each child group starts at identity. This does
+    /// not track raw content operators, surface transforms or page rotation.
+    pub fn scope_transform(&self) -> crate::geom::Transform {
+        self.drawing.scope.unwrap_or_default()
+    }
+
+    /// Concatenate a transform in PDF coordinates for the duration of `draw`.
+    /// All painting, including images, text and nested groups, uses the new
+    /// coordinates. Annotations and destinations still use page coordinates.
+    /// The callback may [flush content](Self::flush_content). Returning an
+    /// error restores the graphics state and keeps any marks already drawn.
+    pub fn with_transform<T>(
+        &mut self,
+        transform: crate::geom::Transform,
+        draw: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let next = self.scope_transform().pre_concat(transform);
+        if !transform.is_finite() || !next.is_finite() {
+            return Err(invalid("non-finite transform"));
+        }
+        self.graphics_scope(
+            next,
+            |content| {
+                content.transform(crate::paint::matrix(transform));
+            },
+            draw,
+        )
+    }
+
+    /// Intersect the current clip with a path in the current PDF coordinates.
+    /// As with [Self::with_transform], the callback may flush content and
+    /// the original clip is restored on success or error.
+    pub fn with_clip_path<T>(
+        &mut self,
+        path: &crate::geom::Path,
+        rule: crate::paint::FillRule,
+        draw: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.graphics_scope(
+            self.scope_transform(),
+            |content| crate::paint::clip_path(content, path, rule),
+            draw,
+        )
+    }
+
+    pub(crate) fn graphics_scope<T>(
+        &mut self,
+        transform: crate::geom::Transform,
+        setup: impl FnOnce(&mut Content),
+        draw: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        setup(self.drawing.content.save_state());
+        let depth = self.parents.len();
+        let previous = self.drawing.scope.replace(transform);
+        let result = draw(self);
+        if self.parents.len() != depth {
+            self.doc.writer.invalidate();
+            result?;
+            return Err(invalid("group left open in graphics scope"));
+        }
+        self.drawing.scope = previous;
+        self.drawing.content.restore_state();
+        result
     }
 
     /// A scoped drawing surface with the origin at the media box top left.
@@ -484,6 +550,9 @@ impl<'a, W: Write> Page<'a, W> {
     ) -> Result<Ref> {
         if !self.parents.is_empty() {
             return Err(invalid("unclosed group"));
+        }
+        if self.drawing.scope.is_some() {
+            return Err(invalid("unclosed graphics scope"));
         }
         self.drawing
             .marks

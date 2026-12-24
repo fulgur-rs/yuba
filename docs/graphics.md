@@ -6,6 +6,29 @@
 
 Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
 
+Use `page.with_transform` and `page.with_clip_path` to apply the same graphics state to text, images, paths and forms. Both use PDF coordinates. You can flush complete operators inside a page callback. Returning an error restores the previous graphics state while keeping marks already drawn. Close any groups you open before leaving the callback.
+
+```rust
+use yuba::{Document, StandardFont, geom::{PathBuilder, Rect, Transform}, paint::FillRule};
+
+fn draw(doc: &mut Document<impl std::io::Write>) -> std::io::Result<()> {
+    let mut page = doc.start_page(300., 200.)?;
+    let clip = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 24.).unwrap());
+    page.with_transform(Transform::from_translate(40., 80.), |p| {
+        p.with_clip_path(&clip, FillRule::NonZero, |p| {
+            p.content().set_fill_gray(0.9).rect(0., 0., 150., 30.).fill_nonzero();
+            p.flush_content()?;
+            p.content().set_fill_gray(0.);
+            p.draw_standard_text(StandardFont::Helvetica, 12., [4., 8.], "Details")?;
+            Ok(())
+        })
+    })?;
+    page.finish()
+}
+```
+
+Links and destinations use page coordinates. To position a link over transformed text, map its corners with `page.scope_transform()`. This reports the combined transform of active `with_transform` calls within the current page or group. It excludes raw content operators, surface transforms and page rotation.
+
 Use `settings.fit_media_to_content()` to set the final MediaBox from the drawing. The initial box still anchors the surface and supplies the blank-page size. The output coordinates stay unchanged, so the new lower-left corner can be negative. Explicit print boxes and rotation stay as supplied. Calling `page.flush_content()?` releases the current stream without fixing the page extent.
 
 Fitting uses conservative bounds for curves, clips, joins, text and groups. Viewer-supplied standard fonts use estimated dimensions. Images, registered SVGs, imported pages, links and widgets contribute their placement rectangles. For a forward form, use `page.draw_bounded_deferred_form(name, &form, bounds)?`. For deferred annotations or custom page entries, call `page.include_page_bounds(rect)?` before finishing. Inline images occupy the transformed unit square. Keep each inline image in one content chunk. Fitting supports image masks and device gray, RGB and CMYK samples with no filter or a single ASCIIHex or ASCII85 filter. Use registered images for other encodings. Raw text objects, unsupported inline images, forms without known bounds and shading without a clip return an error during output. Use fixed boxes for custom graphics state that changes text or line metrics outside these APIs.

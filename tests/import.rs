@@ -1348,3 +1348,44 @@ fn fitted_page_uses_rotated_import_placement() -> Test {
     assert!(String::from_utf8_lossy(&doc.finish()?).contains("/MediaBox [90 120 170 160]"));
     Ok(())
 }
+
+#[test]
+fn indirect_resource_types_follow_the_same_drawing_rules() -> Test {
+    for kind in ["XObject", "Catalog", "Pages", "Page", "Annot", "Action"] {
+        let mut input = source();
+        let name = input.add_object(Object::Name(kind.as_bytes().to_vec()));
+        let image = input
+            .objects
+            .values_mut()
+            .filter_map(|v| v.as_stream_mut().ok())
+            .find(|s| s.dict.has_type(b"XObject"))
+            .unwrap();
+        image.dict.set("Type", name);
+        for file in [false, true] {
+            let mut doc = Document::new(Vec::new())?;
+            let mut src = match file {
+                #[cfg(feature = "flpdf")]
+                true => {
+                    let mut bytes = Vec::new();
+                    input.save_to(&mut bytes)?;
+                    doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
+                }
+                #[cfg(not(feature = "flpdf"))]
+                true => continue,
+                false => doc.pdf_source(&input, Limits::default())?,
+            };
+            let result = doc.import_page(&mut src, 0);
+            if kind == "XObject" {
+                result?;
+            } else {
+                let error = result.expect_err("accepted non-drawing resource");
+                assert_eq!(
+                    error.to_string(),
+                    "non-drawing PDF resource",
+                    "{kind} with file={file}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

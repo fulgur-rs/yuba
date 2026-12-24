@@ -269,7 +269,7 @@ const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 
 enum PlaneData<'a> {
     Jpeg(&'a [u8]),
-    Png(&'a mut dyn Read),
+    Png { samples: &'a mut dyn Read, bits: u8 },
     Deflated(&'a [u8]),
     Samples(&'a mut dyn Read),
 }
@@ -473,14 +473,17 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
-        let predictor = matches!(data, PlaneData::Png(_)).then_some(space.channels);
+        let (bits, predictor) = match data {
+            PlaneData::Png { bits, .. } => (i32::from(bits), Some(space.channels)),
+            _ => (self.depth as i32, None),
+        };
         let (id, ()) = writer.stream(
             |dict| {
                 dict.pair(Name(b"Type"), Name(b"XObject"))
                     .pair(Name(b"Subtype"), Name(b"Image"))
                     .pair(Name(b"Width"), self.width as i32)
                     .pair(Name(b"Height"), self.height as i32)
-                    .pair(Name(b"BitsPerComponent"), self.depth as i32);
+                    .pair(Name(b"BitsPerComponent"), bits);
                 space.write(
                     dict.insert(Name(b"ColorSpace"))
                         .start::<pdf_writer::writers::ColorSpace>(),
@@ -506,8 +509,8 @@ impl ImagePlane {
                         d.pair(Name(b"Predictor"), 15)
                             .pair(Name(b"Columns"), self.width as i32)
                             .pair(Name(b"Colors"), channels as i32);
-                        if self.depth == Depth::Sixteen {
-                            d.pair(Name(b"BitsPerComponent"), 16);
+                        if bits != 8 {
+                            d.pair(Name(b"BitsPerComponent"), bits);
                         }
                     };
                     let entry = dict.insert(Name(b"DecodeParms"));
@@ -530,7 +533,9 @@ impl ImagePlane {
                 PlaneData::Jpeg(mut bytes) => {
                     crate::stream_data::copy(&mut bytes, out, true, false)
                 }
-                PlaneData::Png(samples) => crate::stream_data::copy(samples, out, ascii, false),
+                PlaneData::Png { samples, .. } => {
+                    crate::stream_data::copy(samples, out, ascii, false)
+                }
                 PlaneData::Samples(samples) => crate::stream_data::copy(samples, out, ascii, true),
                 PlaneData::Deflated(_) => unreachable!(),
             },

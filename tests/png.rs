@@ -571,3 +571,221 @@ fn large_opaque_rgba_validates_trailer_and_limits_before_reuse()
     assert!(!doc.finish()?.windows(6).any(|w| w == b"/SMask"));
     Ok(())
 }
+
+fn packed_gray(bits: u8, compressed: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(
+        &mut out,
+        b"IHDR",
+        &[0, 0, 0, 5, 0, 0, 0, 2, bits, 0, 0, 0, 0],
+    );
+    for part in compressed.chunks(3) {
+        chunk(&mut out, b"IDAT", part);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn render_packed(bits: u8, ascii: bool) -> std::io::Result<Vec<u8>> {
+    // Five pixels per row. Nonzero padding bits are not samples.
+    let (row, gray): (&[u8], u8) = match bits {
+        1 => (&[0b0011_1111], 255),
+        2 => (&[0b0000_0111, 0xff], 85),
+        4 => (&[0, 0x5f, 0xff], 85),
+        _ => unreachable!(),
+    };
+    let mut raw = vec![0];
+    raw.extend(row);
+    raw.push(2);
+    raw.extend(vec![0; row.len()]);
+    let compressed = zip(&raw);
+    let mut doc = if ascii {
+        Document::new_ascii(Vec::new(), (1, 4))?
+    } else {
+        Document::with_header(Vec::new(), (1, 4), false)?
+    };
+    let id = doc.register_image(&packed_gray(bits, &compressed), ImageLimits::default())?;
+    assert_eq!(
+        id,
+        doc.register_pixels(5, 2, PixelFormat::Gray, &[0, 0, gray, 255, 255].repeat(2))?
+    );
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(
+        text.matches(&format!("/BitsPerComponent {bits}")).count(),
+        2
+    );
+    assert!(text.contains("/Columns 5"));
+    assert!(text.contains("/Predictor 15"));
+    if ascii {
+        assert!(pdf.is_ascii());
+    } else {
+        assert!(pdf.windows(compressed.len()).any(|p| p == compressed));
+    }
+    Ok(pdf)
+}
+
+#[test]
+fn packed_gray_keeps_compression_and_expanded_pixel_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    for bits in [1, 2, 4] {
+        for ascii in [false, true] {
+            let mut pdf = flpdf::Pdf::open_with_options(
+                Cursor::new(render_packed(bits, ascii)?),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn packed_gray_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    for bits in [1, 2, 4] {
+        for ascii in [false, true] {
+            let middle = if bits == 1 { 255 } else { 85 };
+            common::check_pixels(
+                render_packed(bits, ascii)?,
+                100,
+                40,
+                &[
+                    (10, 10, [0; 3]),
+                    (50, 10, [middle; 3]),
+                    (50, 30, [middle; 3]),
+                    (90, 30, [255; 3]),
+                ],
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_gray_checks_rows_and_budget_without_caching() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_image_cache_limit(Some(0));
+    let before = doc.stats().objects;
+    let data = packed_gray(1, &zip(&[0, 0x38, 2, 0]));
+    let mut limits = ImageLimits::default();
+    limits.max_alloc = Some(9);
+    assert!(doc.register_image(&data, limits).is_err());
+    for invalid in [&[0, 0, 0][..], &[0, 0, 0, 0, 0], &[5, 0, 0, 0]] {
+        assert!(
+            doc.register_image(&packed_gray(1, &zip(invalid)), Default::default())
+                .is_err()
+        );
+    }
+    assert_eq!(before, doc.stats().objects);
+    let id = doc.register_image(&data, Default::default())?;
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    assert!(String::from_utf8_lossy(&doc.finish()?).contains("/Predictor 15"));
+    Ok(())
+}
+
+#[test]
+fn packed_gray_color_key_keeps_transparency() -> std::io::Result<()> {
+    let mut data = packed_gray(1, &zip(&[0, 0x38, 2, 0]));
+    let mut key = Vec::new();
+    chunk(&mut key, b"tRNS", &[0, 0]);
+    data.splice(33..33, key);
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_image(&data, Default::default())?;
+    assert_eq!(
+        id,
+        doc.register_pixels(
+            5,
+            2,
+            PixelFormat::GrayAlpha,
+            &[0, 0, 0, 0, 255, 255, 255, 255, 255, 255].repeat(2)
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn packed_gray_matches_all_intensities_across_buffer_boundaries() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let width = 16387usize;
+    for bits in [1usize, 2, 4] {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = (width as u32).to_be_bytes().to_vec();
+        header.extend([0, 0, 0, 1, bits as u8, 0, 0, 0, 0]);
+        chunk(&mut data, b"IHDR", &header);
+        let mut row = vec![0; 1 + (width * bits).div_ceil(8)];
+        let mask = (1 << bits) - 1;
+        let mut raw = Vec::new();
+        for i in 0..width {
+            let value = i & mask;
+            row[1 + i * bits / 8] |= (value << (8 - bits - i * bits % 8)) as u8;
+            raw.push((value * 255 / mask) as u8);
+        }
+        chunk(&mut data, b"IDAT", &zip(&row));
+        chunk(&mut data, b"IEND", &[]);
+        let id = doc.register_pixels(width as u32, 1, PixelFormat::Gray, &raw)?;
+        assert_eq!(doc.register_image(&data, Default::default())?, id);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn archival_packed_gray_retains_profile() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A1b),
+            ua1: false,
+        },
+        verifier,
+    )?;
+    let mut profile = b"Profile\0\0".to_vec();
+    profile.extend(zip(yuba::SGRAY));
+    let mut icc = Vec::new();
+    chunk(&mut icc, b"iCCP", &profile);
+    for bits in [1, 2, 4] {
+        let mut data = packed_gray(
+            bits,
+            &zip(&vec![0; 2 * (1 + (5 * bits as usize).div_ceil(8))]),
+        );
+        data.splice(33..33, icc.iter().copied());
+        doc.clear_image_cache();
+        let id = doc.register_image(&data, Default::default())?;
+        let options = yuba::ImageOptions {
+            profile: Some(doc.register_icc_profile(yuba::SGRAY)?),
+            interpolate: false,
+        };
+        assert_eq!(
+            id,
+            doc.register_pixels_with_options(5, 2, PixelFormat::Gray, &[0; 10], options)?
+        );
+        let mut page = doc.start_page(100., 40.)?;
+        page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+        page.finish()?;
+    }
+    let (_, issues) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("Grayscale"),
+            created: Some("2026-02-01".parse()?),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}

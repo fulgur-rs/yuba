@@ -26,6 +26,7 @@ pub mod layout;
 mod number_tree;
 mod tagging;
 pub use labels::{NumberingStyle, PageLabel};
+pub use tagging::Span;
 pub use tagging::{
     AnnotationParent, AnnotationSlot, AnnotationTag, ArtifactSubtype, ArtifactType, ContentId,
     DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, TableHeaderScope,

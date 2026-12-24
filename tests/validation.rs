@@ -2662,3 +2662,79 @@ fn mixed_writing_diagnostics_identify_the_font_that_introduced_the_issue() -> io
     }
     Ok(())
 }
+
+fn check_span_language(verifier: impl Verifier, language: &str) -> io::Result<Vec<Diagnostic>> {
+    use yuba::{Role, Span, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let p = doc.tag(Some(&root), Tag::new(Role::P))?;
+    for i in 1..=3 {
+        let mut page = doc.start_page(100., 100.)?;
+        page.set_source(SourceId::new(100 + i));
+        let span = Span {
+            language: Some(if i == 1 { "ja" } else { language }),
+            expanded: Some("Portable Document Format"),
+            ..Default::default()
+        };
+        let pending = if i == 2 {
+            Some(page.begin_deferred_span(span)?)
+        } else {
+            page.begin_span(&p, span)?;
+            None
+        };
+        page.content().rect(0., 0., 10., 5.).fill_nonzero();
+        page.end_mark()?;
+        page.finish()?;
+        if let Some(id) = pending {
+            doc.attach_tag(&p, &id)?;
+        }
+    }
+    doc.close_tag(&p)?;
+    doc.set_source(None);
+    let metadata = Metadata {
+        title: Some("PDF"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let mut sites = Vec::new();
+    let (pdf, issues) = doc.finish_checked_with_locations(
+        &metadata,
+        Mode::Report,
+        |_| {},
+        |issue, location| {
+            if issue.rule == "yuba.span-language" {
+                sites.push(location);
+            }
+        },
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&pdf).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    if language == "en_US" {
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].source, SourceId::new(102));
+        assert_eq!(sites[0].page, Some(2));
+        assert!(sites[0].object.is_some());
+    }
+    Ok(issues)
+}
+
+#[test]
+fn span_language_diagnostics_survive_deferred_attachment() -> io::Result<()> {
+    assert!(check_span_language(Accept(io::sink()), "es-419")?.is_empty());
+    let issues = check_span_language(Accept(io::sink()), "en_US")?;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].rule, "yuba.span-language");
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_span_language_diagnostics() -> io::Result<()> {
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let issues = check_span_language(verifier, "es-419")?;
+    assert!(issues.is_empty(), "{issues:?}");
+    Ok(())
+}

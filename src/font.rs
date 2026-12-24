@@ -887,6 +887,10 @@ impl<W: Write> Page<'_, W> {
         } else {
             None
         };
+        // A marked Span can replace several runs at once. Nested replacements
+        // would split its extraction range. Keep recording ToUnicode below.
+        let outer_text = self.drawing.marks.actual_text;
+        let actual_text = actual_text.filter(|_| !outer_text);
         if let Some(text) = actual_text {
             self.drawing
                 .content
@@ -1004,8 +1008,8 @@ impl<W: Write> Page<'_, W> {
             };
             // A cluster may include both text and Form XObjects. Keep
             // its BDC/EMC pair outside all the constituent text objects.
-            let open_mark = alternate || (continues && !in_cluster);
-            let close_mark = alternate || (in_cluster && !continues);
+            let open_mark = !outer_text && (alternate || (continues && !in_cluster));
+            let close_mark = !outer_text && (alternate || (in_cluster && !continues));
             if open_mark {
                 pending.flush(content);
                 if layered && in_text {

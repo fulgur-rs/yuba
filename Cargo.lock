@@ -1290,6 +1290,7 @@ name = "yuba"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "brotli-decompressor",
  "crc32fast",
  "flate2",
  "flpdf",

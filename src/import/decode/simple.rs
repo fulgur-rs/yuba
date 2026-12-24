@@ -6,14 +6,6 @@ fn whitespace(c: u8) -> bool {
     matches!(c, 0 | 9 | 10 | 12 | 13 | 32)
 }
 
-fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
-    *left = left
-        .checked_sub(bytes.len())
-        .ok_or_else(|| invalid("page contents exceed decode budget"))?;
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
 pub(super) fn hex(input: &[u8], out: &mut Vec<u8>, mut left: usize) -> Result<()> {
     const DIGIT: [u8; 256] = {
         let mut table = [u8::MAX; 256];

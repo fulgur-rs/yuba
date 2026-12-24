@@ -39,13 +39,6 @@ pub struct RadioOptions<'a> {
     pub mapping_name: Option<&'a str>,
 }
 
-fn validate(value: &str) -> Result<()> {
-    if value.trim().is_empty() || value == "Off" || value.chars().any(char::is_control) {
-        return Err(invalid("invalid radio button value"));
-    }
-    Ok(())
-}
-
 impl<W: Write> Document<W> {
     /// Start a radio field. Each [Page::radio_button] supplies its own value.
     /// The reserved name "Off" represents no selection.
@@ -60,7 +53,7 @@ impl<W: Write> Document<W> {
             return Err(invalid("missing radio field label or mapping name"));
         }
         for v in [options.value, options.default_value].into_iter().flatten() {
-            validate(v)?;
+            super::validate_button_value(v)?;
         }
         if options.in_unison && self.version() < (1, 5) {
             return Err(invalid("radio buttons in unison require PDF 1.5"));
@@ -128,7 +121,7 @@ impl<W: Write> Page<'_, W> {
             return Err(invalid("missing radio button label"));
         }
         widget_bounds(area)?;
-        validate(value)?;
+        super::validate_button_value(value)?;
         let State::Radio {
             pending_value,
             pending_default,

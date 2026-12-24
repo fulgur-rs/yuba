@@ -6,7 +6,7 @@ mod text;
 use crate::{Document, Page, TagId, Writer, invalid};
 use pdf_writer::{
     Name, Rect, Ref, TextStr,
-    types::{AnnotationFlags, AnnotationType, CheckBoxState, FieldType},
+    types::{AnnotationFlags, AnnotationType, FieldFlags, FieldType},
 };
 pub use radio::{RadioGroup, RadioOptions};
 use std::{
@@ -36,7 +36,38 @@ pub struct FieldGroup(Handle);
 
 /// A checkbox value shared by one or more widget annotations.
 #[derive(Clone, Debug)]
-pub struct Checkbox(Handle, bool);
+pub struct Checkbox {
+    handle: Handle,
+    checked: bool,
+    on_value: Option<Arc<str>>,
+}
+
+/// Initial and reset states and submission settings of a checkbox.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckboxOptions<'a> {
+    /// Initially selected when true.
+    pub checked: bool,
+    /// Restore the initial state when omitted.
+    pub default_checked: Option<bool>,
+    /// Checked state as a UTF-8 PDF name. Defaults to "Yes".
+    /// The name "Off" is reserved for the unchecked state.
+    pub on_value: Option<&'a str>,
+    /// Alternative field name for exporting data.
+    pub mapping_name: Option<&'a str>,
+    /// Prevent interactive changes.
+    pub read_only: bool,
+    /// Require the field for submission.
+    pub required: bool,
+    /// Exclude the field from submission.
+    pub no_export: bool,
+}
+
+fn validate_button_value(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value == "Off" || value.chars().any(char::is_control) {
+        return Err(invalid("invalid button value"));
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(crate) struct Fields {
@@ -124,23 +155,57 @@ impl<W: Write> Document<W> {
         label: &str,
         checked: bool,
     ) -> Result<Checkbox> {
-        if label.trim().is_empty() {
-            return Err(invalid("missing checkbox label"));
+        self.checkbox_with_options(
+            parent,
+            name,
+            label,
+            CheckboxOptions {
+                checked,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Define a checkbox with a custom checked name or a distinct reset state.
+    /// All placements share the value. Place at least one with [Page::checkbox].
+    pub fn checkbox_with_options(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        label: &str,
+        options: CheckboxOptions<'_>,
+    ) -> Result<Checkbox> {
+        if label.trim().is_empty() || options.mapping_name.is_some_and(|s| s.trim().is_empty()) {
+            return Err(invalid("missing checkbox label or mapping name"));
         }
-        self.field(parent, name, |f| {
-            let state = || {
-                if checked {
-                    CheckBoxState::Yes
-                } else {
-                    CheckBoxState::Off
-                }
-            };
+        let on = options.on_value.unwrap_or("Yes");
+        validate_button_value(on)?;
+        let state = |checked| Name(if checked { on.as_bytes() } else { b"Off" });
+        let mut flags = FieldFlags::empty();
+        flags.set(FieldFlags::READ_ONLY, options.read_only);
+        flags.set(FieldFlags::REQUIRED, options.required);
+        flags.set(FieldFlags::NO_EXPORT, options.no_export);
+        let handle = self.field(parent, name, |f| {
             f.field_type(FieldType::Button)
-                .alternate_name(TextStr(label))
-                .checkbox_value(state())
-                .checkbox_default_value(state());
+                .alternate_name(TextStr(label));
+            // The typed checkbox setters only accept Yes and Off.
+            f.pair(Name(b"V"), state(options.checked));
+            f.pair(
+                Name(b"DV"),
+                state(options.default_checked.unwrap_or(options.checked)),
+            );
+            if !flags.is_empty() {
+                f.field_flags(flags);
+            }
+            if let Some(mapping) = options.mapping_name {
+                f.mapping_name(TextStr(mapping));
+            }
+        })?;
+        Ok(Checkbox {
+            handle,
+            checked: options.checked,
+            on_value: options.on_value.map(Into::into),
         })
-        .map(|h| Checkbox(h, checked))
     }
 }
 
@@ -161,9 +226,16 @@ impl<W: Write> Page<'_, W> {
     /// pass the structure element for this widget. Repeated placements share
     /// the field value and the two appearance streams.
     pub fn checkbox(&mut self, field: &Checkbox, area: Rect, tag: Option<&TagId>) -> Result<Ref> {
-        let index = field.0.index(&self.doc.owner)?;
+        let index = field.handle.index(&self.doc.owner)?;
         widget_bounds(area)?;
-        self.button(index, area, tag, "Yes", field.1, None)
+        self.button(
+            index,
+            area,
+            tag,
+            field.on_value.as_deref().unwrap_or("Yes"),
+            field.checked,
+            None,
+        )
     }
 
     fn button(

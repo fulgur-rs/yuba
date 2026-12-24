@@ -2193,6 +2193,7 @@ mod inline;
 
 #[derive(Clone, Copy, Debug)]
 enum Paint {
+    NestedProperty,
     Path,
     Text,
     Image,
@@ -2200,7 +2201,8 @@ enum Paint {
     AfterInline,
 }
 
-const PAINT_CASES: [Paint; 5] = [
+const PAINT_CASES: [Paint; 6] = [
+    Paint::NestedProperty,
     Paint::Path,
     Paint::Text,
     Paint::Image,
@@ -2243,6 +2245,14 @@ fn ua_paint(
         }
         page.flush_content()?;
         match paint {
+            Paint::NestedProperty => {
+                // A private dictionary in the property list cannot tag the path.
+                page.content().op("/Span << /Private << /MCID 0 >> >> BDC");
+                page.content()
+                    .rect(8., 8., 10., 10.)
+                    .stroke()
+                    .end_marked_content();
+            }
             Paint::Path | Paint::AfterInline => {
                 page.content().rect(8., 8., 10., 10.).stroke();
             }

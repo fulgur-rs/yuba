@@ -50,6 +50,63 @@ struct Sequence {
     opaque: bool,
 }
 
+// Names may contain #XX escapes. Avoid allocating a decoded string for
+// every marked-content sequence, including names supplied via Content::op.
+fn named(mut name: &[u8], expected: &[u8]) -> bool {
+    if name.len() <= expected.len() {
+        return name == expected;
+    }
+    for &byte in expected {
+        match name {
+            [b'#', hi, lo, rest @ ..]
+                if char::from(*hi).to_digit(16) == Some(u32::from(byte >> 4))
+                    && char::from(*lo).to_digit(16) == Some(u32::from(byte & 15)) =>
+            {
+                name = rest;
+            }
+            [c, rest @ ..] if *c == byte => name = rest,
+            _ => return false,
+        }
+    }
+    name.is_empty()
+}
+
+// Consume an inline property list after its opening <<. Only a top-level
+// key with a nonnegative integer value identifies marked content. Skip
+// compound values as one operand without recursion or a nesting stack.
+fn has_mcid(bytes: &mut &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut key = None;
+    let mut found = false;
+    while !bytes.is_empty() {
+        let token = next(bytes);
+        match token {
+            [b'%', ..] | [0] => continue,
+            b">>" if depth == 0 => return found,
+            b">>" | b"]" => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            b"<<" | b"[" => {
+                depth += 1;
+                key = None;
+            }
+            _ if depth != 0 => {}
+            _ => match key.take() {
+                None => key = Some(named(token, b"/MCID")),
+                Some(true) => {
+                    found |= std::str::from_utf8(token)
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .is_some_and(|id| id >= 0);
+                }
+                Some(false) => {}
+            },
+        }
+    }
+    false
+}
+
 impl Sequence {
     fn scope(&self) -> Scope {
         Scope(u8::from(self.tag != 0) | (u8::from(self.artifact != 0) << 1))
@@ -62,11 +119,22 @@ impl Sequence {
         mut place: impl FnMut(Ref, Scope, bool),
     ) -> Paint {
         let mut paint = Paint::default();
-        let mut properties = false;
         let mut mcid = false;
-        let mut name = &[][..];
+        let mut name = None;
+        let mut tag = None;
         while !self.opaque && !bytes.is_empty() {
-            match next(&mut bytes) {
+            let op = next(&mut bytes);
+            match op {
+                [b'%', ..] | [0] => continue,
+                [b'/', rest @ ..] => {
+                    // In /Tag /Properties BDC the first name is the tag.
+                    tag = name.replace(rest);
+                    continue;
+                }
+                b"<<" => {
+                    mcid = has_mcid(&mut bytes);
+                    continue;
+                }
                 b"BI" => {
                     paint.add(self.scope());
                     match crate::inline_image::after(bytes) {
@@ -76,45 +144,34 @@ impl Sequence {
                 }
                 b"BMC" | b"BDC" => {
                     // ActualText alone does not connect text to the tree.
-                    if self.tag != 0 || mcid {
+                    if self.tag != 0 || (op == b"BDC" && mcid) {
                         self.tag += 1;
                     }
-                    if self.artifact != 0 || name == b"Artifact" {
+                    if self.artifact != 0 || tag.or(name).is_some_and(|n| named(n, b"Artifact")) {
                         self.artifact += 1;
                     }
-                    properties = false;
-                    mcid = false;
-                    name = &[];
                 }
                 b"EMC" => {
                     self.tag = self.tag.saturating_sub(1);
                     self.artifact = self.artifact.saturating_sub(1);
                 }
-                b"<<" => properties = true,
-                b"/MCID" if properties => mcid = true,
-                [b'/', rest @ ..] if !properties => name = rest,
-                b"DP" => {
-                    properties = false;
-                    mcid = false;
-                    name = &[];
-                }
-                b"Do" => {
-                    match lookup(name) {
-                        Some(Object::Image) => paint.add(self.scope()),
-                        Some(Object::Form(id, coverage)) => {
-                            if let Some(bits) = coverage {
-                                paint.placed(Paint(bits), self.scope());
-                            }
-                            place(id, self.scope(), coverage.is_none());
+                b"Do" => match name.and_then(&lookup) {
+                    Some(Object::Image) => paint.add(self.scope()),
+                    Some(Object::Form(id, coverage)) => {
+                        if let Some(bits) = coverage {
+                            paint.placed(Paint(bits), self.scope());
                         }
-                        None => {}
+                        place(id, self.scope(), coverage.is_none());
                     }
-                    name = &[];
-                }
+                    None => {}
+                },
                 b"sh" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"Tj"
                 | b"TJ" | b"'" | b"\"" => paint.add(self.scope()),
                 _ => {}
             }
+            tag = None;
+            name = None;
+            mcid = false;
         }
         paint
     }
@@ -322,6 +379,42 @@ mod tests {
             |_| None,
         );
         assert_eq!(checks.unmarked, Some(1));
+    }
+
+    #[test]
+    fn only_direct_mcid_integer_properties_cover_paint() {
+        for (properties, tagged) in [
+            ("/Type /MCID", false),
+            ("/Private << /MCID 1 >>", false),
+            ("/Private [ /MCID 1 << /MCID 2 >> ]", false),
+            ("/MCID (1)", false),
+            ("/MCID -1", false),
+            ("/MCID 1.0", false),
+            ("/MCID null", false),
+            ("/Private [ << /Foo 3 >> ] /MCID % comment\n +1", true),
+            ("/Type /MCID /MC#49D 0", true),
+        ] {
+            let mut checks = ContentChecks::default();
+            let stream = format!("/Span << {properties} >> BDC S EMC");
+            checks.page(stream.as_bytes(), 0, true, |_| None);
+            assert_eq!(checks.unmarked.is_none(), tagged, "{properties}");
+        }
+    }
+
+    #[test]
+    fn named_properties_are_not_marked_content_tags() {
+        for (stream, artifact) in [
+            ("/Artifact /Props BDC S EMC", true),
+            ("/Span /Artifact BDC S EMC", false),
+            ("/ /Artifact BDC S EMC", false),
+            ("/Art#69fact % comment\n BMC S EMC", true),
+            ("/Artifact cs /Span BMC S EMC", false),
+            ("/Artifact << /Kind /Other >> DP /Span BMC S EMC", false),
+        ] {
+            let mut checks = ContentChecks::default();
+            checks.page(stream.as_bytes(), 0, true, |_| None);
+            assert_eq!(checks.unmarked.is_none(), artifact, "{stream}");
+        }
     }
 
     #[test]

@@ -64,7 +64,13 @@ fn emits_page_before_finish() {
     doc.finish().unwrap();
     let mut bytes = data.take();
     let mut pdf = strict(bytes.clone()).unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        2
+    );
     for (id, entry) in pdf.get_xref_table() {
         if let XrefEntry::Uncompressed { offset } = entry {
             assert!(
@@ -94,7 +100,13 @@ fn bounded_tree() {
             doc.start_page(100., 100.).unwrap().finish().unwrap();
         }
         let mut pdf = strict(doc.finish().unwrap()).unwrap();
-        assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), n);
+        assert_eq!(
+            flpdf::PageDocumentHelper::new(&mut pdf)
+                .get_all_pages()
+                .unwrap()
+                .len(),
+            n
+        );
         assert!(!pdf.any_warnings());
     }
 }
@@ -144,8 +156,10 @@ fn deferred_objects_and_custom_pages() {
     let pdf = doc.finish().unwrap();
     assert!(pdf.starts_with(b"%PDF-1.4"));
     let mut reader = strict(pdf).unwrap();
-    let pages = flpdf::pages::page_refs(&mut reader).unwrap();
-    assert_eq!(pages[0].number, first.get() as u32);
+    let pages = flpdf::PageDocumentHelper::new(&mut reader)
+        .get_all_pages()
+        .unwrap();
+    assert_eq!(pages[0].object_ref().unwrap().number, first.get() as u32);
     assert_eq!(pages.len(), 2);
 }
 
@@ -161,7 +175,13 @@ fn forward_form() {
     footer.content().rect(0., 0., 20., 10.).stroke();
     footer.finish_as_form(form).unwrap();
     let mut reader = strict(doc.finish().unwrap()).unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut reader).unwrap().len(), 1);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut reader)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -204,7 +224,13 @@ fn split_page_delivers_before_page_end() {
     assert_eq!(text.matches("endstream").count(), 2);
     assert!(text.contains("/Contents ["));
     let mut reader = strict(bytes).unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut reader).unwrap().len(), 1);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut reader)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(!reader.any_warnings());
 }
 
@@ -357,7 +383,13 @@ fn tagged_text_arrives_before_structure_and_late_characters() {
     );
     assert_eq!(text.matches("P (block)").count(), 1);
     let mut pdf = strict(bytes).unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(!pdf.any_warnings());
 }
 
@@ -527,7 +559,12 @@ fn explicit_link_reaches_pipe_before_destination_page() -> Result<(), Box<dyn st
     page.finish()?;
     doc.finish()?;
     let mut pdf = strict(data.take())?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 2);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        2
+    );
     Ok(())
 }
 

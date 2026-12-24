@@ -43,7 +43,12 @@ fn shared_destination_can_follow_links_and_bookmarks() -> Result<(), Box<dyn std
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 3);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        3
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }

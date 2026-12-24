@@ -241,6 +241,8 @@ pub struct Document<W: Write> {
     font_issues: Option<Box<validation::FontIssues>>,
     font_index: Option<Box<font::Index>>,
     standard_fonts: std::collections::BTreeMap<StandardFont, Ref>,
+    // Empty TJ scratch between runs, at most 127 adjustments per string.
+    glyph_adjustments: Vec<(usize, f32)>,
     glyph_image_limits: ImageLimits,
     colr_limits: ColrLimits,
     #[cfg(feature = "svg")]
@@ -312,6 +314,7 @@ impl<W: Write> Document<W> {
             font_issues: None,
             font_index: None,
             standard_fonts: Default::default(),
+            glyph_adjustments: Vec::new(),
             glyph_image_limits: Default::default(),
             colr_limits: Default::default(),
             #[cfg(feature = "svg")]

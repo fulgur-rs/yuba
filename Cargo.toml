@@ -24,7 +24,7 @@ svgtypes = { version = "0.16.1", optional = true }
 brotli-decompressor = { version = "5", optional = true }
 lopdf = { version = "0.45", optional = true, default-features = false }
 weezl = { version = "0.2.1", optional = true }
-flpdf = { version = "0.10", optional = true }
+flpdf = { version = "0.11", optional = true }
 resvg = { version = "0.48.1", optional = true, default-features = false, features = ["text", "raster-images"] }
 usvg = { version = "0.48.1", optional = true, default-features = false, features = ["text"] }
 roxmltree = { version = "0.21", optional = true }
@@ -44,7 +44,7 @@ ttf-parser = "0.25.1"
 tiny-skia-path = "0.12.0"
 
 [dev-dependencies]
-flpdf = "0.10"
+flpdf = "0.11"
 crc32fast = "1"
 
 [[example]]

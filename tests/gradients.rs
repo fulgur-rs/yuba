@@ -668,7 +668,12 @@ fn resources_can_be_registered_after_page_flush() -> Result<(), Box<dyn std::err
             ..Default::default()
         },
     )?;
-    assert_eq!(flpdf::pages::page_refs(&mut pdf)?.len(), 1);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()?
+            .len(),
+        1
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }
@@ -748,7 +753,13 @@ fn bounded_paint_indexes_preserve_handles_and_color_lock() -> std::io::Result<()
         },
     )
     .unwrap();
-    assert_eq!(flpdf::pages::page_refs(&mut pdf).unwrap().len(), 21);
+    assert_eq!(
+        flpdf::PageDocumentHelper::new(&mut pdf)
+            .get_all_pages()
+            .unwrap()
+            .len(),
+        21
+    );
     assert!(!pdf.any_warnings());
     Ok(())
 }

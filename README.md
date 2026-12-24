@@ -321,6 +321,26 @@ Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add childr
 
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.
 
+Use `Document::set_tag_layout` or `Page::set_tag_layout` once per open tag to describe reflow, text orientation, decoration, ruby annotations or table geometry. For example, a paragraph with vertical Japanese text can carry the following reading direction.
+
+```rust
+use yuba::{Document, Role, Tag, layout::{Layout, WritingMode}};
+
+fn vertical_paragraph(
+    doc: &mut Document<impl std::io::Write>,
+    parent: &yuba::TagId,
+) -> std::io::Result<yuba::TagId> {
+    let paragraph = doc.tag(Some(parent), Tag::new(Role::P))?;
+    doc.set_tag_layout(&paragraph, &Layout {
+        writing_mode: Some(WritingMode::TtbRtl),
+        ..Default::default()
+    })?;
+    Ok(paragraph)
+}
+```
+
+These attributes describe the logical content. Set the writing mode for drawing separately. Yuba serializes the layout dictionary at the time of the call and keeps one reference until the tag closes. Pass the returned handle to `doc.reuse_tag_layout(&another_tag, &layout_id)?` to share it across elements and pages, even after closing the first tag. A layout can coexist with table, list or print field attributes. Use PDF 1.5 or later for decoration and ruby, 1.6 for columns and 2.0 for text position.
+
 Use `Tag::new(Role::Note)` for footnotes and endnotes. Each note receives a unique document ID in the same `IDTree` as table headers. The index retains one object reference per note after closing its tag. Check the count with `doc.stats().note_ids`.
 
 In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { id, headers }))`. Each header cell (`TH`) needs a unique, nonempty document-wide `id`. For header and data cells (`TD`), list same-table header IDs in reading order in `headers`. Forward references across pages are allowed. Unresolved IDs fail at finalization. After closing cells, Yuba retains table and header references per ID and writes the `IDTree` at finalization. In `doc.stats()`, `table_header_ids` counts distinct IDs, `table_header_id_bytes` counts key bytes and `pending_table_headers` counts unresolved IDs. Key bytes exclude index overhead and open tag attributes.

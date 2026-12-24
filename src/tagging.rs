@@ -12,7 +12,7 @@ pub use pdf_writer::types::{
 use pdf_writer::{
     Name, Ref, Str, TextStr,
     types::TabOrder,
-    writers::{Annotation, StructTreeRoot},
+    writers::{Annotation, Attributes, StructTreeRoot},
 };
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,14 @@ use std::{
 /// Document-local handle. Clones become unusable when the element is closed.
 #[derive(Clone, Debug)]
 pub struct TagId {
+    owner: Arc<()>,
+    id: Ref,
+}
+
+/// A serialized layout dictionary. It can be reused in this document even
+/// after closing the original tag. No column slices or drawing data are held.
+#[derive(Debug, Clone)]
+pub struct TagLayoutId {
     owner: Arc<()>,
     id: Ref,
 }
@@ -350,6 +358,7 @@ struct Element {
     logical_role: Role,
     table: Option<Ref>,
     tag: Tag,
+    layout: Option<Ref>,
     children: Vec<Child>,
     trailing_annotations: usize,
 }
@@ -381,20 +390,6 @@ impl Element {
             if let Some(s) = &self.tag.actual_text {
                 node.actual_text(TextStr(s));
             }
-            if let Some(numbering) = self.tag.numbering {
-                node.attributes().push().list().list_numbering(numbering);
-            }
-            if let Some(field) = &self.tag.print_field {
-                let mut attrs = node.attributes();
-                let mut control = attrs.push().field();
-                control.role(field.role);
-                if let Some(state) = field.checked {
-                    control.checked(state, pdf2);
-                }
-                if let Some(description) = &field.description {
-                    control.description(TextStr(description));
-                }
-            }
             let headers = self.tag.table_headers.as_deref();
             if let Some(name) = headers.and_then(|h| h.id.as_ref()) {
                 node.id(Str(name.as_bytes()));
@@ -402,27 +397,53 @@ impl Element {
                 node.id(Str(&note_id(id)));
             }
             let names = headers.map_or(&[][..], |h| h.headers.as_slice());
-            if !names.is_empty()
+            let has_cell = !names.is_empty()
                 || self.tag.scope.is_some()
                 || self.tag.col_span != 1
-                || self.tag.row_span != 1
+                || self.tag.row_span != 1;
+            if self.layout.is_some()
+                || self.tag.numbering.is_some()
+                || self.tag.print_field.is_some()
+                || has_cell
             {
-                let mut attrs = node.attributes();
-                let mut cell = attrs.push().table();
-                if !names.is_empty() {
-                    let mut array = cell.headers();
-                    for name in names {
-                        array.item(Str(name.as_bytes()));
+                let mut attrs = node.insert(Name(b"A")).array();
+                if let Some(layout) = self.layout {
+                    attrs.item(layout);
+                }
+                if let Some(numbering) = self.tag.numbering {
+                    attrs
+                        .push()
+                        .start::<Attributes>()
+                        .list()
+                        .list_numbering(numbering);
+                }
+                if let Some(field) = &self.tag.print_field {
+                    let mut control = attrs.push().start::<Attributes>().field();
+                    control.role(field.role);
+                    if let Some(state) = field.checked {
+                        control.checked(state, pdf2);
+                    }
+                    if let Some(description) = &field.description {
+                        control.description(TextStr(description));
                     }
                 }
-                if let Some(scope) = self.tag.scope {
-                    cell.scope(scope);
-                }
-                if self.tag.col_span != 1 {
-                    cell.col_span(self.tag.col_span);
-                }
-                if self.tag.row_span != 1 {
-                    cell.row_span(self.tag.row_span);
+                if has_cell {
+                    let mut cell = attrs.push().start::<Attributes>().table();
+                    if !names.is_empty() {
+                        let mut array = cell.headers();
+                        for name in names {
+                            array.item(Str(name.as_bytes()));
+                        }
+                    }
+                    if let Some(scope) = self.tag.scope {
+                        cell.scope(scope);
+                    }
+                    if self.tag.col_span != 1 {
+                        cell.col_span(self.tag.col_span);
+                    }
+                    if self.tag.row_span != 1 {
+                        cell.row_span(self.tag.row_span);
+                    }
                 }
             }
             if !self.children.is_empty() {
@@ -629,6 +650,54 @@ impl<W: Write> Document<W> {
         self.create_tag(parent, tag, None)
     }
 
+    fn assign_layout(
+        &mut self,
+        tag: &TagId,
+        get: impl FnOnce(&mut Writer<W>) -> Result<Ref>,
+    ) -> Result<Ref> {
+        let element = self
+            .tags
+            .as_mut()
+            .filter(|_| Arc::ptr_eq(&self.owner, &tag.owner))
+            .and_then(|tree| tree.open.get_mut(&tag.id))
+            .ok_or_else(|| invalid("foreign or closed structure element"))?;
+        if element.layout.is_some() {
+            return Err(invalid("element already has layout attributes"));
+        }
+        let id = get(&mut self.writer)?;
+        element.layout = Some(id);
+        Ok(id)
+    }
+
+    /// Describe the layout of an open element once. The dictionary is
+    /// serialized immediately. Only its reference is retained until closure.
+    /// Pass the returned handle to [Self::reuse_tag_layout] on other tags.
+    pub fn set_tag_layout(
+        &mut self,
+        tag: &TagId,
+        layout: &crate::layout::Layout<'_>,
+    ) -> Result<TagLayoutId> {
+        let id = self.assign_layout(tag, |w| {
+            layout.validate(w.version)?;
+            let id = w.reserve()?;
+            w.object(id, |c| layout.write(c.indirect(id).start()))?;
+            Ok(id)
+        })?;
+        Ok(TagLayoutId {
+            owner: self.owner.clone(),
+            id,
+        })
+    }
+
+    /// Apply an existing layout from this document to another open element.
+    pub fn reuse_tag_layout(&mut self, tag: &TagId, layout: &TagLayoutId) -> Result<()> {
+        if !Arc::ptr_eq(&self.owner, &layout.owner) {
+            return Err(invalid("foreign tag layout"));
+        }
+        self.assign_layout(tag, |_| Ok(layout.id))?;
+        Ok(())
+    }
+
     /// Reserve a non-root element after creating the Document root.
     /// Use [Self::add_reserved_annotation] to emit annotations immediately.
     pub fn reserve_annotation_tag(&mut self) -> Result<AnnotationTag> {
@@ -777,6 +846,7 @@ impl<W: Write> Document<W> {
                 logical_role,
                 table,
                 tag,
+                layout: None,
                 trailing_annotations: children.len(),
                 children,
             },
@@ -956,6 +1026,22 @@ impl<W: Write> Page<'_, W> {
         self.check_mark()?;
         self.doc.tag(Some(parent), tag)
     }
+    /// See [Document::set_tag_layout].
+    pub fn set_tag_layout(
+        &mut self,
+        tag: &TagId,
+        layout: &crate::layout::Layout<'_>,
+    ) -> Result<TagLayoutId> {
+        self.check_mark()?;
+        self.doc.set_tag_layout(tag, layout)
+    }
+
+    /// See [Document::reuse_tag_layout].
+    pub fn reuse_tag_layout(&mut self, tag: &TagId, layout: &TagLayoutId) -> Result<()> {
+        self.check_mark()?;
+        self.doc.reuse_tag_layout(tag, layout)
+    }
+
     /// Flush a completed element while the page is still open.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
         self.check_mark()?;

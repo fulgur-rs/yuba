@@ -156,6 +156,7 @@ pub struct Metadata<'a> {
     pub language: Option<&'a str>,
     pub creator: Option<&'a str>,
     pub producer: Option<&'a str>,
+    /// Also used as the modification time unless [Document::set_modified] is called.
     pub created: Option<Timestamp>,
     pub document_id: Option<&'a str>,
     pub instance_id: Option<&'a str>,
@@ -165,12 +166,22 @@ pub struct Metadata<'a> {
 
 #[derive(Default)]
 pub(crate) struct Properties {
+    modified: Option<Timestamp>,
     version_id: Option<String>,
     trapped: Option<bool>,
     fields: std::collections::BTreeMap<String, String>,
 }
 
 impl<W: Write> Document<W> {
+    /// Set or replace the document modification time, even when the creation
+    /// time is unknown. Applies to the information dictionary and XMP when
+    /// emitted. Checked PDF/A-4 output stores dates in XMP alone.
+    pub fn set_modified(&mut self, modified: Timestamp) {
+        self.properties
+            .get_or_insert_with(Default::default)
+            .modified = Some(modified);
+    }
+
     /// Set the XMP revision label independently of the document and instance IDs.
     /// Requires XMP when using [Self::finish_with_metadata].
     pub fn set_version_id(&mut self, id: &str) -> io::Result<()> {
@@ -300,7 +311,8 @@ impl<W: Write> Document<W> {
     ) -> io::Result<Option<pdf_writer::Ref>> {
         let legacy = self.version().0 == 1;
         let authors = (!metadata.authors.is_empty() && legacy).then(|| metadata.authors.join(", "));
-        let keywords = (!metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
+        let keywords =
+            (legacy && !metadata.keywords.is_empty()).then(|| metadata.keywords.join(", "));
         let fields = [
             metadata.title,
             metadata.description,
@@ -310,7 +322,9 @@ impl<W: Write> Document<W> {
             metadata.producer,
         ];
         let properties = self.properties.as_deref();
+        let modified = properties.and_then(|p| p.modified);
         let info = if metadata.created.is_some()
+            || modified.is_some()
             || (legacy && fields.iter().any(Option::is_some))
             || properties.is_some_and(|p| !p.fields.is_empty() || (legacy && p.trapped.is_some()))
         {
@@ -350,10 +364,12 @@ impl<W: Write> Document<W> {
                         info.pair(Name(key.as_bytes()), TextStr(value));
                     }
                 }
-                if let Some(created) = metadata.created {
-                    let date = created.pdf_date();
-                    info.pair(Name(b"CreationDate"), Str(date.as_bytes()))
-                        .pair(Name(b"ModDate"), Str(date.as_bytes()));
+                let created = metadata.created.map(Timestamp::pdf_date);
+                if let Some(date) = &created {
+                    info.pair(Name(b"CreationDate"), Str(date.as_bytes()));
+                }
+                if let Some(date) = modified.map(Timestamp::pdf_date).or(created) {
+                    info.pair(Name(b"ModDate"), Str(date.as_bytes()));
                 }
             })?;
             Some(id)
@@ -404,9 +420,12 @@ impl<'a> Metadata<'a> {
         if let Some(v) = self.producer {
             x.producer(v);
         }
-        if let Some(created) = self.created {
-            let date = created.to_string();
+        let created = self.created.map(|date| date.to_string());
+        if let Some(date) = &created {
             x.element("CreateDate", Namespace::Xmp).value(date.as_str());
+        }
+        let modified = properties.and_then(|p| p.modified);
+        if let Some(date) = modified.map(|date| date.to_string()).or(created) {
             x.element("ModifyDate", Namespace::Xmp).value(date.as_str());
         }
         if let Some(props) = properties {

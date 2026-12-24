@@ -82,6 +82,48 @@ fn hash_gray<const N: usize>(hash: &mut blake3::Hasher, row: &[u8], mut width: u
     }
 }
 
+// Check every index, even when no identity is needed. End-of-row padding
+// has no palette entry and must never participate in validation or hashing.
+fn indexed_row<const N: usize>(
+    mut hash: Option<&mut blake3::Hasher>,
+    row: &[u8],
+    palette: &[[u8; 3]],
+    rgb: &mut Vec<[u8; 3]>,
+    mut width: usize,
+) -> Result<()> {
+    let bits = 8 / N;
+    let mask = 255 >> (8 - bits);
+    if hash.is_none() && palette.len() == 1 << bits {
+        return Ok(());
+    }
+    // Batch BLAKE3 updates and reuse up to 24 KiB across scanlines.
+    rgb.resize(width.min(8192).next_multiple_of(N), [0; 3]);
+    for chunk in row.chunks(rgb.len() / N) {
+        let count = width.min(rgb.len());
+        let (full, tail) = rgb[..count].as_chunks_mut::<N>();
+        let lookup = |byte: u8, i: usize| {
+            let index = (byte >> ((N - 1 - i) * bits)) & mask;
+            palette
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| invalid("invalid PNG palette index"))
+        };
+        for (&byte, pixels) in chunk.iter().zip(full.iter_mut()) {
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                *pixel = lookup(byte, i)?;
+            }
+        }
+        for (i, pixel) in tail.iter_mut().enumerate() {
+            *pixel = lookup(chunk[full.len()], i)?;
+        }
+        if let Some(h) = hash.as_deref_mut() {
+            h.update(rgb[..count].as_flattened());
+        }
+        width -= count;
+    }
+    Ok(())
+}
+
 impl<W: Write> Document<W> {
     pub(super) fn direct_png(
         &mut self,
@@ -113,8 +155,14 @@ impl<W: Write> Document<W> {
             .check_dimensions(width, height)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let bits = header.bit_depth as u8;
+        let indexed = header.color_type == png::ColorType::Indexed;
+        if indexed && options.interpolate {
+            return Ok(None);
+        }
         let depth = match header.bit_depth {
-            _ if bits < 8 && header.color_type == png::ColorType::Grayscale => Depth::Eight,
+            _ if bits < 8 && (indexed || header.color_type == png::ColorType::Grayscale) => {
+                Depth::Eight
+            }
             png::BitDepth::Eight => Depth::Eight,
             png::BitDepth::Sixteen => Depth::Sixteen,
             _ => return Ok(None),
@@ -127,20 +175,20 @@ impl<W: Write> Document<W> {
             png::ColorType::Grayscale => (PixelFormat::Gray, 1usize),
             png::ColorType::Rgba => (PixelFormat::Rgba, 3),
             png::ColorType::GrayscaleAlpha => (PixelFormat::GrayAlpha, 1),
-            png::ColorType::Rgb => (PixelFormat::Rgb, 3),
-            _ => return Ok(None),
+            png::ColorType::Rgb | png::ColorType::Indexed => (PixelFormat::Rgb, 3),
         };
         let alpha = matches!(format, PixelFormat::Rgba | PixelFormat::GrayAlpha);
         let components = channels + usize::from(alpha);
         let stride = components * depth.bytes();
         // PNG scanlines include byte padding. Charge the allocation budget
-        // for expanded gray samples, matching the fallback decoder.
-        let row = (u64::from(width) * u64::from(bits) * components as u64).div_ceil(8);
+        // for expanded samples, matching the fallback decoder.
+        let stored = if indexed { 1 } else { components };
+        let row = (u64::from(width) * u64::from(bits) * stored as u64).div_ceil(8);
         let expected = (row + 1)
             .checked_mul(u64::from(height))
             .ok_or_else(|| invalid("PNG scanline length overflow"))?;
-        let decoded = if bits < 8 {
-            u64::from(width) * u64::from(height)
+        let decoded = if indexed || bits < 8 {
+            u64::from(width) * u64::from(height) * channels as u64
         } else {
             expected - u64::from(height)
         };
@@ -156,9 +204,23 @@ impl<W: Write> Document<W> {
         if info.trns.is_some() || info.animation_control.is_some() || info.frame_control.is_some() {
             return Ok(None);
         }
+        let palette = if indexed {
+            let entries = info
+                .palette
+                .as_deref()
+                .ok_or_else(|| invalid("missing PNG palette"))?;
+            let (colors, tail) = entries.as_chunks::<3>();
+            if !tail.is_empty() || colors.is_empty() || colors.len() > 1 << bits {
+                return Err(invalid("invalid PNG palette length"));
+            }
+            // Release the decoder before writing. At most 256 RGB triples.
+            Some(colors.to_vec())
+        } else {
+            None
+        };
         if options.profile.is_none() {
             if let Some(icc) = info.icc_profile.as_deref() {
-                if (alpha || bits < 8) && icc.len() as u64 > budget - decoded {
+                if (alpha || indexed || bits < 8) && icc.len() as u64 > budget - decoded {
                     return Err(invalid("PNG ICC profile exceeds image allocation budget"));
                 }
                 options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
@@ -194,6 +256,7 @@ impl<W: Write> Document<W> {
             Some(source.checked_length(expected)?)
         };
         let mut samples = (alpha && hash.is_some()).then(blake3::Hasher::new);
+        let mut rgb = Vec::new();
         let mut opaque = true;
         let mut binary = !self.allows_transparency() && depth == Depth::Eight;
         // Hash decoded rows for identity with register_pixels. The PNG reader
@@ -213,7 +276,15 @@ impl<W: Write> Document<W> {
                     }
                 }
             }
-            if let Some(h) = samples.as_mut().or(hash.as_mut()) {
+            if let Some(colors) = &palette {
+                let process = match bits {
+                    1 => indexed_row::<8>,
+                    2 => indexed_row::<4>,
+                    4 => indexed_row::<2>,
+                    _ => indexed_row::<1>,
+                };
+                process(hash.as_mut(), line.data(), colors, &mut rgb, width as usize)?;
+            } else if let Some(h) = samples.as_mut().or(hash.as_mut()) {
                 match bits {
                     1 => hash_gray::<8>(h, line.data(), width as usize),
                     2 => hash_gray::<4>(h, line.data(), width as usize),
@@ -251,6 +322,7 @@ impl<W: Write> Document<W> {
                     PlaneData::Png {
                         samples: &mut source.take(length),
                         bits,
+                        palette: palette.as_deref().map(<[_]>::as_flattened),
                     },
                 )?
             } else {

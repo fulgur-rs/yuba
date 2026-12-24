@@ -269,7 +269,11 @@ const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 
 enum PlaneData<'a> {
     Jpeg(&'a [u8]),
-    Png { samples: &'a mut dyn Read, bits: u8 },
+    Png {
+        samples: &'a mut dyn Read,
+        bits: u8,
+        palette: Option<&'a [u8]>,
+    },
     Deflated(&'a [u8]),
     Samples(&'a mut dyn Read),
 }
@@ -473,9 +477,12 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
-        let (bits, predictor) = match data {
-            PlaneData::Png { bits, .. } => (i32::from(bits), Some(space.channels)),
-            _ => (self.depth as i32, None),
+        let (bits, predictor, palette) = match data {
+            PlaneData::Png { bits, palette, .. } => {
+                let channels = if palette.is_some() { 1 } else { space.channels };
+                (i32::from(bits), Some(channels), palette)
+            }
+            _ => (self.depth as i32, None, None),
         };
         let (id, ()) = writer.stream(
             |dict| {
@@ -484,10 +491,17 @@ impl ImagePlane {
                     .pair(Name(b"Width"), self.width as i32)
                     .pair(Name(b"Height"), self.height as i32)
                     .pair(Name(b"BitsPerComponent"), bits);
-                space.write(
-                    dict.insert(Name(b"ColorSpace"))
-                        .start::<pdf_writer::writers::ColorSpace>(),
-                );
+                let color = dict.insert(Name(b"ColorSpace"));
+                if let Some(entries) = palette {
+                    let mut indexed = color.array();
+                    indexed.item(Name(b"Indexed"));
+                    space.write(indexed.push().start());
+                    indexed
+                        .item((entries.len() / 3 - 1) as i32)
+                        .item(pdf_writer::Str(entries));
+                } else {
+                    space.write(color.start());
+                }
                 if self.interpolate {
                     dict.pair(Name(b"Interpolate"), true);
                 }

@@ -116,6 +116,7 @@ impl<W: Write> Document<W> {
                     return Err(invalid("field requires an outline font"));
                 }
                 run = Some(crate::text::ShapedRun::new(
+                    &self.plans,
                     face,
                     size,
                     value,

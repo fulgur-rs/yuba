@@ -3,7 +3,10 @@
 //! glyphs, position runs externally and use [Page::draw_glyphs].
 use crate::{Document, FontId, Glyph, GlyphPaint, GlyphStroke, Page, WritingMode, writer::invalid};
 pub use rustybuzz::{Direction, Feature, Language, Script};
-use std::io::{Result, Write};
+use std::{
+    io::{Result, Write},
+    sync::{Arc, Mutex},
+};
 
 /// OpenType shaping parameters for one uniform text run.
 #[derive(Clone, Debug, Default)]
@@ -55,7 +58,13 @@ impl<W: Write> Document<W> {
         let shaped = if text.is_empty() {
             None
         } else {
-            Some(ShapedRun::new(registered, size, text, options)?)
+            Some(ShapedRun::new(
+                &self.plans,
+                registered,
+                size,
+                text,
+                options,
+            )?)
         };
         Ok(TextRun {
             font,
@@ -186,6 +195,77 @@ impl<W: Write> Page<'_, W> {
     }
 }
 
+// Two entries cover alternating scripts or writing directions. The plan
+// depends on the registered face (including axes), but not on size, glyph
+// positions or source bytes. Never retain per-string feature ranges.
+#[derive(Default)]
+pub(crate) struct Plans(Mutex<[Option<Arc<Plan>>; 2]>);
+
+struct Plan {
+    font: FontId,
+    direction: Direction,
+    script: Option<Script>,
+    language: Option<Language>,
+    compiled: rustybuzz::ShapePlan,
+}
+
+impl Plans {
+    pub(crate) fn release_from(&mut self, start: usize) {
+        let slots = self.0.get_mut().unwrap();
+        for slot in slots.iter_mut() {
+            if slot.as_ref().is_some_and(|plan| plan.font.slot >= start) {
+                *slot = None;
+            }
+        }
+        if slots[0].is_none() {
+            slots.swap(0, 1);
+        }
+    }
+
+    fn get(
+        &self,
+        font: FontId,
+        face: &rustybuzz::Face<'_>,
+        buffer: &rustybuzz::UnicodeBuffer,
+        explicit: Option<Script>,
+    ) -> Arc<Plan> {
+        let direction = buffer.direction();
+        // The getter maps an absent script (e.g. digits) to UNKNOWN. Preserve
+        // the difference between that and an explicit UNKNOWN script.
+        let script = explicit.or_else(|| {
+            let guessed = buffer.script();
+            (guessed != rustybuzz::script::UNKNOWN).then_some(guessed)
+        });
+        let language = buffer.language();
+        {
+            let mut slots = self.0.lock().unwrap();
+            if let Some(i) = slots.iter().position(|entry| {
+                entry.as_ref().is_some_and(|p| {
+                    p.font == font
+                        && p.direction == direction
+                        && p.script == script
+                        && p.language == language
+                })
+            }) {
+                slots.swap(0, i);
+                return slots[0].as_ref().unwrap().clone();
+            }
+        }
+        // Compile and shape outside the lock. Concurrent measurements may
+        // populate the same entry independently without sharing buffers.
+        let plan = Arc::new(Plan {
+            font,
+            direction,
+            script,
+            compiled: rustybuzz::ShapePlan::new(face, direction, script, language.as_ref(), &[]),
+            language,
+        });
+        let mut slots = self.0.lock().unwrap();
+        slots[1] = slots[0].replace(plan.clone());
+        plan
+    }
+}
+
 /// Validated positioning shared by direct drawing and field appearances.
 /// Cluster offsets refer to the original UTF-8 string.
 #[derive(Debug)]
@@ -198,6 +278,7 @@ pub(crate) struct ShapedRun {
 
 impl ShapedRun {
     pub(crate) fn new(
+        plans: &Plans,
         registered: &crate::font::Font,
         size: f32,
         text: &str,
@@ -222,7 +303,12 @@ impl ShapedRun {
             buffer.direction(),
             Direction::RightToLeft | Direction::BottomToTop
         );
-        let shaped = rustybuzz::shape(face, options.features, buffer);
+        let shaped = if options.features.is_empty() {
+            let plan = plans.get(registered.id, face, &buffer, options.script);
+            rustybuzz::shape_with_plan(face, &plan.compiled, buffer)
+        } else {
+            rustybuzz::shape(face, options.features, buffer)
+        };
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
         let mut advance = [0.; 2];
@@ -293,5 +379,87 @@ impl ShapedRun {
                 pen[1] += f64::from(p.y_advance) * scale;
                 (g.cluster as usize, glyph)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Weak;
+    #[allow(dead_code)]
+    mod fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/test_font.rs"
+        ));
+    }
+
+    fn font() -> Arc<Vec<u8>> {
+        let cmap = fixture::words(&[0, 1, 3, 1, 0, 12, 6, 14, 0, 65, 2, 1, 2]);
+        fixture::fixture(vec![(b"cmap", cmap)])
+    }
+
+    fn latest(doc: &Document<Vec<u8>>) -> Weak<Plan> {
+        Arc::downgrade(doc.plans.0.lock().unwrap()[0].as_ref().unwrap())
+    }
+
+    #[test]
+    fn alternating_directions_share_plans_across_sizes() -> Result<()> {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(font(), 0, &[])?;
+        doc.shape_text(id, 12., "AB", Default::default())?;
+        let horizontal = latest(&doc);
+        let vertical = TextOptions {
+            direction: Some(Direction::TopToBottom),
+            ..Default::default()
+        };
+        doc.shape_text(id, 12., "AB", vertical)?;
+        let upright = latest(&doc);
+        assert!(!horizontal.ptr_eq(&upright));
+        assert_eq!(
+            doc.shape_text(id, 15., "BAA", Default::default())?
+                .advance(),
+            [45., 0.]
+        );
+        assert!(horizontal.ptr_eq(&latest(&doc)));
+        let custom = TextOptions {
+            features: &["kern=0".parse().unwrap()],
+            ..Default::default()
+        };
+        doc.shape_text(id, 12., "AB", custom)?;
+        assert!(horizontal.ptr_eq(&latest(&doc)));
+        assert!(upright.upgrade().is_some());
+        doc.finish_fonts()?;
+        assert!(horizontal.upgrade().is_none() && upright.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn language_script_and_face_are_distinct_and_retired_together() -> Result<()> {
+        let mut doc = Document::new(Vec::new())?;
+        let shared = doc.register_font(font(), 0, &[])?;
+        let section = doc.register_font(font(), 0, &[])?;
+        doc.shape_text(shared, 10., "A", Default::default())?;
+        let latin = latest(&doc);
+        let mut options = TextOptions {
+            language: Some("ja".parse().unwrap()),
+            ..Default::default()
+        };
+        doc.shape_text(shared, 10., "A", options.clone())?;
+        let localized = latest(&doc);
+        assert!(!latin.ptr_eq(&localized));
+        options.script = Some(rustybuzz::script::HAN);
+        doc.shape_text(shared, 10., "A", options.clone())?;
+        let han = latest(&doc);
+        assert!(!localized.ptr_eq(&han));
+        assert!(latin.upgrade().is_none());
+        doc.shape_text(section, 10., "A", options.clone())?;
+        let other = latest(&doc);
+        assert!(!han.ptr_eq(&other));
+        doc.finish_fonts_from(section)?;
+        assert!(other.upgrade().is_none());
+        doc.shape_text(shared, 10., "A", options)?;
+        assert!(han.ptr_eq(&latest(&doc)));
+        Ok(())
     }
 }

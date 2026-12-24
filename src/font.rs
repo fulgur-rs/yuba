@@ -16,13 +16,13 @@ use pdf_writer::{
     Name, Rect, Ref, Str,
     types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap},
 };
+#[cfg(feature = "text")]
+use rustybuzz::Face as ShapingFace;
 use std::{
     collections::BTreeMap,
     io::{Result, Write},
     sync::Arc,
 };
-#[cfg(feature = "text")]
-use rustybuzz::Face as ShapingFace;
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId, Tag};
 
@@ -675,6 +675,8 @@ impl<W: Write> Document<W> {
                     .remove();
             }
         }
+        #[cfg(feature = "text")]
+        self.plans.release_from(start);
         for font in self.fonts.drain(start..) {
             font.embed(&mut self.writer, self.compress_fonts)
                 .inspect_err(|_| self.writer.invalidate())?;

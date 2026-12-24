@@ -252,7 +252,14 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
     let lzw = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
         .encode(&plain)
         .unwrap();
+    let hex = [b"7120510A".repeat(65536), vec![b'>']].concat();
+    let ascii85 = [b"E?J*c".repeat(65536), b"~>".to_vec()].concat();
+    let mut runs = [&[127][..], &plain[..128]].concat().repeat(2048);
+    runs.push(128);
     for stream in [
+        Stream::new(dictionary! {"Filter" => "ASCIIHexDecode"}, hex),
+        Stream::new(dictionary! {"Filter" => "ASCII85Decode"}, ascii85),
+        Stream::new(dictionary! {"Filter" => "RunLengthDecode"}, runs),
         flate,
         Stream::new(dictionary! {"Filter" => "LZWDecode"}, lzw),
     ] {

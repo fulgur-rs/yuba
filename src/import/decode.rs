@@ -50,11 +50,10 @@ pub(super) fn append(
         let last = i + 1 == filters.len();
         let mut intermediate = Vec::new();
         let target = if last { &mut *out } else { &mut intermediate };
-        let start = target.len();
-        match name {
-            b"ASCIIHexDecode" => simple::hex(&input, target, remaining)?,
-            b"ASCII85Decode" => simple::ascii85(&input, target, remaining)?,
-            b"RunLengthDecode" => simple::run_length(&input, target, remaining)?,
+        let kind = match name {
+            b"ASCIIHexDecode" => Kind::bytes(simple::hex),
+            b"ASCII85Decode" => Kind::bytes(simple::ascii85),
+            b"RunLengthDecode" => Kind::bytes(simple::run_length),
             b"FlateDecode" | b"LZWDecode" => {
                 let codec = if name == b"FlateDecode" {
                     Codec::Flate(flate2::Decompress::new(true))
@@ -72,30 +71,28 @@ pub(super) fn append(
                     };
                     Codec::Lzw { decoder, offset: 0 }
                 };
-                let mut decoder = Decoder {
-                    codec,
-                    prediction: Prediction::parse(pdf, params)?,
-                    remaining,
-                    intermediate: None,
-                };
-                // Only the last filter can hand blocks to the form writer.
-                // Earlier filters still supply contiguous input to the next.
-                let done = decoder.fill(&input, target, last)?;
-                peak = peak.max(remaining - decoder.remaining);
-                if !done {
-                    if let Cow::Owned(stage) = input {
-                        decoder.intermediate = Some(stage);
-                    }
-                    return Ok(Decoded {
-                        peak,
-                        more: Some(Box::new(decoder)),
-                    });
-                }
+                Kind::Compressed(codec, Prediction::parse(pdf, params)?)
             }
-            b"BrotliDecode" => brotli(&input, target, remaining)?,
+            b"BrotliDecode" => Kind::bytes(brotli),
             _ => return Err(invalid("unsupported segmented content filter")),
+        };
+        let mut decoder = Decoder {
+            kind,
+            remaining,
+            intermediate: None,
+        };
+        // Earlier filters supply contiguous input to the next stage.
+        let done = decoder.fill(&input, target, last)?;
+        peak = peak.max(remaining - decoder.remaining);
+        if !done {
+            if let Cow::Owned(stage) = input {
+                decoder.intermediate = Some(stage);
+            }
+            return Ok(Decoded {
+                peak,
+                more: Some(Box::new(decoder)),
+            });
         }
-        peak = peak.max(target.len() - start);
         input = Cow::Owned(intermediate);
     }
     Ok(Decoded { peak, more: None })
@@ -308,7 +305,12 @@ fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
 
 // Decode straight into the reusable segment buffer. Read once more at the
 // exact budget to distinguish a valid end marker from truncation or overflow.
-fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
+fn brotli(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    mut remaining: usize,
+    _batch: usize,
+) -> Result<Option<usize>> {
     use std::io::Read;
     let mut decoder = brotli_decompressor::Decompressor::new(input, 4096);
     let mut buf = [0; 16384];
@@ -316,7 +318,7 @@ fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
         let capacity = buf.len().min(remaining.saturating_add(1));
         let n = decoder.read(&mut buf[..capacity]).map_err(malformed)?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
         emit(out, &mut remaining, &buf[..n])?;
     }
@@ -325,12 +327,24 @@ fn brotli(input: &[u8], out: &mut Vec<u8>, mut remaining: usize) -> Result<()> {
 // Keep offsets into the compressed payload rather than borrowing a file
 // reader's temporary stream across calls to Segments::read.
 pub(super) struct Decoder {
-    codec: Codec,
-    prediction: Prediction,
+    kind: Kind,
     // Count all bytes before PNG marker removal across successive blocks.
     remaining: usize,
     // A resumed filter may consume the preceding filter’s output.
     pub(super) intermediate: Option<Vec<u8>>,
+}
+
+enum Kind {
+    Bytes {
+        filter: simple::Filter,
+        offset: usize,
+    },
+    Compressed(Codec, Prediction),
+}
+impl Kind {
+    fn bytes(filter: simple::Filter) -> Self {
+        Self::Bytes { filter, offset: 0 }
+    }
 }
 
 enum Codec {
@@ -375,17 +389,33 @@ impl Decoder {
     /// Return true only after reading the end marker. At the exact byte
     /// budget allow one probe byte so overflow cannot look like EOF.
     pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, chunked: bool) -> Result<bool> {
+        let start = out.len();
+        let (codec, prediction) = match &mut self.kind {
+            Kind::Bytes { filter, offset } => {
+                let batch = if chunked {
+                    crate::writer::BATCH_BYTES
+                } else {
+                    usize::MAX
+                };
+                let next = filter(&input[*offset..], out, self.remaining, batch)?;
+                self.remaining -= out.len() - start;
+                if let Some(n) = next {
+                    *offset += n;
+                }
+                return Ok(next.is_none());
+            }
+            Kind::Compressed(codec, prediction) => (codec, prediction),
+        };
         let mut batch = if chunked {
-            self.prediction.batch()
+            prediction.batch()
         } else {
             usize::MAX
         };
-        let start = out.len();
         let mut buf = [0; 16384];
         let mut done = false;
         while batch != 0 && !done {
             let capacity = buf.len().min(batch).min(self.remaining.saturating_add(1));
-            let (n, end) = self.codec.step(input, &mut buf[..capacity])?;
+            let (n, end) = codec.step(input, &mut buf[..capacity])?;
             // Do not allocate a wide row based on dictionary values alone.
             // Grow with actual output and stop at the next row boundary.
             if chunked && n > out.capacity() - out.len() && n <= self.remaining {
@@ -401,7 +431,7 @@ impl Decoder {
             batch -= n;
             done = end;
         }
-        self.prediction.reconstruct(out, start, done)?;
+        prediction.reconstruct(out, start, done)?;
         Ok(done)
     }
 }

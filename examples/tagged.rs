@@ -1,6 +1,9 @@
 //! Stream one logical paragraph across two pages. The page numbers are artifacts.
 use std::{io, sync::Arc};
-use yuba::{ArtifactType, Document, Metadata, Role, Tag, ViewerPreferences};
+use yuba::{
+    Artifact, ArtifactAttachment, ArtifactSubtype, ArtifactType, Document, Metadata, PageBox, Role,
+    Tag, ViewerPreferences,
+};
 
 fn main() -> io::Result<()> {
     let path = std::env::args_os().nth(1).ok_or_else(|| {
@@ -31,7 +34,12 @@ fn main() -> io::Result<()> {
         page.begin_tag(&paragraph)?;
         page.draw_text(font, 15., [24., 130.], text)?;
         page.end_mark()?;
-        page.begin_artifact(ArtifactType::Pagination)?;
+        page.begin_artifact_with(Artifact {
+            kind: Some(ArtifactType::Pagination),
+            subtype: Some(ArtifactSubtype::Footer),
+            bounds: Some(PageBox::new(190., 12., 230., 36.)),
+            attached: &[ArtifactAttachment::Bottom],
+        })?;
         page.draw_text(font, 11., [200., 20.], &(i + 1).to_string())?;
         page.end_mark()?;
         page.finish()?;

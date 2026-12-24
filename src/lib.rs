@@ -31,6 +31,7 @@ pub use tagging::{
     DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, TableHeaderScope,
     TableHeaders, Tag, TagId, TagLayoutId,
 };
+pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;
 pub use forms::{
     Checkbox, ChoiceField, ChoiceItem, ChoiceKind, ChoiceOptions, ChoiceValue, FieldFont,

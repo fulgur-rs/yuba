@@ -24,6 +24,44 @@ pub(super) struct Layer<'a> {
     name: Name<'a>,
 }
 
+#[cfg(feature = "flpdf")]
+impl Loaded<'_> {
+    // Layer::new needs the two dictionaries it will rewrite to check for
+    // name collisions and retain all existing entries in the new containers.
+    fn with_layer_resources(mut self, id: ObjectId) -> Result<Self> {
+        let (Some(reader), std::borrow::Cow::Owned(pdf)) = (self.reader, &mut self.page) else {
+            return Ok(self);
+        };
+        // The reader already checked both handles are dictionaries.
+        let page = pdf.get_dictionary(id).map_err(malformed)?;
+        let Ok(resources) = page.get(b"Resources") else {
+            return Ok(self);
+        };
+        let resources = if let Object::Reference(key) = resources {
+            let key = *key;
+            if key == id {
+                return Err(invalid("page used as its own resources"));
+            }
+            pdf.objects
+                .entry(key)
+                .or_insert(reader.borrow_mut().resource(key)?)
+        } else {
+            resources
+        };
+        if let Ok(Object::Reference(key)) = resources.as_dict().map_err(malformed)?.get(b"XObject")
+        {
+            let key = *key;
+            if key == id {
+                return Err(invalid("page used as its own XObject dictionary"));
+            }
+            pdf.objects
+                .entry(key)
+                .or_insert(reader.borrow_mut().resource(key)?);
+        }
+        Ok(self)
+    }
+}
+
 impl<'a> Layer<'a> {
     fn new(
         doc: &mut Document<impl Write>,
@@ -102,7 +140,13 @@ impl<W: Write> Document<W> {
     ) -> Result<(Ref, Option<DeferredAnnotations>)> {
         let old = source.page_id(self, index)?;
         let input = source.input.load(old, false)?;
-        let mut data = Data::get(&input.page, old)?;
+        #[cfg(feature = "flpdf")]
+        let input = if options.underlay.is_some() {
+            input.with_layer_resources(old)?
+        } else {
+            input
+        };
+        let mut data = input.data(old)?;
         if self.open {
             return Err(invalid("unfinished page"));
         }

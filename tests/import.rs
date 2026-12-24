@@ -607,6 +607,87 @@ fn reserved_form_reuses_a_rotated_import() -> Test {
     )
 }
 
+#[test]
+fn malformed_page_dictionaries_fail_before_output() -> Test {
+    for key in ["Resources", "Group", "XObject"] {
+        let mut input = source();
+        let page = input.get_pages()[&1];
+        if key == "XObject" {
+            let stream = input.add_object(Stream::new(dictionary! {}, vec![0; 1024]));
+            input
+                .get_dictionary_mut(page)?
+                .set("Resources", dictionary! {"XObject"=>stream});
+        } else {
+            let invalid = input.add_object(Object::Array(vec![]));
+            input.get_dictionary_mut(page)?.set(key, invalid);
+        }
+        let mut doc = Document::new(Vec::new())?;
+        let mut sources = vec![doc.pdf_source(&input, Limits::default())?];
+        #[cfg(feature = "flpdf")]
+        {
+            let mut bytes = Vec::new();
+            input.clone().save_to(&mut bytes)?;
+            sources.push(doc.open_pdf_source(Cursor::new(bytes), Limits::default())?);
+        }
+        for src in &mut sources {
+            let before = doc.stats().objects;
+            assert!(doc.import_page(src, 0).is_err());
+            assert!(doc.append_pdf_page(src, 0).is_err());
+            assert_eq!(doc.stats().objects, before);
+            doc.append_pdf_page(src, 1)?;
+        }
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn flpdf_underlay_checks_direct_and_indirect_resource_names() -> Test {
+    use yuba::import::AppendOptions;
+    for direct in [true, false] {
+        let mut input = source();
+        let parent = input.catalog()?.get(b"Pages")?.as_reference()?;
+        let key = input
+            .get_dictionary(parent)?
+            .get(b"Resources")?
+            .as_reference()?;
+        let objects = input.get_dictionary_mut(key)?.remove(b"XObject").unwrap();
+        let objects = input.add_object(objects);
+        input.get_dictionary_mut(key)?.set("XObject", objects);
+        if direct {
+            let dict = input.objects.remove(&key).unwrap();
+            input.get_dictionary_mut(parent)?.set("Resources", dict);
+        }
+        let mut bytes = Vec::new();
+        input.save_to(&mut bytes)?;
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.open_pdf_source(Cursor::new(bytes), Limits::default())?;
+        let id = doc.reserve_form()?;
+        let before = doc.stats().objects;
+        let options = |name| AppendOptions {
+            underlay: Some((name, &id)),
+            ..Default::default()
+        };
+        assert!(
+            doc.append_pdf_page_with(&mut src, 0, options("Im"))
+                .is_err()
+        );
+        assert_eq!(doc.stats().objects, before);
+        doc.append_pdf_page_with(&mut src, 0, options("Behind"))?;
+        doc.start_page(10., 10.)?.finish_deferred_form(id)?;
+        let output = doc.finish()?;
+        let result = lopdf::Document::load_mem(&output)?;
+        let page = result.get_dictionary(result.get_pages()[&1])?;
+        let resources = page.get_deref(b"Resources", &result)?.as_dict()?;
+        let objects = resources.get_deref(b"XObject", &result)?.as_dict()?;
+        for key in [b"Im".as_slice(), b"Behind"] {
+            objects.get_deref(key, &result)?.as_stream()?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "flpdf")]
 #[test]
 fn flpdf_file_source_preserves_artwork_and_reuses_resources() -> Test {

@@ -71,9 +71,6 @@ impl<'a> Data<'a> {
             return Err(invalid("invalid PDF UserUnit"));
         }
         let group = get(page, b"Group");
-        for v in [resources, group].into_iter().flatten() {
-            resolve(pdf, v)?.as_dict().map_err(malformed)?;
-        }
         let contents = get(page, b"Contents");
         let mut streams = Vec::new();
         if let Some(o) = contents {

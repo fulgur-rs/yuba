@@ -6,6 +6,8 @@
 
 Create the root with `Document::tag(None, Tag::new(Role::Document))`. Add children in reading order with `doc.tag(Some(&parent), tag)`. Wrap each continuous run in `page.begin_tag(&id)?` and `page.end_mark()?`. Reuse the ID on each page of a multi-page paragraph. Wrap page numbers and decorations in `begin_artifact` and `end_mark`.
 
+Call `doc.compact_tag_references(true)` to reduce the size of the structure tree. For an element whose children are all marked sequences in one page’s content, Yuba writes the page reference once on the element and stores integer MCIDs in reading order. Elements spanning pages or containing Form XObjects, annotations or nested tags keep explicit references. The setting takes effect at `close_tag` or document finalization. It defaults to off.
+
 Use `begin_artifact_with(Artifact { ... })` for a bounding box, a subtype or page edge attachments. PDF 1.7 backgrounds require explicit bounds in PDF page coordinates. Edge attachments require a full-page background. PDF 2.0 also supports inline line numbers and redactions. A redaction artifact only labels the drawing. Remove sensitive content before generating the PDF. See [the tagged example](../examples/tagged.rs) for a footer that stays outside the reading order.
 
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.

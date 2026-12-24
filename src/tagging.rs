@@ -351,7 +351,7 @@ impl Element {
             && !self.children.single_object()
     }
 
-    fn write(self, w: &mut Writer<impl Write>, id: Ref) -> Result<()> {
+    fn write(self, w: &mut Writer<impl Write>, id: Ref, compact: bool) -> Result<()> {
         let pdf2 = w.version >= (2, 0);
         w.object(id, |c| {
             let mut node = c.struct_element(id);
@@ -430,11 +430,18 @@ impl Element {
                 }
             }
             if self.children.len() != 0 {
+                let common_page = compact.then(|| self.children.common_page()).flatten();
+                if let Some(page) = common_page {
+                    node.page(page);
+                }
                 let mut kids = node.children();
                 self.children
                     .visit(self.trailing_annotations, |child| match child {
                         Child::Element(id) => {
                             kids.struct_element(id);
+                        }
+                        Child::Content { mcid, .. } if common_page.is_some() => {
+                            kids.marked_content_id(mcid);
                         }
                         Child::Content { page, stream, mcid } => {
                             let mut mcr = kids.marked_content_ref();
@@ -597,7 +604,7 @@ impl Structure {
         self.next = next;
         Ok(key)
     }
-    pub(crate) fn finish(mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
+    pub(crate) fn finish(mut self, w: &mut Writer<impl Write>, compact: bool) -> Result<Ref> {
         if !self.pending.is_empty() {
             return Err(invalid("unattached marked content"));
         }
@@ -621,7 +628,7 @@ impl Structure {
             .map(|id| (IdKey::Note(note_id(id)), id));
         let ids = crate::name_tree::write_sorted(w, headers.chain(explicit).chain(notes))?;
         for (id, element) in self.open {
-            element.write(w, id)?;
+            element.write(w, id, compact)?;
         }
         let parents = self.parents.finish(w)?;
         w.object(self.root, |c| {
@@ -928,6 +935,15 @@ impl<W: Write> Document<W> {
         }
         Ok(())
     }
+    /// Use a single page reference and integer MCIDs for tags containing
+    /// only marked content from one page. Other tags keep explicit references.
+    ///
+    /// Off by default. The setting applies when a tag is serialized by
+    /// [Self::close_tag] or at document finalization.
+    pub fn compact_tag_references(&mut self, enabled: bool) {
+        self.compact_tag_refs = enabled;
+    }
+
     /// Emit this element now and release its metadata. Existing children may
     /// still receive content. Document finalization closes all remaining tags.
     pub fn close_tag(&mut self, tag: &TagId) -> Result<()> {
@@ -946,7 +962,7 @@ impl<W: Write> Document<W> {
                 });
             }
         }
-        element.write(&mut self.writer, tag.id)
+        element.write(&mut self.writer, tag.id, self.compact_tag_refs)
     }
 }
 

@@ -230,6 +230,7 @@ pub struct Document<W: Write> {
     pages: u32,
     compress: bool,
     compress_fonts: bool,
+    compact_tag_refs: bool,
     archival: bool,
     source: Option<validation::SourceId>,
     transparency_checks: validation::TransparencyChecks,
@@ -298,6 +299,7 @@ impl<W: Write> Document<W> {
             pages: 0,
             compress: false,
             compress_fonts: false,
+            compact_tag_refs: false,
             archival: false,
             source: None,
             transparency_checks: Default::default(),
@@ -450,7 +452,7 @@ impl<W: Write> Document<W> {
         }
         let structure = self
             .tags
-            .map(|tags| tags.finish(&mut self.writer))
+            .map(|tags| tags.finish(&mut self.writer, self.compact_tag_refs))
             .transpose()?;
         let labels = self.labels.finish(&mut self.writer, self.pages)?;
         let root = page::finish_tree(&mut self.writer, &mut self.tree)?;

@@ -45,6 +45,28 @@ impl Children {
         }
     }
 
+    /// Integer MCIDs refer to the page on their immediate parent. Only
+    /// use them when every child is marked content in that page's streams.
+    pub fn common_page(&self) -> Option<Ref> {
+        let page_of = |child: &Child| match *child {
+            Child::Content {
+                page, stream: None, ..
+            } => Some(page),
+            _ => None,
+        };
+        match self {
+            Self::One(child) => page_of(child),
+            Self::Mixed(children) => {
+                let (first, rest) = children.split_first()?;
+                let page = page_of(first)?;
+                rest.iter()
+                    .all(|child| page_of(child) == Some(page))
+                    .then_some(page)
+            }
+            Self::Empty | Self::Elements(_) | Self::Split(_) => None,
+        }
+    }
+
     pub fn single_object(&self) -> bool {
         matches!(self, Self::One(Child::Object { .. }))
     }

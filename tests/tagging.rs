@@ -471,6 +471,7 @@ fn unfinished_annotation_arrays_are_not_silently_dropped() {
 #[test]
 fn tagged_nested_forms_have_distinct_parent_arrays() -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
+    doc.compact_tag_references(true);
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
     let mut page = doc.start_page(120., 120.)?;
@@ -814,6 +815,7 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
     use yuba::validation::{Mode, Targets, VeraPdf};
     let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
     let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    doc.compact_tag_references(true);
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
     let mut shared = None;
@@ -964,6 +966,7 @@ fn annotation_slots_preserve_reading_order_across_late_bindings() -> std::io::Re
 fn annotation_tag_can_follow_multiple_pages_and_marked_content()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
+    doc.compact_tag_references(true);
     assert!(doc.reserve_annotation_tag().is_err());
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let mut reserved = doc.reserve_annotation_tag()?;
@@ -1457,5 +1460,77 @@ fn contiguous_parents_expand_in_both_directions_without_an_array()
         assert!(parents.try_get_array_item(i)?.is_same_object_as(&p));
     }
     assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn compact_page_marks_keep_logical_order_and_reverse_links()
+-> Result<(), Box<dyn std::error::Error>> {
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        doc.compact_tag_references(true);
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let single = doc.tag(Some(&root), Tag::new(Role::P))?;
+        let late = doc.tag(Some(&root), Tag::new(Role::P))?;
+        let across = doc.tag(Some(&root), Tag::new(Role::P))?;
+        let mut page = doc.start_page(100., 100.)?;
+        let a = page.begin_deferred_tag()?;
+        page.end_mark()?;
+        page.flush_content()?;
+        page.begin_tag(&single)?;
+        page.end_mark()?;
+        page.close_tag(&single)?;
+        let b = page.begin_deferred_tag()?;
+        page.end_mark()?;
+        page.begin_tag(&across)?;
+        page.end_mark()?;
+        page.finish()?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.begin_tag(&across)?;
+        page.end_mark()?;
+        page.finish()?;
+        doc.attach_tag(&late, &b)?;
+        doc.attach_tag(&late, &a)?;
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(doc.finish()?),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+        let kids = tree.try_get_key(b"/K")?.try_get_key(b"/K")?;
+        let parents = tree
+            .try_get_key(b"/ParentTree")?
+            .try_get_key(b"/Nums")?
+            .try_get_array_item(1)?;
+        for (index, ids) in [(0, &[1][..]), (1, &[2, 0][..])] {
+            let p = kids.try_get_array_item(index)?;
+            assert_eq!(
+                p.try_get_key(b"/Pg")?
+                    .try_get_key(b"/StructParents")?
+                    .try_get_int_value()?,
+                0
+            );
+            let items = p.try_get_key(b"/K")?;
+            assert_eq!(items.try_get_array_n_items()?, ids.len());
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(items.try_get_array_item(i as i64)?.try_get_int_value()?, id);
+                assert!(parents.try_get_array_item(id)?.is_same_object_as(&p));
+            }
+        }
+        let items = kids.try_get_array_item(2)?.try_get_key(b"/K")?;
+        for i in 0..2 {
+            let mark = items.try_get_array_item(i)?;
+            assert_eq!(mark.try_get_key(b"/Type")?.try_get_name()?, b"/MCR");
+            assert_eq!(
+                mark.try_get_key(b"/Pg")?
+                    .try_get_key(b"/StructParents")?
+                    .try_get_int_value()?,
+                i
+            );
+        }
+        assert!(!pdf.any_warnings());
+    }
     Ok(())
 }

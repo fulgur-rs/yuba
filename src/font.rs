@@ -988,8 +988,9 @@ impl<W: Write> Page<'_, W> {
                 .properties()
                 .actual_text(pdf_writer::TextStr(text));
         }
-        let batch = font.advances.is_some() && !bitmap && !layered && self.drawing.batch_glyphs;
-        let mut column = (!vertical
+        let batch = font.advances.is_some() && !bitmap && self.drawing.batch_glyphs;
+        let mut column = (!layered
+            && !vertical
             && batch
             && glyphs
                 .peek()
@@ -1202,6 +1203,8 @@ impl<W: Write> Page<'_, W> {
                 }
             }
             if artwork.is_some() {
+                // Finish visible outlines before hiding the extraction glyph.
+                pending.flush(content);
                 content.set_text_rendering_mode(TextRenderingMode::Invisible);
                 set_mode = true;
             } else if set_mode {
@@ -1209,8 +1212,10 @@ impl<W: Write> Page<'_, W> {
                 set_mode = false;
             }
             if vertical {
-                let keep =
-                    !layered && !close_mark && glyphs.peek().is_some() && self.drawing.batch_glyphs;
+                let keep = artwork.is_none()
+                    && !close_mark
+                    && glyphs.peek().is_some()
+                    && self.drawing.batch_glyphs;
                 // W2 offsets are relative to the horizontal outline origin.
                 let x = g.x + 0.5 * size;
                 let y = g.y + 0.88 * size;
@@ -1222,7 +1227,7 @@ impl<W: Write> Page<'_, W> {
             } else if let Some(column) = &mut column {
                 column.push(content, g, code);
             } else if batch {
-                let advance = if close_mark || glyphs.peek().is_none() {
+                let advance = if artwork.is_some() || close_mark || glyphs.peek().is_none() {
                     None
                 } else {
                     font.advances

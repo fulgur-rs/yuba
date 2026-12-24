@@ -1,4 +1,3 @@
-#[cfg(feature = "verapdf")]
 mod common;
 use std::sync::Arc;
 use yuba::{Document, PageBox, PixelFormat};
@@ -1829,4 +1828,151 @@ fn repeated_images_skip_decoding_with_matching_policy() -> Result<(), Box<dyn st
         assert_eq!(doc.stats().image_decode_cache_hits, 1);
     }
     Ok(())
+}
+
+// Four 16x16 patches encoded by cjpeg -rgb -quality 100 -optimize.
+const RGB_JPEG: &[u8] = include_bytes!("images/rgb.jpg");
+
+fn rgb_jpeg_pdf(adobe: bool, large: bool, ascii: bool) -> std::io::Result<Vec<u8>> {
+    let mut source = RGB_JPEG.to_vec();
+    if !adobe {
+        // Without APP14 the SOF component IDs still identify R, G and B.
+        source.drain(2..18);
+    }
+    if large {
+        let mut comment = vec![0xff, 0xfe, 0xff, 0xff];
+        comment.resize(65537, 0);
+        source.splice(2..2, comment);
+    }
+    let mut doc = if ascii {
+        Document::new_ascii(Vec::new(), (1, 7))?
+    } else {
+        Document::new(Vec::new())?
+    };
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_alloc = Some(0);
+    let (id, width, height) = doc
+        .register_direct_jpeg(&source, limits, Default::default())?
+        .expect("RGB samples should stay compressed");
+    assert_eq!((width, height), (64, 16));
+    assert_eq!(id, doc.register_image(&source, Default::default())?);
+    let mut page = doc.start_page(64., 16.)?;
+    page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    if ascii {
+        assert!(bytes.is_ascii());
+    } else {
+        if !adobe {
+            source.splice(2..2, RGB_JPEG[2..18].iter().copied());
+        }
+        assert!(bytes.windows(source.len()).any(|b| b == source));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/DCTDecode").count(), 1);
+    assert_eq!(text.matches("/ColorTransform 0").count(), 1);
+    assert!(text.contains("/DeviceRGB"));
+    Ok(bytes)
+}
+
+#[test]
+fn rgb_jpeg_retains_compressed_samples() -> std::io::Result<()> {
+    for adobe in [true, false] {
+        for large in [true, false] {
+            for ascii in [true, false] {
+                rgb_jpeg_pdf(adobe, large, ascii)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn rgb_jpeg_color_transform() -> Result<(), Box<dyn std::error::Error>> {
+    for adobe in [true, false] {
+        for large in [true, false] {
+            for ascii in [true, false] {
+                common::check_pixels(
+                    rgb_jpeg_pdf(adobe, large, ascii)?,
+                    64,
+                    16,
+                    &[
+                        (8, 8, [220, 33, 55]),
+                        (24, 8, [12, 180, 80]),
+                        (40, 8, [47, 94, 230]),
+                        (56, 8, [168, 122, 71]),
+                    ],
+                    1,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_rgb_jpeg_markers_decline_direct_output() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().objects;
+    for marker in [
+        &RGB_JPEG[2..18],
+        b"\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0",
+    ] {
+        let mut source = RGB_JPEG.to_vec();
+        source.splice(2..2, marker.iter().copied());
+        assert!(
+            doc.register_direct_jpeg(&source, Default::default(), Default::default())?
+                .is_none()
+        );
+        assert_eq!(doc.stats().objects, before);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF, Poppler and Ghostscript"]
+fn archival_rgb_jpeg_keeps_embedded_profile() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::validation::{Mode, PdfA, Targets, VeraPdf};
+    let verifier = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let mut doc = Document::new_checked(
+        Vec::new(),
+        Targets {
+            archive: Some(PdfA::A2b),
+            ua1: false,
+        },
+        verifier,
+    )?;
+    let mut source = RGB_JPEG.to_vec();
+    source.drain(2..18);
+    let data = jpeg_with_profile(&source, yuba::SRGB);
+    let (id, _, _) = doc
+        .register_direct_jpeg(&data, Default::default(), Default::default())?
+        .unwrap();
+    let profile = doc.register_icc_profile(yuba::SRGB)?;
+    let reference = doc.icc_profile_ref(profile)?.get();
+    let mut page = doc.start_page(64., 16.)?;
+    page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+    page.finish()?;
+    let (pdf, issues) = doc.finish_checked(
+        &yuba::Metadata {
+            title: Some("RGB samples"),
+            created: Some("2026-02-01".parse()?),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+    )?;
+    assert!(issues.is_empty(), "{issues:?}");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains(&format!("/ColorSpace [/ICCBased {reference} 0 R]")));
+    assert!(text.contains("/DCTDecode"));
+    common::check_pixels(
+        pdf,
+        64,
+        16,
+        &[(8, 8, [220, 33, 55]), (40, 8, [47, 94, 230])],
+        3,
+    )
 }

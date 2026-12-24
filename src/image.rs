@@ -179,6 +179,7 @@ fn gif_profile_blocks(data: &[u8]) -> Result<Option<(&[u8], usize)>> {
 #[non_exhaustive]
 pub struct JpegMetadata {
     adobe: Option<u8>,
+    has_app14: bool,
     /// Total bytes of ICC payloads, before validating the profile and fragment order.
     pub icc_bytes: usize,
     /// An APP1 marker is present, possibly carrying Exif orientation.
@@ -234,7 +235,6 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
     let bad = || invalid("invalid JPEG marker");
     let mut remaining = data.strip_prefix(&[0xff, 0xd8]).ok_or_else(bad)?;
     let mut meta = JpegMetadata::default();
-    let mut seen_adobe = false;
     loop {
         remaining = remaining.strip_prefix(&[0xff]).ok_or_else(bad)?;
         while let Some(rest) = remaining.strip_prefix(&[0xff]) {
@@ -252,12 +252,12 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
         let body = tail.get(2..length).ok_or_else(bad)?;
         if marker == 0xee {
             // Four channels alone do not establish sample polarity.
-            meta.adobe = if !seen_adobe && body.len() == 12 && body.starts_with(b"Adobe") {
+            meta.adobe = if !meta.has_app14 && body.len() == 12 && body.starts_with(b"Adobe") {
                 Some(body[11])
             } else {
                 None
             };
-            seen_adobe = true;
+            meta.has_app14 = true;
         } else if marker == 0xe2 && body.starts_with(b"ICC_PROFILE\0") {
             if body.len() <= 14 {
                 return Err(invalid("empty JPEG ICC segment"));
@@ -279,8 +279,16 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
 
 const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 
+// SOI and Adobe APP14 (version 100, zero flags, no color transform).
+// Some readers infer YCbCr even with /ColorTransform 0 unless APP14 is present.
+const RGB_HEADER: &[u8] = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\0\0\0\0\0";
+
 enum PlaneData<'a> {
-    Jpeg(&'a [u8]),
+    UnmarkedRgb(&'a [u8]),
+    Jpeg {
+        bytes: &'a [u8],
+        rgb: bool,
+    },
     Png {
         samples: &'a mut dyn Read,
         bits: u8,
@@ -342,6 +350,23 @@ struct ImagePlane {
     width: u32,
     height: u32,
     interpolate: bool,
+}
+
+// DecodeParms must be aligned with the filter array. Only the inner
+// DCT or Flate filter needs parameters.
+fn decode_params(
+    dict: &mut pdf_writer::Dict<'_>,
+    ascii: bool,
+    params: impl FnOnce(pdf_writer::Dict<'_>),
+) {
+    let entry = dict.insert(Name(b"DecodeParms"));
+    if ascii {
+        let mut a = entry.array();
+        a.item(pdf_writer::Null);
+        params(a.push().dict());
+    } else {
+        params(entry.dict());
+    }
 }
 
 impl ImagePlane {
@@ -449,15 +474,24 @@ impl ImagePlane {
         data: PlaneData<'_>,
     ) -> Result<Ref> {
         let ascii = writer.ascii;
-        let inverted = matches!(data, PlaneData::Jpeg(_)) && space.channels == 4;
+        let rgb = matches!(
+            data,
+            PlaneData::Jpeg { rgb: true, .. } | PlaneData::UnmarkedRgb(_)
+        );
+        let no_conversion = |mut d: pdf_writer::Dict<'_>| {
+            d.pair(Name(b"ColorTransform"), 0);
+        };
+        let inverted = matches!(data, PlaneData::Jpeg { .. }) && space.channels == 4;
         let filter = match data {
-            PlaneData::Jpeg(_) => Name(b"DCTDecode"),
+            PlaneData::Jpeg { .. } | PlaneData::UnmarkedRgb(_) => Name(b"DCTDecode"),
             _ => Name(b"FlateDecode"),
         };
         // Preserve batching for small images and icon grids.
         let buffered = match data {
             PlaneData::Deflated(bytes) => Some(bytes),
-            PlaneData::Jpeg(bytes) if bytes.len() < crate::writer::BATCH_BYTES => Some(bytes),
+            PlaneData::Jpeg { bytes, .. } if bytes.len() < crate::writer::BATCH_BYTES => {
+                Some(bytes)
+            }
             _ => None,
         };
         if let Some(bytes) = buffered {
@@ -471,6 +505,9 @@ impl ImagePlane {
                     .bits_per_component(self.depth as i32);
                 space.write(image.color_space());
                 encoded.filters(&mut image, Some(filter));
+                if rgb {
+                    decode_params(&mut image, encoded.ascii_encoded(), no_conversion);
+                }
                 if inverted {
                     image.decode(INVERT_INKS);
                 }
@@ -530,7 +567,9 @@ impl ImagePlane {
                 if inverted {
                     dict.insert(Name(b"Decode")).array().items(INVERT_INKS);
                 }
-                if let Some(channels) = predictor {
+                if rgb {
+                    decode_params(dict, ascii, no_conversion);
+                } else if let Some(channels) = predictor {
                     let params = |mut d: pdf_writer::Dict<'_>| {
                         d.pair(Name(b"Predictor"), 15)
                             .pair(Name(b"Columns"), self.width as i32)
@@ -539,24 +578,21 @@ impl ImagePlane {
                             d.pair(Name(b"BitsPerComponent"), bits);
                         }
                     };
-                    let entry = dict.insert(Name(b"DecodeParms"));
-                    if ascii {
-                        let mut a = entry.array();
-                        a.item(pdf_writer::Null);
-                        params(a.push().dict());
-                    } else {
-                        params(entry.dict());
-                    }
+                    decode_params(dict, ascii, params);
                 }
             },
             |out| match data {
-                PlaneData::Jpeg(bytes) if !ascii => {
+                PlaneData::UnmarkedRgb(bytes) => {
+                    let mut input = RGB_HEADER.chain(&bytes[2..]);
+                    crate::stream_data::copy(&mut input, out, ascii, false)
+                }
+                PlaneData::Jpeg { bytes, .. } if !ascii => {
                     for block in bytes.chunks(crate::writer::BATCH_BYTES) {
                         out.write_all(block)?;
                     }
                     Ok(())
                 }
-                PlaneData::Jpeg(mut bytes) => {
+                PlaneData::Jpeg { mut bytes, .. } => {
                     crate::stream_data::copy(&mut bytes, out, true, false)
                 }
                 PlaneData::Png { samples, .. } => {
@@ -1006,6 +1042,8 @@ impl<W: Write> Document<W> {
     /// Returns the image ID and dimensions, or `None` without writing anything
     /// when decoding is needed. This lets callers reuse existing decoded pixels.
     /// Checks the header, dimension limits and end marker, not entropy data.
+    /// RGB JPEGs identified by component IDs alone receive an Adobe APP14
+    /// marker in the PDF stream. Compressed samples are unchanged.
     /// A JPEG ICC profile takes precedence over document defaults unless
     /// overridden by [ImageOptions::profile]. The caller handles orientation.
     pub fn register_direct_jpeg(
@@ -1038,7 +1076,11 @@ impl<W: Write> Document<W> {
             .check_dimensions(w, h)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let direct = match (info.components, jpeg.input_colorspace()) {
-            (1, Some(ColorSpace::Luma)) | (3, Some(ColorSpace::YCbCr)) => true,
+            (1, Some(ColorSpace::Luma)) => true,
+            // The decoder gives JFIF precedence over Adobe. PDF readers can
+            // prioritize APP14 instead, so decline conflicting markers.
+            (3, Some(ColorSpace::YCbCr)) => !metadata.has_app14 || metadata.adobe == Some(1),
+            (3, Some(ColorSpace::RGB)) => !metadata.has_app14 || metadata.adobe == Some(0),
             (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
                 let keep_inks = match options.profile {
                     Some(profile) => profile.channels() == 4,
@@ -1057,8 +1099,13 @@ impl<W: Write> Document<W> {
             _ => false,
         };
         if info.pixel_density == 8 && direct {
-            i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
             let channels = info.components;
+            let rgb = jpeg.input_colorspace() == Some(ColorSpace::RGB);
+            let add_marker = rgb && !metadata.has_app14;
+            let extra = if add_marker { RGB_HEADER.len() - 2 } else { 0 };
+            if data.len() > i32::MAX as usize - extra {
+                return Err(invalid("stream too long"));
+            }
             if options.profile.is_none() && metadata.icc_bytes != 0 {
                 let icc = jpeg
                     .icc_profile()
@@ -1084,7 +1131,16 @@ impl<W: Write> Document<W> {
                     height: h,
                     interpolate: options.interpolate,
                 };
-                let id = plane.write(&mut self.writer, space, None, PlaneData::Jpeg(data))?;
+                let id = plane.write(
+                    &mut self.writer,
+                    space,
+                    None,
+                    if add_marker {
+                        PlaneData::UnmarkedRgb(data)
+                    } else {
+                        PlaneData::Jpeg { bytes: data, rgb }
+                    },
+                )?;
                 self.images.record(key, id)
             };
             return Ok(Some((image, w, h)));

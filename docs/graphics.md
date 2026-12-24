@@ -106,3 +106,16 @@ To mix profiles on a page, use `page.set_fill_icc(id, color)?` for fills and `pa
 Register a print ink name and display fallback with `let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), yuba::paint::Color::Rgb(255, 0, 0))?;`. Use one fallback per name across the document. Set default ICC profiles first if applicable.
 
 Use `page.fill_spot(&ink, 0.5, &path, yuba::paint::FillRule::NonZero)?;` for a 50% tint. Use `stroke_spot` for strokes and `set_fill_spot` or `set_stroke_spot` for current colors, including text. Tints range from 0 to 1. `Colorant::All` marks every plate and `Colorant::None` deposits no ink.
+
+To vary one ink across a path, register a linear, radial or sweep gradient. Gradient stops use byte tints from 0 (paper) to 255 (full ink). A 50% tint is approximately 128. The shading references the same separation as the solid ink, including its ICC alternate when configured.
+
+```rust
+let fade = page.register_spot_gradient(
+    &ink,
+    yuba::Gradient::Linear([0., 0., 100., 0.]),
+    &[(0., 0), (0.5, 128), (1., 255)],
+)?;
+page.fill_gradient(fade, &path, yuba::paint::FillRule::NonZero)?;
+```
+
+Register before opening the page or call the same method on the open page. Use `register_spot_gradient_with_spread` for repeated or reflected linear and radial gradients. Use `register_repeating_spot_gradient` to specify a repeat interval, including for sweeps. Both take the ink handle first, followed by the corresponding [gradient](#gradients) arguments with byte tints in place of colors.

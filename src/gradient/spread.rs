@@ -1,4 +1,4 @@
-use super::{Color, Gradient, invalid, samples};
+use super::{Gradient, StopColor, invalid};
 use crate::geom::Rect;
 use std::io::{Result, Write};
 
@@ -161,7 +161,7 @@ impl Periods {
         })
     }
 
-    pub fn function(&self, stops: &[(f32, Color)]) -> Result<Vec<u8>> {
+    pub fn function(&self, stops: &[(f32, impl StopColor)]) -> Result<Vec<u8>> {
         let mut code = Vec::new();
         code.extend_from_slice(b"{ ");
         if let Some((_, k)) = self.local
@@ -204,7 +204,7 @@ impl Periods {
 
 // Each branch consumes one coordinate and returns the color components.
 // A balanced tree keeps calculator nesting logarithmic in the stop count.
-fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, Color)]]) -> Result<()> {
+fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, impl StopColor)]]) -> Result<()> {
     if spans.len() > 1 {
         let (l, r) = spans.split_at(spans.len() / 2);
         write!(code, "dup {} lt {{ ", r[0][0].0)?;
@@ -215,8 +215,8 @@ fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, Color)]]) -> Result<()> {
         return Ok(());
     }
     let pair = spans[0];
-    let (a, n) = samples(pair[0].1);
-    let (b, _) = samples(pair[1].1);
+    let (a, n) = pair[0].1.samples();
+    let (b, _) = pair[1].1.samples();
     write!(code, "{} sub {} div ", pair[0].0, pair[1].0 - pair[0].0)?;
     for i in 0..n {
         if i + 1 < n {

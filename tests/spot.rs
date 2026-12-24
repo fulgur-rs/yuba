@@ -1,6 +1,6 @@
 mod common;
 use yuba::{
-    Colorant, Document,
+    Colorant, Document, Gradient, GradientSpread,
     geom::{PathBuilder, Rect},
     paint::{Color, FillRule, Stroke},
 };
@@ -98,12 +98,22 @@ fn spot_fallback_pixels() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 #[ignore = "requires Ghostscript tiffsep and ImageMagick"]
 fn separate_named_ink_plate() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = plate("solid", &sheet(true)?)?;
+    assert_eq!(samples.len(), 5000);
+    for (x, expected) in [(20, 128), (50, 191), (80, 0)] {
+        let shade = samples[2500 + x];
+        assert!(shade.abs_diff(expected) <= 1, "{x}: {shade}");
+    }
+    Ok(())
+}
+
+fn plate(label: &str, pdf: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("plates-{}", std::process::id()));
+        .join(format!("plates-{}-{label}", std::process::id(),));
     std::fs::create_dir(&dir)?;
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let mut gs = Command::new("gs")
@@ -120,7 +130,7 @@ fn separate_named_ink_plate() -> Result<(), Box<dyn std::error::Error>> {
             ])
             .stdin(Stdio::piped())
             .spawn()?;
-        gs.stdin.take().unwrap().write_all(&sheet(true)?)?;
+        gs.stdin.take().unwrap().write_all(pdf)?;
         let status = gs.wait()?;
         let samples = Command::new("magick")
             .current_dir(&dir)
@@ -135,10 +145,169 @@ fn separate_named_ink_plate() -> Result<(), Box<dyn std::error::Error>> {
     let (status, samples) = result?;
     assert!(status.success());
     assert!(samples.status.success(), "{samples:?}");
-    assert_eq!(samples.stdout.len(), 5000);
-    for (x, expected) in [(20, 128), (50, 191), (80, 0)] {
-        let shade = samples.stdout[2500 + x];
-        assert!(shade.abs_diff(expected) <= 1, "{x}: {shade}");
+    Ok(samples.stdout)
+}
+
+#[test]
+fn gradient_cache_separates_inks_from_gray_and_shares_tint_functions() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let red = doc.register_spot(Colorant::Named("Red Ink"), Color::Rgb(255, 0, 0))?;
+    let blue = doc.register_spot(Colorant::Named("Blue Ink"), Color::Rgb(0, 0, 255))?;
+    let shape = Gradient::Linear([0., 0., 100., 0.]);
+    let stops = [(0., 0), (1., 255)];
+    let gray = doc.register_gradient(shape, &[(0., Color::Gray(0)), (1., Color::Gray(255))])?;
+    let a = doc.register_spot_gradient(&red, shape, &stops)?;
+    let b = doc.register_spot_gradient(&blue, shape, &stops)?;
+    assert_ne!(gray, a);
+    assert_ne!(a, b);
+    let before = doc.stats().objects;
+    assert_eq!(doc.register_spot_gradient(&red, shape, &stops)?, a);
+    assert!(
+        doc.register_spot_gradient(&red, shape, &[(0., 0), (f32::NAN, 50), (1., 255)])
+            .is_err()
+    );
+    let foreign = Document::new(Vec::new())?
+        .register_spot(Colorant::Named("Red Ink"), Color::Rgb(255, 0, 0))?;
+    assert!(doc.register_spot_gradient(&foreign, shape, &stops).is_err());
+    assert_eq!(before, doc.stats().objects);
+    let mut page = doc.start_page(100., 100.)?;
+    page.flush_content()?;
+    assert_eq!(page.register_spot_gradient(&red, shape, &stops)?, a);
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/ShadingType 2").count(), 3);
+    assert_eq!(text.matches("/Separation /").count(), 2);
+    // Two alternate color transforms and one ramp shared with gray.
+    assert_eq!(text.matches("/FunctionType 2").count(), 3);
+    Ok(())
+}
+
+fn gradient_sheet() -> std::io::Result<Vec<u8>> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let ink = doc.register_spot(Colorant::Named("Red Ink"), Color::Rgb(255, 0, 0))?;
+    let ramp = [(0., 0), (1., 255)];
+    let axis = doc.register_spot_gradient(&ink, Gradient::Linear([0., 0., 100., 0.]), &ramp)?;
+    let radial =
+        doc.register_spot_gradient(&ink, Gradient::Radial([50., 50., 0., 50., 50., 50.]), &ramp)?;
+    let fan = doc.register_spot_gradient(
+        &ink,
+        Gradient::Sweep([50., 90., 0.]),
+        &[(0., 0), (0.5, 0), (0.5, 255), (1., 255)],
+    )?;
+    doc.clear_paint_cache();
+    let mut page = doc.start_page(100., 100.)?;
+    let strip = |y| PathBuilder::from_rect(Rect::from_xywh(0., y, 100., 20.).unwrap());
+    page.fill_gradient(axis, &strip(0.), FillRule::NonZero)?;
+    page.flush_content()?;
+    let reflect = page.register_spot_gradient_with_spread(
+        &ink,
+        Gradient::Linear([0., 0., 25., 0.]),
+        &ramp,
+        GradientSpread::Reflect,
+        Rect::from_xywh(0., 20., 100., 20.).unwrap(),
+    )?;
+    page.fill_gradient(reflect, &strip(20.), FillRule::NonZero)?;
+    page.fill_gradient(radial, &strip(40.), FillRule::NonZero)?;
+    let repeat = page.register_repeating_spot_gradient(
+        &ink,
+        Gradient::Linear([0., 0., 100., 0.]),
+        0.0..0.5,
+        &ramp,
+    )?;
+    page.fill_gradient(repeat, &strip(60.), FillRule::NonZero)?;
+    page.fill_gradient(fan, &strip(80.), FillRule::NonZero)?;
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn spot_gradient_uses_the_icc_alternate_for_display() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        gradient_sheet()?,
+        100,
+        100,
+        &[
+            (65, 5, [255; 3]),
+            (65, 15, [255, 0, 0]),
+            (25, 30, [255, 128, 128]),
+            (75, 30, [255, 128, 128]),
+            (25, 50, [255, 128, 128]),
+            (5, 70, [255, 204, 204]),
+            (45, 70, [255, 204, 204]),
+            (20, 90, [255, 204, 204]),
+            (80, 90, [255, 51, 51]),
+        ],
+        12,
+    )
+}
+
+#[test]
+#[ignore = "requires Ghostscript tiffsep and ImageMagick"]
+fn gradient_tints_reach_the_named_plate() -> Result<(), Box<dyn std::error::Error>> {
+    let pixels = plate("ramp", &gradient_sheet()?)?;
+    assert_eq!(pixels.len(), 10000);
+    for (x, y, expected) in [
+        (65, 5, 255),
+        (65, 15, 0),
+        (25, 30, 128),
+        (25, 50, 128),
+        (5, 70, 204),
+        (20, 90, 204),
+        (80, 90, 51),
+    ] {
+        let actual = pixels[y * 100 + x];
+        assert!(actual.abs_diff(expected) <= 10, "{x},{y}: {actual}");
     }
+    Ok(())
+}
+
+#[test]
+fn all_shadings_reference_one_separation_and_the_original_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(gradient_sheet()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
+    let resources = pages[0].try_get_key(b"/Resources")?;
+    let profile = resources
+        .try_get_key(b"/ColorSpace")?
+        .try_get_key(b"/DefaultRGB")?
+        .try_get_array_item(1)?;
+    assert_eq!(
+        profile
+            .get_stream_data(flpdf::DecodeLevel::Generalized)?
+            .as_slice(),
+        yuba::SRGB
+    );
+    let shadings = resources.try_get_key(b"/Shading")?.try_get_dict_as_map()?;
+    assert_eq!(shadings.len(), 5);
+    let mut ink = None;
+    for shading in shadings.into_values() {
+        let dict = if shading.try_is_stream()? {
+            shading.try_get_stream_dict()?
+        } else {
+            shading
+        };
+        let space = dict.try_get_key(b"/ColorSpace")?;
+        let id = space.object_ref().expect("indirect separation");
+        assert_eq!(*ink.get_or_insert(id), id);
+        assert_eq!(space.try_get_array_item(0)?.try_get_name()?, b"/Separation");
+        assert_eq!(space.try_get_array_item(1)?.try_get_name()?, b"/Red Ink");
+        let alternate = space.try_get_array_item(2)?;
+        assert_eq!(
+            alternate.try_get_array_item(0)?.try_get_name()?,
+            b"/ICCBased"
+        );
+        assert!(alternate.try_get_array_item(1)?.is_same_object_as(&profile));
+    }
+    assert!(!pdf.any_warnings());
     Ok(())
 }

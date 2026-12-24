@@ -29,6 +29,15 @@ pub struct SpotColor {
     resource: String,
 }
 
+impl SpotColor {
+    pub(crate) fn reference(&self, doc: &Document<impl Write>) -> Result<Ref> {
+        if !Arc::ptr_eq(&self.owner, &doc.owner) {
+            return Err(invalid("ink belongs to another document"));
+        }
+        Ok(self.id)
+    }
+}
+
 impl<W: Write> Document<W> {
     /// Define an ink and its full-tint alternate color. Each ink name must
     /// have one consistent alternate color throughout the document.
@@ -79,13 +88,11 @@ impl<W: Write> Document<W> {
 
 impl<W: Write> Page<'_, W> {
     fn use_spot<'s>(&mut self, ink: &'s SpotColor, tint: f32) -> Result<Name<'s>> {
-        if !Arc::ptr_eq(&ink.owner, &self.doc.owner) {
-            return Err(invalid("ink belongs to another document"));
-        }
+        let id = ink.reference(self.doc)?;
         if !(0.0..=1.0).contains(&tint) {
             return Err(invalid("invalid ink tint"));
         }
-        self.drawing.color_spaces.spots.insert(ink.id);
+        self.drawing.color_spaces.spots.insert(id);
         Ok(Name(ink.resource.as_bytes()))
     }
 

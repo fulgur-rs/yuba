@@ -1,6 +1,6 @@
 mod spread;
 use crate::{
-    Document, Page,
+    Document, Page, SpotColor,
     geom::Path,
     paint::{self, Color, FillRule, samples},
     writer::invalid,
@@ -52,8 +52,25 @@ impl Functions {
     }
 }
 
-fn components(color: Color) -> impl Iterator<Item = f32> {
-    let (values, n) = samples(color);
+// Borrow the original stops for both process colors and single-ink tints.
+trait StopColor: Copy {
+    fn samples(self) -> ([u8; 4], usize);
+}
+
+impl StopColor for Color {
+    fn samples(self) -> ([u8; 4], usize) {
+        samples(self)
+    }
+}
+
+impl StopColor for u8 {
+    fn samples(self) -> ([u8; 4], usize) {
+        ([self, 0, 0, 0], 1)
+    }
+}
+
+fn components(color: impl StopColor) -> impl Iterator<Item = f32> {
+    let (values, n) = color.samples();
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)
 }
 impl<W: Write> Document<W> {
@@ -83,7 +100,7 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        self.register_shading(shape, stops, None)
+        self.register_shading(shape, stops, None, None)
     }
 
     /// Register an axial or radial shading covering `bounds` in gradient space.
@@ -97,11 +114,7 @@ impl<W: Write> Document<W> {
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
-        if spread == GradientSpread::Pad {
-            return self.register_gradient(shape, stops);
-        }
-        let periods = spread::Periods::new(shape, spread, bounds)?;
-        self.register_shading(periods.shape, stops, Some(periods))
+        self.register_spread(shape, stops, spread, bounds, None)
     }
 
     /// Repeat the stops over a subinterval of the gradient's parameter space.
@@ -126,29 +139,91 @@ impl<W: Write> Document<W> {
         stops: &[(f32, Color)],
         reflect: bool,
     ) -> Result<GradientId> {
-        let start = f64::from(interval.start);
-        let period = f64::from(interval.end) - start;
-        let span = period.recip() as f32;
-        if !period.is_finite() || !span.is_finite() || span <= 0. {
-            return Err(invalid("invalid gradient interval"));
-        }
-        let periods = spread::Periods {
+        self.register_shading(shape, stops, Some(periods(shape, interval, reflect)?), None)
+    }
+
+    /// Register a gradient in a single separation color space. Each stop is
+    /// (offset, tint), with 0 for paper and 255 for full ink. The ink must
+    /// belong to this document. See [Self::register_gradient] for offset rules.
+    ///
+    /// ```
+    /// use yuba::{Colorant, Document, Gradient, geom::{PathBuilder, Rect}, paint::{Color, FillRule}};
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut doc = Document::new(Vec::new())?;
+    /// doc.use_srgb()?;
+    /// let ink = doc.register_spot(Colorant::Named("Red Ink"), Color::Rgb(255, 0, 0))?;
+    /// let fade = doc.register_spot_gradient(
+    ///     &ink, Gradient::Linear([0., 0., 100., 0.]), &[(0., 0), (1., 255)],
+    /// )?;
+    /// let mut page = doc.start_page(100., 20.)?;
+    /// let strip = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 20.).unwrap());
+    /// page.fill_gradient(fade, &strip, FillRule::NonZero)?;
+    /// page.finish()?;
+    /// let pdf = doc.finish()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn register_spot_gradient(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        stops: &[(f32, u8)],
+    ) -> Result<GradientId> {
+        self.register_shading(shape, stops, None, Some(ink.reference(self)?))
+    }
+
+    /// Repeat or reflect a single ink over the supplied linear or radial bounds.
+    /// See [Self::register_spot_gradient] for tint values.
+    pub fn register_spot_gradient_with_spread(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        stops: &[(f32, u8)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        self.register_spread(shape, stops, spread, bounds, Some(ink.reference(self)?))
+    }
+
+    /// Repeat ink tints over a parameter interval, including a sweep turn.
+    /// See [Self::register_repeating_gradient] for interval semantics.
+    pub fn register_repeating_spot_gradient(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, u8)],
+    ) -> Result<GradientId> {
+        self.register_shading(
             shape,
-            start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
-            span,
-            reflect,
-            local: None,
-        };
-        self.register_shading(shape, stops, Some(periods))
+            stops,
+            Some(periods(shape, interval, false)?),
+            Some(ink.reference(self)?),
+        )
+    }
+
+    fn register_spread(
+        &mut self,
+        shape: Gradient,
+        stops: &[(f32, impl StopColor)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+        ink: Option<Ref>,
+    ) -> Result<GradientId> {
+        if spread == GradientSpread::Pad {
+            return self.register_shading(shape, stops, None, ink);
+        }
+        let periods = spread::Periods::new(shape, spread, bounds)?;
+        self.register_shading(periods.shape, stops, Some(periods), ink)
     }
 
     fn register_shading(
         &mut self,
         shape: Gradient,
-        stops: &[(f32, Color)],
+        stops: &[(f32, impl StopColor)],
         periods: Option<spread::Periods>,
+        ink: Option<Ref>,
     ) -> Result<GradientId> {
-        let (key, function_key, coords, count) = shading_key(&shape, stops, periods.as_ref())?;
+        let (key, function_key, coords, count) = shading_key(&shape, stops, periods.as_ref(), ink)?;
         let center = match shape {
             Gradient::Sweep([x, y, _]) => Some([x.to_bits(), y.to_bits()]),
             _ => None,
@@ -181,7 +256,11 @@ impl<W: Write> Document<W> {
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    colors.write(mesh.color_space(), count);
+                    if let Some(id) = ink {
+                        mesh.pair(Name(b"ColorSpace"), id);
+                    } else {
+                        colors.write(mesh.color_space(), count);
+                    }
                 })?;
                 self.gradients.insert(key, id);
                 self.colors_locked = true;
@@ -255,7 +334,11 @@ impl<W: Write> Document<W> {
             } else {
                 shading.coords(coords.iter().copied()).extend([true, true]);
             }
-            colors.write(shading.color_space(), count);
+            if let Some(id) = ink {
+                shading.pair(Name(b"ColorSpace"), id);
+            } else {
+                colors.write(shading.color_space(), count);
+            }
         })?;
         self.gradients.insert(key, id);
         self.colors_locked = true;
@@ -263,7 +346,62 @@ impl<W: Write> Document<W> {
     }
 }
 
+fn periods(
+    shape: Gradient,
+    interval: std::ops::Range<f32>,
+    reflect: bool,
+) -> Result<spread::Periods> {
+    let start = f64::from(interval.start);
+    let period = f64::from(interval.end) - start;
+    let span = period.recip() as f32;
+    if !period.is_finite() || !span.is_finite() || span <= 0. {
+        return Err(invalid("invalid gradient interval"));
+    }
+    Ok(spread::Periods {
+        shape,
+        start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
+        span,
+        reflect,
+        local: None,
+    })
+}
+
 impl<W: Write> Page<'_, W> {
+    /// Register while drawing. See [Document::register_spot_gradient].
+    pub fn register_spot_gradient(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        stops: &[(f32, u8)],
+    ) -> Result<GradientId> {
+        self.doc.register_spot_gradient(ink, shape, stops)
+    }
+
+    /// See [Document::register_spot_gradient_with_spread].
+    pub fn register_spot_gradient_with_spread(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        stops: &[(f32, u8)],
+        spread: GradientSpread,
+        bounds: crate::geom::Rect,
+    ) -> Result<GradientId> {
+        self.doc
+            .register_spot_gradient_with_spread(ink, shape, stops, spread, bounds)
+    }
+
+    /// See [Document::register_repeating_spot_gradient].
+    pub fn register_repeating_spot_gradient(
+        &mut self,
+        ink: &SpotColor,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, u8)],
+    ) -> Result<GradientId> {
+        self.doc
+            .register_repeating_spot_gradient(ink, shape, interval, stops)
+    }
+
     /// Register during drawing, sharing the document cache even across page flushes.
     /// See [Document::register_gradient].
     pub fn register_gradient(
@@ -338,7 +476,7 @@ impl<W: Write> Page<'_, W> {
 // A unit fan of degenerate Coons patches. Only the angular coordinate
 // changes color. Each chord covers at most 1/32 turn, so the mesh is
 // independent of the page size and can be shared between different clips.
-fn sweep_mesh(start: f32, stops: &[(f32, Color)]) -> Vec<u8> {
+fn sweep_mesh(start: f32, stops: &[(f32, impl StopColor)]) -> Vec<u8> {
     let mut data = Vec::new();
     let angle = f64::from(start).rem_euclid(360.).to_radians();
     let point = |t: f64| {
@@ -347,8 +485,8 @@ fn sweep_mesh(start: f32, stops: &[(f32, Color)]) -> Vec<u8> {
     };
     let mut a = point(0.);
     for pair in stops.windows(2) {
-        let (from, n) = samples(pair[0].1);
-        let (to, _) = samples(pair[1].1);
+        let (from, n) = pair[0].1.samples();
+        let (to, _) = pair[1].1.samples();
         let base = f64::from(pair[0].0);
         let span = f64::from(pair[1].0) - base;
         let steps = (span * 32.).ceil() as u32;
@@ -382,8 +520,9 @@ fn sweep_mesh(start: f32, stops: &[(f32, Color)]) -> Vec<u8> {
 
 fn shading_key<'a>(
     shape: &'a Gradient,
-    stops: &[(f32, Color)],
+    stops: &[(f32, impl StopColor)],
     periods: Option<&spread::Periods>,
+    ink: Option<Ref>,
 ) -> Result<(blake3::Hash, blake3::Hash, &'a [f32], usize)> {
     let coords: &[f32] = match shape {
         Gradient::Linear(v) if v[..2] != v[2..] => v,
@@ -402,7 +541,7 @@ fn shading_key<'a>(
     {
         return Err(invalid("invalid gradient coordinates or endpoints"));
     }
-    let count = samples(stops[0].1).1;
+    let count = stops[0].1.samples().1;
     let mut hash = blake3::Hasher::new();
     // Hash the calculator inputs separately from the geometry that
     // places it. Sweep angles and radial cone parameters affect the code.
@@ -424,7 +563,7 @@ fn shading_key<'a>(
     }
     let mut previous = -1.;
     for &(offset, color) in stops {
-        let (bytes, n) = samples(color);
+        let (bytes, n) = color.samples();
         if !offset.is_finite()
             || offset < previous
             || (offset == previous && (offset == 0. || offset == 1.))
@@ -437,6 +576,8 @@ fn shading_key<'a>(
     }
 
     let function = hash.finalize();
+    // An ink and a gray ramp may share a numeric function but never a shading.
+    hash.update(&ink.map_or(0, Ref::get).to_le_bytes());
     hash.update(&[coords.len() as u8]);
     for v in coords {
         hash.update(&v.to_le_bytes());
@@ -459,5 +600,5 @@ pub(crate) fn check_gradient(
     } else {
         shape
     };
-    shading_key(&adjusted, stops, None).map(|_| ())
+    shading_key(&adjusted, stops, None, None).map(|_| ())
 }

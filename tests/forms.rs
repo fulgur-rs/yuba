@@ -271,7 +271,34 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
     let font = doc.register_font(data, 0, &[])?;
-    let field = doc.text_field(None, "city", "都市", "京都", FieldFont::Embedded(font), 16.)?;
+    let options = yuba::TextFieldOptions {
+        value: "京都",
+        max_len: Some(2),
+        required: true,
+        ..Default::default()
+    };
+    assert!(
+        doc.text_field_with_options(
+            None,
+            "city",
+            "都市",
+            FieldFont::Embedded(font),
+            16.,
+            yuba::TextFieldOptions {
+                default_value: Some("東京"),
+                ..options
+            }
+        )
+        .is_err()
+    );
+    let field = doc.text_field_with_options(
+        None,
+        "city",
+        "都市",
+        FieldFont::Embedded(font),
+        16.,
+        options,
+    )?;
     let items = [
         yuba::ChoiceItem::new("東京都").export("13"),
         yuba::ChoiceItem::new("北海道").export("01"),
@@ -313,6 +340,7 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     assert!(errors.is_empty(), "{errors:?}");
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains("/Ff 1"));
+    assert!(text.contains("/Ff 3"));
     let file = tempfile::NamedTempFile::new()?;
     std::fs::write(file.path(), pdf)?;
     assert!(
@@ -352,13 +380,17 @@ fn form_values_are_delivered_before_widgets() -> std::io::Result<()> {
     let sink = Sink::default();
     let mut doc = Document::new(sink.clone())?;
     let parent = doc.field_group(None, "section")?;
-    let text = doc.text_field(
+    let text = doc.text_field_with_options(
         Some(&parent),
         "name",
         "Name",
-        "early-value",
         FieldFont::Standard(StandardFont::Courier),
         12.,
+        yuba::TextFieldOptions {
+            value: "early-value",
+            default_value: Some("early-reset"),
+            ..Default::default()
+        },
     )?;
     let flag = doc.checkbox(Some(&parent), "ok", "checked-early", true)?;
     let items = [yuba::ChoiceItem::new("urgent").export("P0")];
@@ -378,6 +410,7 @@ fn form_values_are_delivered_before_widgets() -> std::io::Result<()> {
     {
         let buf = sink.0.borrow();
         let prefix = String::from_utf8_lossy(&buf);
+        assert!(prefix.contains("/DV (early-reset)"));
         assert!(prefix.contains("(early-value)") && prefix.contains("(checked-early)"));
         assert!(prefix.contains("(urgent)") && prefix.contains("/V (P0)"));
         assert!(!prefix.contains("/Widget") && !prefix.contains("xref"));
@@ -593,4 +626,90 @@ fn radio_pixels() -> Result<(), Box<dyn std::error::Error>> {
         ],
         30,
     )
+}
+
+#[test]
+fn text_options_validate_before_registration_and_preserve_reset()
+-> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldFont, StandardFont, TextFieldOptions};
+    let mut doc = Document::new(Vec::new())?;
+    let font = FieldFont::Standard(StandardFont::Helvetica);
+    let options = TextFieldOptions {
+        value: "Café",
+        default_value: Some("Tea"),
+        mapping_name: Some("drink"),
+        max_len: Some(4),
+        required: true,
+        no_export: true,
+        no_spellcheck: true,
+        no_scroll: true,
+        ..Default::default()
+    };
+    let before = doc.stats().bytes_written;
+    for bad in [
+        TextFieldOptions {
+            max_len: Some(0),
+            ..options
+        },
+        TextFieldOptions {
+            max_len: Some(u32::MAX),
+            ..options
+        },
+        TextFieldOptions {
+            max_len: Some(3),
+            ..options
+        },
+        TextFieldOptions {
+            default_value: Some("Water"),
+            ..options
+        },
+        TextFieldOptions {
+            default_value: Some("a\nb"),
+            ..options
+        },
+        TextFieldOptions {
+            default_value: Some("水"),
+            ..options
+        },
+    ] {
+        assert!(
+            doc.text_field_with_options(None, "order", "Order", font, 12., bad)
+                .is_err()
+        );
+        assert_eq!(doc.stats().bytes_written, before);
+        assert_eq!(doc.stats().form_fields, 0);
+    }
+    let field = doc.text_field_with_options(None, "order", "Order", font, 12., options)?;
+    for _ in 0..2 {
+        let mut page = doc.start_page(200., 100.)?;
+        page.text_field(&field, PageBox::new(5., 5., 150., 35.), None)?;
+        page.finish()?;
+    }
+    let bytes = doc.finish()?;
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(bytes),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let field = pdf
+        .root_handle()?
+        .try_get_key(b"/AcroForm")?
+        .try_get_key(b"/Fields")?
+        .try_get_array_item(0)?;
+    assert_eq!(
+        field.try_get_key(b"/Ff")?.try_get_int_value()?,
+        6 | (3 << 22)
+    );
+    assert_eq!(
+        field.try_get_key(b"/V")?.try_get_utf8_value()?,
+        "Café".as_bytes()
+    );
+    assert_eq!(field.try_get_key(b"/MaxLen")?.try_get_int_value()?, 4);
+    assert_eq!(field.try_get_key(b"/TM")?.try_get_string_value()?, b"drink");
+    assert_eq!(field.try_get_key(b"/DV")?.try_get_string_value()?, b"Tea");
+    assert_eq!(field.try_get_key(b"/Kids")?.try_get_array_n_items()?, 2);
+    assert!(!pdf.any_warnings());
+    Ok(())
 }

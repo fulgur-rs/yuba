@@ -125,4 +125,21 @@ fn entry(out: impl std::io::Write) -> std::io::Result<()> {
 
 `FieldFont::Standard` creates editable PDF 1.x fields with WinAnsi initial values. With `text` enabled, `FieldFont::Embedded(font_id)` uses a registered outline font. Yuba shapes initial text such as Japanese, embeds a subset and makes the field read-only. Both modes clip overflow.
 
-Yuba writes initial values and labels at definition time. Drop `TextField` and its clones after the final placement to release display values. The document retains names, child references, the latest display size and appearance references. In `doc.stats()`, `form_fields` counts fields, `widgets` counts placements and `standard_fonts` counts standard fonts used.
+Use `text_field_with_options` to give the field a separate reset value and control editing.
+
+```rust
+let field = doc.text_field_with_options(
+    None, "name", "Name", FieldFont::Standard(StandardFont::Helvetica), 12.,
+    yuba::TextFieldOptions {
+        value: "Ada",
+        default_value: Some(""),
+        max_len: Some(40),
+        required: true,
+        ..Default::default()
+    },
+)?;
+```
+
+Reset clears this field. Omitting `default_value` restores the initial value. Embedded fonts require identical initial and reset values because their subsets cover the initial appearance. The maximum length counts Unicode scalar values in both strings. An invalid value leaves the field name available for another attempt.
+
+Yuba writes initial values, reset values and labels at definition time. Drop `TextField` and its clones after the final placement to release display values. The document retains names, child references, the latest display size and appearance references. In `doc.stats()`, `form_fields` counts fields, `widgets` counts placements and `standard_fonts` counts standard fonts used.

@@ -213,7 +213,15 @@ mod external {
                         value: "鶴 & Crane",
                     }],
                 }],
-                created: Some("2026-02-01".parse()?),
+                created: Some(
+                    match archive {
+                        A1a | A3a => "2026-02-01T12:00:00+09:00",
+                        A1b | A3b => "2026-02-01T01:00:00-03:30",
+                        A2a | A4f => "2026-02-01T00:15:00-00:30",
+                        _ => "2026-02-01",
+                    }
+                    .parse()?,
+                ),
                 language: Some("ja"),
                 ..Default::default()
             };

@@ -2,7 +2,7 @@
 mod schema;
 use crate::{Document, writer::invalid};
 use pdf_writer::{
-    Date, TextStr,
+    Name, Str, TextStr,
     writers::{Catalog, DocumentInfo},
 };
 pub use schema::{XmpProperty, XmpSchema};
@@ -10,22 +10,77 @@ use std::{
     io::{self, Write},
     str::FromStr,
 };
-use xmp_writer::{DateTime, Namespace, RenditionClass, Timezone, XmpWriter};
+use xmp_writer::{Namespace, RenditionClass, XmpWriter};
 
-/// UTC timestamp. Missing month/day default to January/first, time to midnight.
-/// Accepts YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDThh:mm:ss with optional Z.
+/// A local date and time with a signed UTC offset in minutes.
+///
+/// Accepts YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDThh:mm:ss optionally
+/// followed by Z or ±hh:mm. Missing month and day default to 1, the time
+/// to midnight and the offset to UTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Timestamp(u16, u8, u8, u8, u8, u8);
+pub struct Timestamp(u16, u8, u8, u8, u8, u8, i16);
 
 impl Timestamp {
+    /// Local year, month, day, hour, minute and second.
     pub fn components(self) -> (u16, u8, u8, u8, u8, u8) {
         (self.0, self.1, self.2, self.3, self.4, self.5)
     }
+
+    /// Signed minutes east of UTC.
+    pub fn utc_offset_minutes(self) -> i16 {
+        self.6
+    }
+
+    /// Assign an offset without changing the local date or time.
+    pub fn with_utc_offset_minutes(mut self, minutes: i16) -> io::Result<Self> {
+        if minutes.unsigned_abs() >= 24 * 60 {
+            return Err(invalid("UTC offset must be between -23:59 and +23:59"));
+        }
+        self.6 = minutes;
+        Ok(self)
+    }
+
+    pub(crate) fn pdf_date(self) -> String {
+        let (y, m, d, h, min, s) = self.components();
+        format!(
+            "D:{y:04}{m:02}{d:02}{h:02}{min:02}{s:02}{}",
+            Zone(self.utc_offset_minutes(), '\'')
+        )
+    }
 }
+
+impl std::fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (y, m, d, h, min, s) = self.components();
+        write!(
+            f,
+            "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}{}",
+            Zone(self.utc_offset_minutes(), ':')
+        )
+    }
+}
+
+// The PDF and XMP writer date types derive the sign from whole hours,
+// losing the minus sign for offsets between -00:59 and -00:01.
+struct Zone(i16, char);
+
+impl std::fmt::Display for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(offset, separator) = *self;
+        if offset == 0 {
+            return f.write_str("Z");
+        }
+        let sign = if offset < 0 { '-' } else { '+' };
+        let minutes = offset.unsigned_abs();
+        write!(f, "{sign}{:02}{separator}{:02}", minutes / 60, minutes % 60)
+    }
+}
+
 impl FromStr for Timestamp {
     type Err = io::Error;
     fn from_str(input: &str) -> io::Result<Self> {
-        let error = || invalid("invalid creation date: expected YYYY[-MM[-DD[Thh:mm:ss[Z]]]]");
+        let error =
+            || invalid("invalid creation date: expected YYYY[-MM[-DD[Thh:mm:ss[Z or ±hh:mm]]]]");
         let number = |s: &str, n| {
             if s.len() != n || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(error());
@@ -55,8 +110,24 @@ impl FromStr for Timestamp {
         if day == 0 || day > days {
             return Err(error());
         }
+        let mut offset = 0;
         let (h, m, s) = if let Some(time) = time {
-            let mut parts = time.strip_suffix('Z').unwrap_or(time).split(':');
+            let (time, zone) = time.split_at_checked(8).ok_or_else(error)?;
+            if !matches!(zone, "" | "Z") {
+                let (sign, zone) = zone.split_at_checked(1).ok_or_else(error)?;
+                let (hours, minutes) = zone.split_once(':').ok_or_else(error)?;
+                let (hours, minutes) = (pair(hours)?, pair(minutes)?);
+                if minutes > 59 {
+                    return Err(error());
+                }
+                let total = i16::from(hours) * 60 + i16::from(minutes);
+                offset = match sign {
+                    "+" => total,
+                    "-" => -total,
+                    _ => return Err(error()),
+                };
+            }
+            let mut parts = time.split(':');
             let mut field = || pair(parts.next().ok_or_else(error)?);
             let result = (field()?, field()?, field()?);
             if parts.next().is_some() || result.0 > 23 || result.1 > 59 || result.2 > 59 {
@@ -66,7 +137,7 @@ impl FromStr for Timestamp {
         } else {
             (0, 0, 0)
         };
-        Ok(Self(year, month, day, h, m, s))
+        Self(year, month, day, h, m, s, 0).with_utc_offset_minutes(offset)
     }
 }
 
@@ -188,15 +259,10 @@ impl<W: Write> Document<W> {
                         info.producer(TextStr(v));
                     }
                 }
-                if let Some(Timestamp(y, m, d, h, min, s)) = metadata.created {
-                    let date = Date::new(y)
-                        .month(m)
-                        .day(d)
-                        .hour(h)
-                        .minute(min)
-                        .second(s)
-                        .utc_offset_hour(0);
-                    info.creation_date(date).modified_date(date);
+                if let Some(created) = metadata.created {
+                    let date = created.pdf_date();
+                    info.pair(Name(b"CreationDate"), Str(date.as_bytes()))
+                        .pair(Name(b"ModDate"), Str(date.as_bytes()));
                 }
             })?;
             Some(id)
@@ -242,9 +308,10 @@ impl<'a> Metadata<'a> {
         if let Some(v) = self.producer {
             x.producer(v);
         }
-        if let Some(Timestamp(y, m, d, h, min, s)) = self.created {
-            let date = DateTime::new(y, m, d, h, min, s, Timezone::Utc);
-            x.create_date(date).modify_date(date);
+        if let Some(created) = self.created {
+            let date = created.to_string();
+            x.element("CreateDate", Namespace::Xmp).value(date.as_str());
+            x.element("ModifyDate", Namespace::Xmp).value(date.as_str());
         }
         if let Some(v) = self.instance_id {
             x.instance_id(v);

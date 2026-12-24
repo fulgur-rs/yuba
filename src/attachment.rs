@@ -4,7 +4,7 @@ use crate::{
     writer::{Writer, invalid},
 };
 pub use pdf_writer::types::AssociationKind;
-use pdf_writer::{Date, Name, Ref, Str, TextStr, writers::Catalog};
+use pdf_writer::{Name, Ref, Str, TextStr, writers::Catalog};
 use std::{
     collections::BTreeMap,
     io::{Read, Result, Write},
@@ -106,7 +106,7 @@ impl<W: Write> Document<W> {
             let mut params = stream.params();
             params.size(size);
             if let Some(t) = file.modified {
-                params.modification_date(date(t));
+                params.pair(Name(b"ModDate"), Str(t.pdf_date().as_bytes()));
             }
         })?;
         self.file_spec(file, key, data)
@@ -133,7 +133,7 @@ impl<W: Write> Document<W> {
                 let mut params = dict.insert(Name(b"Params")).dict();
                 params.pair(Name(b"Size"), size);
                 if let Some(t) = file.modified {
-                    params.pair(Name(b"ModDate"), date(t));
+                    params.pair(Name(b"ModDate"), Str(t.pdf_date().as_bytes()));
                 }
             },
             |out| {
@@ -192,17 +192,6 @@ impl<W: Write> Document<W> {
         }
         Ok(id)
     }
-}
-
-fn date(t: Timestamp) -> Date {
-    let (y, m, d, h, min, s) = t.components();
-    Date::new(y)
-        .month(m)
-        .day(d)
-        .hour(h)
-        .minute(min)
-        .second(s)
-        .utc_offset_hour(0)
 }
 
 pub(crate) struct Index {

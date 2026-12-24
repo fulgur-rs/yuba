@@ -10,7 +10,7 @@ mod sbix;
 mod svg;
 use crate::{
     Document, Page,
-    writer::{Writer, invalid},
+    writer::{I32_BOUNDARY, Writer, encodable_coordinate, invalid},
 };
 use pdf_writer::{
     Name, Rect, Ref, Str,
@@ -240,14 +240,6 @@ impl Advances {
 }
 
 const TOLERANCE: f64 = 0.005;
-
-// pdf-writer 0.14 converts both signs of 2^31 to i32 before writing.
-// The positive value saturates and the negative value overflows abs().
-const I32_BOUNDARY: f32 = 2147483648.;
-
-fn encodable_coordinate(value: f32) -> bool {
-    value.is_finite() && value.abs() != I32_BOUNDARY
-}
 
 // A relative move or doubled spacing can exceed the PDF 1.4 real limit
 // even when both absolute positions fit. pdf-writer emits whole numbers

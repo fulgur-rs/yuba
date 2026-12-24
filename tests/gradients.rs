@@ -65,6 +65,7 @@ fn invalid_gradients_do_not_reserve_objects() {
         Gradient::Linear([1.; 4]),
         Gradient::Radial([1., 1., -1., 2., 2., 10.]),
         Gradient::Linear([0., 0., 0., f32::INFINITY]),
+        Gradient::Linear([-2_147_483_648., 0., 0., 0.]),
     ] {
         assert!(
             doc.register_gradient(shape, &[(0., black), (1., white)])

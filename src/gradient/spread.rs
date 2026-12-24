@@ -93,7 +93,9 @@ impl Periods {
                     let span = distance / speed.copysign(dr);
                     let (u, v) = (dx * span, dy * span);
                     let matrix = [u, v, -v, u, a, b].map(|n| n as f32);
-                    if !matrix.iter().all(|n| n.is_finite()) || matrix[..2] == [0., 0.] {
+                    if !matrix.into_iter().all(crate::writer::encodable_coordinate)
+                        || matrix[..2] == [0., 0.]
+                    {
                         return Err(invalid("invalid tangent gradient transform"));
                     }
                     let k = (dr.abs() - speed) * (dr.abs() + speed) / (speed * speed);

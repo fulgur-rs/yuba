@@ -51,6 +51,8 @@ fn validate_pattern_and_owner() -> std::io::Result<()> {
     for (step, t) in [
         (0., Transform::identity()),
         (f32::NAN, Transform::identity()),
+        (2_147_483_648., Transform::identity()),
+        (1., Transform::from_translate(-2_147_483_648., 0.)),
         (1., Transform::from_scale(1., 0.)),
     ] {
         let mut doc = Document::new(Vec::new())?;

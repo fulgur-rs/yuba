@@ -958,6 +958,9 @@ impl<W: Write> Page<'_, W> {
             Rotate90FlipH => [0., -h, -w, 0., x2, y2],
             Rotate270FlipH => [0., h, w, 0., x1, y1],
         };
+        if !matrix.into_iter().all(crate::writer::encodable_coordinate) {
+            return Err(invalid("invalid image transform"));
+        }
         let name = self.bind_image(id)?;
         self.drawing
             .content

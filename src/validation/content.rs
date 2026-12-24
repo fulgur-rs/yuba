@@ -48,6 +48,47 @@ struct Sequence {
     tag: usize,
     artifact: usize,
     opaque: bool,
+    slots: Slots,
+}
+
+#[derive(Clone, Copy)]
+enum Mcid {
+    Absent,
+    Invalid,
+    Id(usize),
+}
+
+// Yuba assigns a dense prefix, including reservations for deferred tags.
+// Only reordered raw content needs a set. Never size it from an input ID.
+#[derive(Default)]
+struct Slots {
+    next: usize,
+    later: BTreeSet<usize>,
+    error: Option<String>,
+}
+
+impl Slots {
+    fn record(&mut self, mcid: Mcid, parents: usize) {
+        if self.error.is_some() {
+            return;
+        }
+        self.error = match mcid {
+            Mcid::Absent => None,
+            Mcid::Invalid => Some("invalid or repeated MCID key".into()),
+            Mcid::Id(id) if id >= parents => Some(format!("MCID {id} has no parent slot")),
+            Mcid::Id(id) if id == self.next => {
+                self.next += 1;
+                while !self.later.is_empty() && self.later.remove(&self.next) {
+                    self.next += 1;
+                }
+                None
+            }
+            Mcid::Id(id) if id < self.next || !self.later.insert(id) => {
+                Some(format!("duplicate MCID {id}"))
+            }
+            Mcid::Id(_) => None,
+        };
+    }
 }
 
 // Names may contain #XX escapes. Avoid allocating a decoded string for
@@ -74,20 +115,29 @@ fn named(mut name: &[u8], expected: &[u8]) -> bool {
 // Consume an inline property list after its opening <<. Only a top-level
 // key with a nonnegative integer value identifies marked content. Skip
 // compound values as one operand without recursion or a nesting stack.
-fn has_mcid(bytes: &mut &[u8]) -> bool {
+fn read_mcid(bytes: &mut &[u8]) -> Mcid {
     let mut depth = 0usize;
     let mut key = None;
-    let mut found = false;
+    let mut found = Mcid::Absent;
     while !bytes.is_empty() {
         let token = next(bytes);
         match token {
             [b'%', ..] | [0] => continue,
-            b">>" if depth == 0 => return found,
+            b">>" if depth == 0 => {
+                return if key == Some(true) {
+                    Mcid::Invalid
+                } else {
+                    found
+                };
+            }
             b">>" | b"]" => {
                 depth = depth.saturating_sub(1);
                 continue;
             }
             b"<<" | b"[" => {
+                if key == Some(true) {
+                    found = Mcid::Invalid;
+                }
                 depth += 1;
                 key = None;
             }
@@ -95,16 +145,20 @@ fn has_mcid(bytes: &mut &[u8]) -> bool {
             _ => match key.take() {
                 None => key = Some(named(token, b"/MCID")),
                 Some(true) => {
-                    found |= std::str::from_utf8(token)
+                    let id = std::str::from_utf8(token)
                         .ok()
                         .and_then(|s| s.parse::<i32>().ok())
-                        .is_some_and(|id| id >= 0);
+                        .and_then(|id| usize::try_from(id).ok());
+                    found = match (found, id) {
+                        (Mcid::Absent, Some(id)) => Mcid::Id(id),
+                        _ => Mcid::Invalid,
+                    };
                 }
                 Some(false) => {}
             },
         }
     }
-    false
+    Mcid::Absent
 }
 
 impl Sequence {
@@ -115,11 +169,12 @@ impl Sequence {
     fn scan(
         &mut self,
         mut bytes: &[u8],
+        parents: usize,
         lookup: impl Fn(&[u8]) -> Option<Object>,
         mut place: impl FnMut(Ref, Scope, bool),
     ) -> Paint {
         let mut paint = Paint::default();
-        let mut mcid = false;
+        let mut mcid = Mcid::Absent;
         let mut name = None;
         let mut tag = None;
         while !self.opaque && !bytes.is_empty() {
@@ -132,7 +187,7 @@ impl Sequence {
                     continue;
                 }
                 b"<<" => {
-                    mcid = has_mcid(&mut bytes);
+                    mcid = read_mcid(&mut bytes);
                     continue;
                 }
                 b"BI" => {
@@ -144,7 +199,10 @@ impl Sequence {
                 }
                 b"BMC" | b"BDC" => {
                     // ActualText alone does not connect text to the tree.
-                    if self.tag != 0 || (op == b"BDC" && mcid) {
+                    if op == b"BDC" {
+                        self.slots.record(mcid, parents);
+                    }
+                    if self.tag != 0 || (op == b"BDC" && matches!(mcid, Mcid::Id(_))) {
                         self.tag += 1;
                     }
                     if self.artifact != 0 || tag.or(name).is_some_and(|n| named(n, b"Artifact")) {
@@ -171,9 +229,16 @@ impl Sequence {
             }
             tag = None;
             name = None;
-            mcid = false;
+            mcid = Mcid::Absent;
         }
         paint
+    }
+
+    fn finish(self, parents: usize) -> Option<String> {
+        self.slots.error.or_else(|| {
+            (!self.opaque && self.slots.next < parents)
+                .then(|| format!("no marked content for parent slot {}", self.slots.next))
+        })
     }
 }
 
@@ -184,6 +249,7 @@ pub(crate) struct ContentChecks {
     sequence: Sequence,
     unmarked: Option<u64>,
     mixed: Option<u64>,
+    mcid_issue: Option<(super::Location, String)>,
     // Only forward references and their ancestors need edges. One page
     // number per distinct placement suffices, even for repeated headers.
     pending: BTreeMap<Ref, BTreeSet<Placement>>,
@@ -195,13 +261,26 @@ impl ContentChecks {
         &mut self,
         id: Ref,
         bytes: &[u8],
+        parents: usize,
         lookup: impl Fn(&[u8]) -> Option<Object>,
     ) -> u8 {
-        let paint = Sequence::default().scan(bytes, lookup, |child, scope, forward| {
+        let mut sequence = Sequence::default();
+        let paint = sequence.scan(bytes, parents, lookup, |child, scope, forward| {
             if forward || self.pending.contains_key(&child) {
                 self.pending.entry(id).or_default().insert((child, scope));
             }
         });
+        if let Some(error) = sequence.finish(parents) {
+            self.mcid_issue.get_or_insert_with(|| {
+                (
+                    super::Location {
+                        object: Some(id),
+                        ..Default::default()
+                    },
+                    format!("form {}: {error}", id.get()),
+                )
+            });
+        }
         paint.0
     }
 
@@ -210,17 +289,28 @@ impl ContentChecks {
         bytes: &[u8],
         completed: u32,
         last: bool,
+        parents: usize,
         lookup: impl Fn(&[u8]) -> Option<Object>,
     ) {
         let page = u64::from(completed) + 1;
-        let paint = self.sequence.scan(bytes, lookup, |id, scope, forward| {
-            if forward || self.pending.contains_key(&id) {
-                self.uses.entry((id, scope)).or_insert(page);
-            }
-        });
+        let paint = self
+            .sequence
+            .scan(bytes, parents, lookup, |id, scope, forward| {
+                if forward || self.pending.contains_key(&id) {
+                    self.uses.entry((id, scope)).or_insert(page);
+                }
+            });
         self.observe(page, paint);
-        if last {
-            self.sequence = Sequence::default();
+        if last && let Some(error) = std::mem::take(&mut self.sequence).finish(parents) {
+            self.mcid_issue.get_or_insert_with(|| {
+                (
+                    super::Location {
+                        page: Some(page),
+                        ..Default::default()
+                    },
+                    format!("page {page}: {error}"),
+                )
+            });
         }
     }
 
@@ -266,6 +356,16 @@ impl ContentChecks {
     }
 
     pub(super) fn report(self, emit: &mut super::Emit<'_>) {
+        if let Some((location, message)) = self.mcid_issue {
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.mcid-parent".into(),
+                    message,
+                },
+                location,
+            );
+        }
         if let Some(page) = self.unmarked {
             emit(
                 Diagnostic {
@@ -357,6 +457,52 @@ mod tests {
     use super::{ContentChecks, Object};
 
     #[test]
+    fn sequential_parent_slots_need_no_per_id_index() {
+        let mut sequence = super::Sequence::default();
+        for id in 0..100_000 {
+            sequence.slots.record(super::Mcid::Id(id), id + 1);
+        }
+        assert!(sequence.slots.later.is_empty());
+        assert_eq!(sequence.slots.next, 100_000);
+        assert_eq!(sequence.finish(100_000), None);
+    }
+
+    #[test]
+    fn check_parent_slots_in_reordered_streams_without_requiring_draw_order() {
+        for (ids, expected) in [
+            ([2, 0, 1], None),
+            ([1, 2, 0], None),
+            ([2, 2, 0], Some("duplicate MCID 2")),
+            ([1, 0, 1], Some("duplicate MCID 1")),
+            ([0, 1, 3], Some("MCID 3 has no parent slot")),
+        ] {
+            let mut checks = ContentChecks::default();
+            for id in ids {
+                let stream = format!("/P << /MCID {id} >> BDC S EMC");
+                checks.page(stream.as_bytes(), 0, false, 3, |_| None);
+            }
+            checks.page(b"", 0, true, 3, |_| None);
+            assert_eq!(
+                checks.mcid_issue.map(|(_, msg)| msg),
+                expected.map(|msg| format!("page 1: {msg}")),
+            );
+        }
+    }
+
+    #[test]
+    fn missing_parent_slot_content_requires_complete_scan() {
+        for (tail, missing) in [("", true), (" BI /W 1 /H 1 /CS /Unknown ID x EI", false)] {
+            let mut checks = ContentChecks::default();
+            let stream = format!("/P << /MCID 1 >> BDC S EMC{tail}");
+            checks.page(stream.as_bytes(), 0, true, 2, |_| None);
+            assert_eq!(checks.mcid_issue.is_some(), missing);
+            if let Some((_, msg)) = checks.mcid_issue {
+                assert!(msg.contains("parent slot 0"));
+            }
+        }
+    }
+
+    #[test]
     fn embedded_tokens_and_nested_spans_do_not_change_coverage() {
         let mut checks = ContentChecks::default();
         checks.page(
@@ -369,6 +515,7 @@ mod tests {
 /S 10 Tf 0 0 1 1 re W n",
             0,
             false,
+            1,
             |_| Some(Object::Image),
         );
         assert_eq!(checks.unmarked, None);
@@ -376,6 +523,7 @@ mod tests {
             b"/Span << /ActualText (Tj) >> BDC (x) Tj EMC",
             0,
             true,
+            1,
             |_| None,
         );
         assert_eq!(checks.unmarked, Some(1));
@@ -396,7 +544,7 @@ mod tests {
         ] {
             let mut checks = ContentChecks::default();
             let stream = format!("/Span << {properties} >> BDC S EMC");
-            checks.page(stream.as_bytes(), 0, true, |_| None);
+            checks.page(stream.as_bytes(), 0, true, 0, |_| None);
             assert_eq!(checks.unmarked.is_none(), tagged, "{properties}");
         }
     }
@@ -412,7 +560,7 @@ mod tests {
             ("/Artifact << /Kind /Other >> DP /Span BMC S EMC", false),
         ] {
             let mut checks = ContentChecks::default();
-            checks.page(stream.as_bytes(), 0, true, |_| None);
+            checks.page(stream.as_bytes(), 0, true, 0, |_| None);
             assert_eq!(checks.unmarked.is_none(), artifact, "{stream}");
         }
     }
@@ -433,6 +581,7 @@ mod tests {
             b"/Artifact Do /Span << /ActualText (x) >> BDC (x) Tj EMC",
             0,
             true,
+            0,
             |_| None,
         );
         assert_eq!(checks.unmarked, Some(1));
@@ -445,13 +594,14 @@ mod tests {
             b"/Artifact BMC BI /W 10 /H 1 /CS /G /BPC 8 ID  EI EMC S  EI EMC",
             0,
             false,
+            0,
             |_| None,
         );
         assert_eq!(checks.unmarked, None);
-        checks.page(b"S", 0, true, |_| None);
+        checks.page(b"S", 0, true, 0, |_| None);
         assert_eq!(checks.unmarked, Some(1));
         let mut checks = ContentChecks::default();
-        checks.page(b"BI /W 1 /H 1 /IM true ID X EI", 1, true, |_| None);
+        checks.page(b"BI /W 1 /H 1 /IM true ID X EI", 1, true, 0, |_| None);
         assert_eq!(checks.unmarked, Some(2));
     }
 
@@ -470,9 +620,9 @@ mod tests {
             bytes.extend(data);
             bytes.extend(b" EI EMC");
             let mut checks = ContentChecks::default();
-            checks.page(&bytes, 0, false, |_| None);
+            checks.page(&bytes, 0, false, 0, |_| None);
             assert_eq!(checks.unmarked, None, "{name}");
-            checks.page(b"0 0 m 1 1 l S", 0, true, |_| None);
+            checks.page(b"0 0 m 1 1 l S", 0, true, 0, |_| None);
             assert_eq!(checks.unmarked, Some(1), "{name}");
         }
     }
@@ -484,11 +634,12 @@ mod tests {
             b"/Artifact BMC BI /W 1 /H 1 ID S TJ EMC EI",
             0,
             false,
+            0,
             |_| None,
         );
-        checks.page(b"S", 0, true, |_| None);
+        checks.page(b"S", 0, true, 0, |_| None);
         assert_eq!(checks.unmarked, None);
-        checks.page(b"0 0 m 1 1 l S", 1, true, |_| None);
+        checks.page(b"0 0 m 1 1 l S", 1, true, 0, |_| None);
         assert_eq!(checks.unmarked, Some(2));
     }
 
@@ -497,10 +648,12 @@ mod tests {
         let mut checks = ContentChecks::default();
         let id = pdf_writer::Ref::new(1);
         for page in 0..10_000 {
-            checks.page(b"/Artifact BMC /F Do EMC", page, false, |_| {
+            checks.page(b"/Artifact BMC /F Do EMC", page, false, 0, |_| {
                 Some(Object::Form(id, None))
             });
-            checks.page(b"/F Do /F Do", page, true, |_| Some(Object::Form(id, None)));
+            checks.page(b"/F Do /F Do", page, true, 0, |_| {
+                Some(Object::Form(id, None))
+            });
         }
         assert_eq!(checks.uses.len(), 2);
         assert!(checks.pending.is_empty());
@@ -515,14 +668,16 @@ mod tests {
         use pdf_writer::Ref;
         let mut checks = ContentChecks::default();
         let mut coverage = vec![0; 10001];
-        checks.page(b"/A Do", 0, true, |_| Some(Object::Form(Ref::new(1), None)));
-        checks.page(b"f", 1, true, |_| None);
+        checks.page(b"/A Do", 0, true, 0, |_| {
+            Some(Object::Form(Ref::new(1), None))
+        });
+        checks.page(b"f", 1, true, 0, |_| None);
         for id in 1..10_000 {
-            coverage[id as usize] = checks.form(Ref::new(id), b"/A Do /A Do", |_| {
+            coverage[id as usize] = checks.form(Ref::new(id), b"/A Do /A Do", 0, |_| {
                 Some(Object::Form(Ref::new(id + 1), None))
             });
         }
-        coverage[10_000] = checks.form(Ref::new(10_000), b"/A Do f", |_| {
+        coverage[10_000] = checks.form(Ref::new(10_000), b"/A Do f", 0, |_| {
             Some(Object::Form(Ref::new(1), Some(coverage[1])))
         });
         checks.resolve(|id| Some(coverage[id.get() as usize]));
@@ -534,15 +689,15 @@ mod tests {
     fn resolved_forms_do_not_require_a_placement_index() {
         let mut checks = ContentChecks::default();
         let id = pdf_writer::Ref::new(1);
-        let bits = checks.form(id, b"f", |_| None);
+        let bits = checks.form(id, b"f", 0, |_| None);
         for page in 0..10_000 {
-            checks.page(b"/P << /MCID 0 >> BDC /A Do EMC", page, true, |_| {
+            checks.page(b"/P << /MCID 0 >> BDC /A Do EMC", page, true, 1, |_| {
                 Some(Object::Form(id, Some(bits)))
             });
         }
         assert!(checks.uses.is_empty() && checks.pending.is_empty());
         assert!(checks.unmarked.is_none());
-        checks.page(b"/A Do", 10_000, true, |_| {
+        checks.page(b"/A Do", 10_000, true, 0, |_| {
             Some(Object::Form(id, Some(bits)))
         });
         assert_eq!(checks.unmarked, Some(10_001));

@@ -598,9 +598,13 @@ impl<'a, W: Write> Page<'a, W> {
                 .inspect_err(|_| self.doc.writer.invalidate())?;
         }
         if let Some(checks) = &mut self.doc.ua_checks {
-            checks.content.page(&bytes, self.doc.pages, false, |name| {
-                lookup_object(name, &self.drawing.xobjects, &self.doc.writer)
-            });
+            checks.content.page(
+                &bytes,
+                self.doc.pages,
+                false,
+                self.drawing.marks.parent_slots(),
+                |name| lookup_object(name, &self.drawing.xobjects, &self.doc.writer),
+            );
         }
         // PDF readers may concatenate streams without inserting whitespace.
         bytes.push(b'\n');
@@ -660,9 +664,12 @@ impl<'a, W: Write> Page<'a, W> {
         let mut coverage = None;
         if let Some(checks) = &mut doc.ua_checks {
             let lookup = |name: &[u8]| lookup_object(name, &self.drawing.xobjects, w);
+            let slots = self.drawing.marks.parent_slots();
             match target {
-                Target::Page => checks.content.page(&bytes, doc.pages, true, lookup),
-                Target::Form(id, _) => coverage = Some(checks.content.form(id, &bytes, lookup)),
+                Target::Page => checks.content.page(&bytes, doc.pages, true, slots, lookup),
+                Target::Form(id, _) => {
+                    coverage = Some(checks.content.form(id, &bytes, slots, lookup))
+                }
                 Target::Tile { .. } => {}
             }
         }

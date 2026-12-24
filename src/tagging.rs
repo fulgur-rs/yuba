@@ -1126,6 +1126,10 @@ impl PageEntries {
     }
 }
 impl Marks {
+    pub(crate) fn parent_slots(&self) -> usize {
+        self.parents.len()
+    }
+
     pub(crate) fn page(&mut self, w: &mut Writer<impl Write>) -> Result<Ref> {
         if let Some(id) = self.page {
             return Ok(id);

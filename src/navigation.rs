@@ -2,6 +2,7 @@
 //! has left the writer, without retaining the page or its annotations.
 use crate::{
     AnnotationParent, Page, name_tree,
+    paint::Color,
     writer::{Writer, invalid},
 };
 use pdf_writer::{
@@ -27,6 +28,7 @@ pub enum LinkTarget<'a> {
 }
 #[derive(Default)]
 pub(crate) struct Destinations {
+    pub(crate) first_colored_link: Option<crate::validation::Site>,
     defined: BTreeMap<Vec<u8>, Ref>,
     // Links use the name directly. Bookmarks can also reserve the array
     // object before its page exists without storing names on the outline stack.
@@ -82,66 +84,17 @@ impl<W: Write> Page<'_, W> {
         self.doc.destinations.defined.insert(key, id);
         Ok(id)
     }
-    /// Add a borderless link. Internal targets must be defined by document finish.
-    pub fn link<'t>(
+    /// Add a link. Pass a rectangle for a borderless link or a [LinkArea]
+    /// for a border or multiple regions. Define internal targets before finish.
+    pub fn link<'a, 't>(
         &mut self,
-        area: Rect,
+        area: impl Into<LinkArea<'a>>,
         target: LinkTarget<'_>,
         description: Option<&str>,
         tag: impl Into<AnnotationParent<'t>>,
     ) -> Result<Ref> {
-        validate_area(area)?;
-        self.write_link(area, &[], target, description, tag)
-    }
-
-    /// Add one link covering a sequence of rotated or disjoint regions.
-    /// Each quadrilateral is strictly convex, in counterclockwise PDF page
-    /// coordinates, starting with the bottom edge in reading direction.
-    /// The annotation rectangle is the union of the regions' bounding boxes.
-    ///
-    /// Requires PDF 1.6 or later. For earlier versions, use [Self::link]
-    /// with a rectangle for each desired hit area.
-    pub fn link_quads<'t>(
-        &mut self,
-        quads: &[[[f32; 2]; 4]],
-        target: LinkTarget<'_>,
-        description: Option<&str>,
-        tag: impl Into<AnnotationParent<'t>>,
-    ) -> Result<Ref> {
-        if self.doc.version() < (1, 6) {
-            return Err(invalid("link quadrilaterals require PDF 1.6"));
-        }
-        let Some(&[[x, y], ..]) = quads.first() else {
-            return Err(invalid("empty link quadrilaterals"));
-        };
-        let mut area = Rect::new(x, y, x, y);
-        for quad in quads {
-            for (i, &[x, y]) in quad.iter().enumerate() {
-                // Widen before subtraction so finite f32 inputs cannot overflow
-                // the cross product. A left turn at every vertex excludes folds.
-                let [bx, by] = quad[(i + 1) % 4].map(f64::from);
-                let [cx, cy] = quad[(i + 2) % 4].map(f64::from);
-                let cross = (bx - f64::from(x)) * (cy - by) - (by - f64::from(y)) * (cx - bx);
-                if !x.is_finite() || !y.is_finite() || cross <= 0. {
-                    return Err(invalid("invalid link quadrilateral"));
-                }
-                area.x1 = area.x1.min(x);
-                area.x2 = area.x2.max(x);
-                area.y1 = area.y1.min(y);
-                area.y2 = area.y2.max(y);
-            }
-        }
-        self.write_link(area, quads, target, description, tag)
-    }
-
-    fn write_link<'t>(
-        &mut self,
-        area: Rect,
-        quads: &[[[f32; 2]; 4]],
-        target: LinkTarget<'_>,
-        description: Option<&str>,
-        tag: impl Into<AnnotationParent<'t>>,
-    ) -> Result<Ref> {
+        let region = area.into();
+        let area = region.bounds(self.doc.version())?;
         let named = match target {
             LinkTarget::Named(name) => Some(key(name)?),
             LinkTarget::Uri(uri) => {
@@ -160,10 +113,7 @@ impl<W: Write> Page<'_, W> {
         };
         let mut parent = tag.into();
         let id = self.insert_annotation(&mut parent, |a| {
-            link_fields(a, area, description);
-            if !quads.is_empty() {
-                a.quad_points(quads.iter().flatten().flatten().copied());
-            }
+            region.write(a, area, description);
             match target {
                 LinkTarget::Named(name) => {
                     a.pair(Name(b"Dest"), TextStr(name));
@@ -175,6 +125,7 @@ impl<W: Write> Page<'_, W> {
                 }
             }
         })?;
+        region.record_color(self.doc, id);
         self.doc
             .check_link(id, parent, area, self.drawing.crop(), description);
         if let Some(key) = named
@@ -183,6 +134,22 @@ impl<W: Write> Page<'_, W> {
             self.doc.destinations.pending.entry(key).or_default();
         }
         Ok(id)
+    }
+    /// Add one link covering a sequence of rotated or disjoint regions.
+    /// Each quadrilateral is strictly convex, in counterclockwise PDF page
+    /// coordinates, starting with the bottom edge in reading direction.
+    /// The annotation rectangle is the union of the regions' bounding boxes.
+    ///
+    /// Requires PDF 1.6 or later. For earlier versions, use [Self::link]
+    /// with a rectangle for each desired hit area.
+    pub fn link_quads<'t>(
+        &mut self,
+        quads: &[[[f32; 2]; 4]],
+        target: LinkTarget<'_>,
+        description: Option<&str>,
+        tag: impl Into<AnnotationParent<'t>>,
+    ) -> Result<Ref> {
+        self.link(LinkArea::quads(quads), target, description, tag)
     }
 }
 
@@ -235,37 +202,146 @@ fn validate_area(area: Rect) -> Result<()> {
     Ok(())
 }
 
-fn link_fields(a: &mut pdf_writer::writers::Annotation<'_>, area: Rect, description: Option<&str>) {
-    a.subtype(AnnotationType::Link)
-        .flags(AnnotationFlags::PRINT)
-        .rect(area)
-        .border(0., 0., 0., None);
-    if let Some(text) = description {
-        a.contents(TextStr(text));
+/// A link hit area in PDF page coordinates, optionally with a solid border.
+/// Both [Page::link] and [crate::Document::deferred_link] accept plain
+/// rectangles as well as this type. Geometry is checked before insertion.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkArea<'a> {
+    shape: Shape<'a>,
+    border: Option<(f32, Color)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Shape<'a> {
+    Rect(Rect),
+    Quads(&'a [[[f32; 2]; 4]]),
+}
+
+impl From<Rect> for LinkArea<'_> {
+    fn from(rect: Rect) -> Self {
+        Self {
+            shape: Shape::Rect(rect),
+            border: None,
+        }
+    }
+}
+
+impl<'a> LinkArea<'a> {
+    /// Borrow the quadrilaterals until insertion. The ordering and PDF
+    /// version requirements are the same as for [Page::link_quads].
+    pub fn quads(quads: &'a [[[f32; 2]; 4]]) -> Self {
+        Self {
+            shape: Shape::Quads(quads),
+            border: None,
+        }
+    }
+
+    /// Set the border width in points and its device color. A zero width
+    /// removes the border. Negative and non-finite widths are invalid.
+    /// PDF/A-1 requires an RGB [output intent](crate::Document::set_output_intent)
+    /// when an annotation specifies a color, including gray.
+    pub fn with_border(mut self, width: f32, color: Color) -> Self {
+        self.border = (width != 0.).then_some((width, color));
+        self
+    }
+
+    fn bounds(self, version: (u8, u8)) -> Result<Rect> {
+        if self.border.is_some_and(|(w, _)| !w.is_finite() || w < 0.) {
+            return Err(invalid("invalid link border width"));
+        }
+        let quads = match self.shape {
+            Shape::Rect(rect) => {
+                validate_area(rect)?;
+                return Ok(rect);
+            }
+            Shape::Quads(q) => q,
+        };
+        if version < (1, 6) {
+            return Err(invalid("link quadrilaterals require PDF 1.6"));
+        }
+        let Some(&[[x, y], ..]) = quads.first() else {
+            return Err(invalid("empty link quadrilaterals"));
+        };
+        let mut area = Rect::new(x, y, x, y);
+        for quad in quads {
+            for (i, &[x, y]) in quad.iter().enumerate() {
+                // Widen before subtraction so finite f32 inputs cannot overflow
+                // the cross product. A left turn at every vertex excludes folds.
+                let [bx, by] = quad[(i + 1) % 4].map(f64::from);
+                let [cx, cy] = quad[(i + 2) % 4].map(f64::from);
+                let cross = (bx - f64::from(x)) * (cy - by) - (by - f64::from(y)) * (cx - bx);
+                if !x.is_finite() || !y.is_finite() || cross <= 0. {
+                    return Err(invalid("invalid link quadrilateral"));
+                }
+                area.x1 = area.x1.min(x);
+                area.x2 = area.x2.max(x);
+                area.y1 = area.y1.min(y);
+                area.y2 = area.y2.max(y);
+            }
+        }
+        Ok(area)
+    }
+
+    fn record_color(self, doc: &mut crate::Document<impl Write>, id: Ref) {
+        if self.border.is_some() && doc.version() == (1, 4) {
+            doc.destinations
+                .first_colored_link
+                .get_or_insert(crate::validation::Site {
+                    id,
+                    source: doc.source,
+                });
+        }
+    }
+
+    fn write(
+        self,
+        a: &mut pdf_writer::writers::Annotation<'_>,
+        area: Rect,
+        description: Option<&str>,
+    ) {
+        a.subtype(AnnotationType::Link)
+            .flags(AnnotationFlags::PRINT)
+            .rect(area)
+            .border(0., 0., self.border.map_or(0., |(width, _)| width), None);
+        if let Some((_, color)) = self.border {
+            let (values, n) = crate::paint::samples(color);
+            a.insert(Name(b"C"))
+                .array()
+                .items(values[..n].iter().map(|&v| f32::from(v) / 255.));
+        }
+        if let Some(text) = description {
+            a.contents(TextStr(text));
+        }
+        if let Shape::Quads(quads) = self.shape {
+            a.quad_points(quads.iter().flatten().flatten().copied());
+        }
     }
 }
 
 impl<W: Write> crate::Document<W> {
-    /// Write a borderless link after page delivery. Supply a reserved slot to
+    /// Write a link after page delivery. Supply a reserved slot to
     /// preserve reading order, or `None` to append. The callback supplies only
-    /// the destination or action and optional QuadPoints. It must not override
-    /// the annotation type, flags, bounds, description or structural parent.
+    /// the destination or action. For a plain rectangle, it can also provide
+    /// QuadPoints. Do not override any fields supplied by the link area,
+    /// annotation type, flags, description or structural parent.
     /// Use [Page::defer_annotations] to retain the page crop for UA checks.
-    pub fn deferred_link<'t>(
+    pub fn deferred_link<'a, 't>(
         &mut self,
         list: &mut crate::DeferredAnnotations,
         slot: Option<&crate::AnnotationSlot>,
-        area: Rect,
+        area: impl Into<LinkArea<'a>>,
         description: Option<&str>,
         tag: impl Into<AnnotationParent<'t>>,
         configure: impl FnOnce(&mut pdf_writer::writers::Annotation<'_>),
     ) -> Result<Ref> {
-        validate_area(area)?;
+        let region = area.into();
+        let area = region.bounds(self.version())?;
         let mut parent = tag.into();
         let id = self.insert_annotation(list, slot, &mut parent, |a| {
-            link_fields(a, area, description);
+            region.write(a, area, description);
             configure(a);
         })?;
+        region.record_color(self, id);
         if let Some(crop) = list.crop {
             self.check_link(id, parent, area, crop, description);
         }

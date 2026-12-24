@@ -390,6 +390,8 @@ For external input, limit custom bytes with `doc.set_custom_xmp_limit(Some(1024 
 
 Create a forward link with `page.link(rect, yuba::LinkTarget::Named("Chapter 2"), Some("Go to Chapter 2"), None)?` and call `page.destination("Chapter 2", yuba::Destination::Fit)?` on a later page. Duplicate destinations fail at registration and unresolved destinations fail at finalization. `LinkTarget::Uri` supports HTTP, HTTPS and mailto. Pass a link structure element as the final argument to associate the annotation. Attachments and named destinations share a `Names` dictionary.
 
+Links have no border by default. Pass `yuba::LinkArea::from(rect).with_border(1.5, yuba::paint::Color::Rgb(0, 60, 180))` in place of the rectangle to request a solid border in points. For multiple or rotated regions in PDF 1.6 or later, use `yuba::LinkArea::quads(&quads)` with the same optional border. Both `page.link` and `doc.deferred_link` accept these areas. The viewer draws the border as part of the annotation. For PDF/A-1, set an RGB output intent with `OutputIntentSubtype::PDFA` before finalization whenever a link specifies a color, including gray.
+
 ## Forms
 
 ### Checkboxes

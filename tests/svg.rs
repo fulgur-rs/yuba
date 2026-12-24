@@ -790,3 +790,55 @@ fn inline_strokes_stop_at_the_form_boundary() -> Result<(), Box<dyn std::error::
         2,
     )
 }
+
+#[path = "common/test_font.rs"]
+#[allow(dead_code)]
+mod test_font;
+
+#[test]
+fn file_backed_svg_fonts_share_active_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use test_font::{fixture, words};
+    let make_font = |glyph| {
+        let cmap = words(&[0, 1, 3, 1, 0, 12, 6, 14, 0, 65, 2, glyph, 2]);
+        let mut name = words(&[0, 2, 30, 3, 1, 0x409, 1, 8, 0, 3, 1, 0x409, 6, 8, 0]);
+        name.extend(words(&[84, 101, 115, 116])); // Test
+        fixture(vec![(b"cmap", cmap), (b"name", name)])
+    };
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("svg-file.ttf");
+    let draw = |doc: &mut Document<Vec<u8>>,
+                text: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        let mut options = usvg::Options::default();
+        options.fontdb_mut().load_font_file(&path)?;
+        let tree = usvg::Tree::from_str(
+            &format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><text x="5" y="25" font-family="Test" font-size="20">{text}</text></svg>"#
+            ),
+            &options,
+        )?;
+        let mut page = doc.start_page(100., 50.)?;
+        page.draw_svg(&tree, PageBox::new(0., 0., 100., 50.), &Options::default())?;
+        page.finish()?;
+        Ok(())
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let bytes = make_font(1);
+    std::fs::write(&path, &*bytes)?;
+    doc.register_font(bytes, 0, &[])?;
+    draw(&mut doc, "A")?;
+    draw(&mut doc, "B")?;
+    let shared = doc.stats();
+    // Replace the file in place with a different cmap of the same length.
+    std::fs::write(&path, &*make_font(3))?;
+    draw(&mut doc, "A")?;
+    let changed = doc.stats();
+    doc.finish_fonts()?;
+    draw(&mut doc, "A")?;
+    std::fs::remove_file(path)?;
+    assert_eq!(shared.fonts, 1);
+    assert_eq!(shared.glyphs, 2);
+    assert_eq!(changed.fonts, 2);
+    assert_eq!(doc.stats().fonts, 1);
+    doc.finish()?;
+    Ok(())
+}

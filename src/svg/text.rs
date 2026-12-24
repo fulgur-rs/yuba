@@ -69,11 +69,20 @@ impl Font {
 }
 
 #[derive(Default)]
-pub(super) struct Fonts(HashMap<(*const Database, ID), Font>);
+pub(super) struct Fonts {
+    faces: HashMap<(*const Database, ID), Font>,
+    // Preflight may resolve multiple faces of one collection before registration.
+    new_files: Vec<FontData>,
+}
 impl Fonts {
-    fn resolve(&mut self, db: &Database, id: ID) -> Result<&mut Font> {
+    fn resolve(
+        &mut self,
+        doc: &crate::Document<impl Write>,
+        db: &Database,
+        id: ID,
+    ) -> Result<&mut Font> {
         let key = (std::ptr::from_ref(db), id);
-        let slot = match self.0.entry(key) {
+        let slot = match self.faces.entry(key) {
             std::collections::hash_map::Entry::Occupied(font) => return Ok(font.into_mut()),
             std::collections::hash_map::Entry::Vacant(slot) => slot,
         };
@@ -85,7 +94,21 @@ impl Fonts {
         let data: FontData = match source {
             Source::Binary(bytes) => bytes,
             _ => db
-                .with_face_data(id, |b, _| Arc::new(b.to_vec()))
+                .with_face_data(id, |bytes, _| {
+                    // A path can be replaced between draws. Compare the bytes
+                    // borrowed from fontdb before copying the whole collection.
+                    if let Some(data) = self
+                        .new_files
+                        .iter()
+                        .chain(doc.fonts.iter().map(crate::font::Font::source_data))
+                        .find(|data| data.as_ref().as_ref() == bytes)
+                    {
+                        return data.clone();
+                    }
+                    let data: FontData = Arc::new(bytes.to_vec());
+                    self.new_files.push(data.clone());
+                    data
+                })
                 .ok_or_else(|| invalid("unavailable SVG font"))?,
         };
         let face = ttf_parser::Face::parse(data.as_ref().as_ref(), index)
@@ -178,7 +201,7 @@ impl Fonts {
                 if face.iter().any(|g| g.id.0 > u32::from(u16::MAX)) {
                     return Err(invalid("SVG glyph ID exceeds the PDF font range"));
                 }
-                direct &= !self.resolve(db, face[0].font)?.color;
+                direct &= !self.resolve(page.doc, db, face[0].font)?.color;
             }
         }
         for span in visible {
@@ -186,7 +209,7 @@ impl Fonts {
                 .positioned_glyphs
                 .chunk_by(|a, b| a.font == b.font && a.font_size() == b.font_size())
             {
-                let font = self.resolve(db, face[0].font)?;
+                let font = self.resolve(page.doc, db, face[0].font)?;
                 let size = face[0].font_size();
                 let id = font.instance(page, span, size)?;
                 let scale = font.upem / size;

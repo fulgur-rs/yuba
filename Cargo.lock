@@ -1318,6 +1318,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "flpdf",
+ "fontdb",
  "harfrust 0.16.2",
  "hashbrown",
  "image",

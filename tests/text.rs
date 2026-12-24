@@ -481,3 +481,74 @@ fn shared_variable_font_shapes_each_registered_weight() -> std::io::Result<()> {
     assert_eq!(Arc::strong_count(&data), 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP, pdftotext and qpdf"]
+fn shaped_pattern_strokes_extract_once_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{
+        GlyphStroke, Gradient,
+        geom::Transform,
+        paint::{Color, Stroke},
+    };
+    let data = std::fs::read(
+        std::env::var("YUBA_TEST_FONT")
+            .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(Arc::new(data), 0, &[])?;
+    let gradient = doc.register_gradient(
+        Gradient::Linear([0., 0., 100., 0.]),
+        &[(0., Color::Gray(0)), (1., Color::Gray(200))],
+    )?;
+    let line = Stroke::default();
+    for (direction, fill, end) in [
+        (Direction::LeftToRight, false, [80., 100.]),
+        (Direction::TopToBottom, true, [20., 40.]),
+    ] {
+        let run = doc.shape_text(
+            font,
+            20.,
+            "日本語",
+            TextOptions {
+                direction: Some(direction),
+                ..Default::default()
+            },
+        )?;
+        let mut page = doc.start_page(120., 140.)?;
+        let pattern = page.gradient_pattern(gradient, Transform::identity())?;
+        assert_eq!(
+            run.stroke(
+                &mut page,
+                [20., 100.],
+                GlyphStroke::Pattern(&line, &pattern),
+                fill
+            )?,
+            end
+        );
+        page.finish()?;
+    }
+    let pdf = doc.finish()?;
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("/FontFile3").count(), 1);
+    assert_eq!(raw.matches("/PatternType 2").count(), 1);
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pattern-columns.pdf");
+    std::fs::write(&file, pdf)?;
+    let check = Command::new("qpdf")
+        .args(["--suppress-recovery", "--check"])
+        .arg(&file)
+        .output()?;
+    let text = Command::new("pdftotext")
+        .arg("-raw")
+        .arg(&file)
+        .arg("-")
+        .output()?;
+    std::fs::remove_file(file)?;
+    assert!(check.status.success() && text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout)?
+            .split_whitespace()
+            .collect::<String>(),
+        "日本語日本語"
+    );
+    Ok(())
+}

@@ -90,6 +90,63 @@ impl<W: Write> Page<'_, W> {
         )
     }
 
+    /// Stroke selectable horizontal or vertical text, optionally filling it first.
+    ///
+    /// Solid strokes use PDF text operators. Some viewers render patterned text
+    /// strokes in black. For patterns, Yuba paints the stroke as paths and emits
+    /// a single text run, invisible for stroke-only text. Color artwork is drawn
+    /// once. Bitmap-only fonts cannot be stroked.
+    ///
+    /// A cloned iterator must yield the same positions and clusters. Use
+    /// `glyphs.iter().copied()` to replay borrowed positions without copying
+    /// the entire run. The solid path consumes the iterator only once.
+    pub fn stroke_clustered_glyphs_with<'t, 's>(
+        &mut self,
+        id: FontId,
+        size: f32,
+        glyphs: impl Iterator<Item = (usize, Glyph<'t>)> + Clone,
+        writing: WritingMode,
+        stroke: impl Into<GlyphStroke<'s>>,
+        fill: bool,
+    ) -> Result<()> {
+        let stroke = stroke.into();
+        if let GlyphStroke::Solid(style) = stroke {
+            let paint = if fill {
+                GlyphPaint::FillStroke(style)
+            } else {
+                GlyphPaint::Stroke(style)
+            };
+            return self.draw_clustered_glyphs_with(id, size, glyphs, writing, paint);
+        }
+        let font = self
+            .doc
+            .fonts
+            .get(id.slot)
+            .filter(|f| f.id == id)
+            .ok_or_else(|| invalid("unknown font"))?;
+        if font.bitmap_only() {
+            return Err(invalid("bitmap fonts cannot be stroked"));
+        }
+        stroke.prepare(self)?;
+        let paint = if fill {
+            GlyphPaint::Fill
+        } else {
+            GlyphPaint::Invisible
+        };
+        self.draw_clustered_glyphs_with(id, size, glyphs.clone(), writing, paint)?;
+        self.outlines(
+            id,
+            size,
+            glyphs.map(|(_, g)| g),
+            OutlinePaint::Stroke(stroke),
+            if fill {
+                ColorPass::Skip
+            } else {
+                ColorPass::Paint
+            },
+        )
+    }
+
     /// Stroke monochrome outlines without tracing the base outlines of
     /// color glyphs. Set `paint_color` for a stroke-only run. Clear it when
     /// a separate fill pass draws the artwork, to avoid doubling its opacity.

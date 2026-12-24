@@ -636,6 +636,13 @@ mod variations;
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn mixed_color_strokes_restore_text_mode() -> Test {
+    for patterned in [false, true] {
+        check_mixed_stroke(patterned)?;
+    }
+    Ok(())
+}
+
+fn check_mixed_stroke(patterned: bool) -> Test {
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(font(u16::MAX), 0, &[])?;
     let stroke = yuba::paint::Stroke {
@@ -643,27 +650,39 @@ fn mixed_color_strokes_restore_text_mode() -> Test {
         color: yuba::paint::Color::Rgb(0, 0, 255),
         ..Default::default()
     };
+    let mut tile = doc.start_page(4., 4.)?;
+    tile.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 4., 4.)
+        .fill_nonzero();
+    let pattern = tile.finish_as_pattern(4., 4., yuba::geom::Transform::identity())?;
     let mut p = doc.start_page(200., 200.)?;
     p.content().set_fill_rgb(0., 1., 0.);
     for (fill, y) in [(false, 100.), (true, 0.)] {
-        p.stroke_clustered_glyphs(
-            id,
-            100.,
-            [
-                (0, Glyph { y, ..GLYPH }),
-                (
-                    1,
-                    Glyph {
-                        id: 2,
-                        x: 110.,
-                        y,
-                        text: "川",
-                    },
-                ),
-            ],
-            &stroke,
-            fill,
-        )?;
+        let glyphs = [
+            (0, Glyph { y, ..GLYPH }),
+            (
+                1,
+                Glyph {
+                    id: 2,
+                    x: 110.,
+                    y,
+                    text: "川",
+                },
+            ),
+        ];
+        if patterned {
+            p.stroke_clustered_glyphs_with(
+                id,
+                100.,
+                glyphs.into_iter(),
+                yuba::WritingMode::Horizontal,
+                yuba::GlyphStroke::Pattern(&stroke, &pattern),
+                fill,
+            )?;
+        } else {
+            p.stroke_clustered_glyphs(id, 100., glyphs, &stroke, fill)?;
+        }
     }
     p.finish()?;
     common::check_pixels(
@@ -673,6 +692,9 @@ fn mixed_color_strokes_restore_text_mode() -> Test {
         &[
             (15, 50, [255, 0, 0]),
             (15, 150, [255, 0, 0]),
+            // A second paint of the translucent layer would darken these pixels.
+            (50, 50, [127, 127, 255]),
+            (50, 150, [127, 127, 255]),
             (35, 150, [255; 3]),
             (110, 50, [0, 0, 255]),
             (110, 150, [0, 0, 255]),

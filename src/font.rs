@@ -149,20 +149,44 @@ impl Encoding {
     }
 }
 
-// Keep only the location of the validated long metrics in the shared file.
-// A static subset preserves their advances. Variable instances can acquire
-// different widths when subsetting, so keep absolute matrices for those.
-#[derive(Clone, Copy)]
+// Match subsetter's choice of raw hmtx or rounded instance advances.
+// CID order stays stable even when more glyphs are added on later pages.
 struct Advances {
-    offset: usize,
-    last: u16,
+    source: WidthSource,
     scale: f32,
 }
 
+enum WidthSource {
+    Raw { offset: usize, last: u16 },
+    Instance(Box<InstanceWidths>),
+}
+
+struct InstanceWidths {
+    index: u32,
+    location: skrifa::instance::Location,
+    widths: Vec<Option<u16>>,
+}
+
 impl Advances {
-    fn new(face: &Face<'_>) -> Option<Self> {
-        if face.is_variable() {
-            return None;
+    fn new(face: &Face<'_>, index: u32, axes: &[([u8; 4], f32)]) -> Option<Self> {
+        use skrifa::{MetadataProvider, instance::LocationRef};
+        let scale = 1000. / f32::from(face.units_per_em());
+        let cff2 = face.raw_face().table(Tag::from_bytes(b"CFF2")).is_some();
+        if cff2 || (face.is_variable() && !axes.is_empty()) {
+            let font = skrifa::FontRef::from_index(face.raw_face().data, index).ok()?;
+            let location = font
+                .axes()
+                .location(axes.iter().map(|(tag, v)| (skrifa::Tag::new(tag), *v)));
+            if cff2 || !LocationRef::from(&location).is_default() {
+                return Some(Self {
+                    source: WidthSource::Instance(Box::new(InstanceWidths {
+                        index,
+                        location,
+                        widths: Vec::new(),
+                    })),
+                    scale,
+                });
+            }
         }
         let last = face.tables().hmtx?.metrics.len().checked_sub(1)?;
         let (_, record) = face
@@ -170,21 +194,44 @@ impl Advances {
             .table_records
             .binary_search_by(|r| r.tag.cmp(&Tag::from_bytes(b"hmtx")))?;
         Some(Self {
-            offset: usize::try_from(record.offset).ok()?,
-            last,
-            scale: 1000. / f32::from(face.units_per_em()),
+            source: WidthSource::Raw {
+                offset: usize::try_from(record.offset).ok()?,
+                last,
+            },
+            scale,
         })
     }
 
-    fn width(&self, data: &[u8], gid: u16) -> Option<f32> {
-        // hmtx repeats its final advance for all trailing bearings.
-        let at = self
-            .offset
-            .checked_add(4 * usize::from(gid.min(self.last)))?;
-        let [a, b, ..] = *data.get(at..)? else {
-            return None;
+    fn width(&mut self, data: &[u8], gid: u16, cid: u16) -> Option<f32> {
+        use skrifa::{MetadataProvider, instance::Size};
+        let width = match &mut self.source {
+            WidthSource::Raw { offset, last } => {
+                // hmtx repeats its final advance for all trailing bearings.
+                let at = offset.checked_add(4 * usize::from(gid.min(*last)))?;
+                let [a, b, ..] = *data.get(at..)? else {
+                    return None;
+                };
+                u16::from_be_bytes([a, b])
+            }
+            WidthSource::Instance(instance) => {
+                let slot = usize::from(cid);
+                if slot >= instance.widths.len() {
+                    instance.widths.resize(slot + 1, None);
+                }
+                if let Some(width) = instance.widths[slot] {
+                    width
+                } else {
+                    let font = skrifa::FontRef::from_index(data, instance.index).ok()?;
+                    let metrics = font.glyph_metrics(Size::unscaled(), &instance.location);
+                    let width = metrics
+                        .advance_width(skrifa::GlyphId::new(u32::from(gid)))?
+                        .round() as u16;
+                    instance.widths[slot] = Some(width);
+                    width
+                }
+            }
         };
-        Some(f32::from(u16::from_be_bytes([a, b])) * self.scale)
+        Some(f32::from(width) * self.scale)
     }
 }
 
@@ -521,7 +568,7 @@ impl<W: Write> Document<W> {
         let color = color::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
             color,
-            advances: Advances::new(&face),
+            advances: Advances::new(&face, index, axes),
             encoding,
             id,
             data,
@@ -941,11 +988,9 @@ impl<W: Write> Page<'_, W> {
                 .properties()
                 .actual_text(pdf_writer::TextStr(text));
         }
-        let batch = font
-            .advances
-            .filter(|_| !bitmap && !layered && self.drawing.batch_glyphs);
+        let batch = font.advances.is_some() && !bitmap && !layered && self.drawing.batch_glyphs;
         let mut column = (!vertical
-            && batch.is_some()
+            && batch
             && glyphs
                 .peek()
                 .is_some_and(|(_, next)| start.y != next.y && Column::aligned(start.x, next.x)))
@@ -1176,12 +1221,13 @@ impl<W: Write> Page<'_, W> {
                 pending.push_vertical(content, x, y, code, keep.then_some(-f64::from(size)));
             } else if let Some(column) = &mut column {
                 column.push(content, g, code);
-            } else if let Some(metrics) = batch {
+            } else if batch {
                 let advance = if close_mark || glyphs.peek().is_none() {
                     None
                 } else {
-                    metrics
-                        .width(font.data.as_ref().as_ref(), g.id)
+                    font.advances
+                        .as_mut()
+                        .and_then(|metrics| metrics.width(font.data.as_ref().as_ref(), g.id, cid))
                         .map(|w| f64::from(w) * f64::from(size) / 1000.)
                 };
                 pending.push(content, g, code, advance);
@@ -1283,6 +1329,19 @@ impl Font {
             subsetter::subset_with_variations(self.data.as_ref().as_ref(), self.index, &axes, &map)
                 .map_err(|_| invalid("font subsetting failed"))?;
         let face = Face::parse(&subset, 0).map_err(|_| invalid("invalid subset"))?;
+        // The page bytes have already been streamed. Fail if a future
+        // subsetter changes the widths used for relative positioning.
+        if let Some(Advances {
+            source: WidthSource::Instance(instance),
+            ..
+        }) = self.advances
+        {
+            for (cid, expected) in instance.widths.into_iter().enumerate() {
+                if expected.is_some() && face.glyph_hor_advance(GlyphId(cid as u16)) != expected {
+                    return Err(invalid("subset changed variable glyph advance"));
+                }
+            }
+        }
         let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
         let bytes = cff.unwrap_or(&subset);
         let len = i32::try_from(bytes.len()).map_err(|_| invalid("font too large"))?;

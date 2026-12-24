@@ -1303,6 +1303,7 @@ dependencies = [
  "resvg",
  "roxmltree",
  "rustybuzz",
+ "skrifa 0.42.1",
  "subsetter",
  "svgtypes",
  "tempfile",

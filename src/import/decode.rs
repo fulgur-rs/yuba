@@ -89,8 +89,8 @@ pub(super) fn append(
             ),
             _ => return Err(invalid("unsupported segmented content filter")),
         };
-        if let Kind::Bytes { filter, .. } = kind
-            && i + 2 == filters.len()
+        let stage = Stage { kind, remaining };
+        if i + 2 == filters.len()
             && matches!(
                 resolve(pdf, &filters[i + 1])?
                     .as_name()
@@ -99,9 +99,8 @@ pub(super) fn append(
             )
         {
             window = Some(Window {
-                filter,
-                offset: Some(0),
-                remaining,
+                stage,
+                done: false,
                 // RunLength packets can add up to 128 bytes at once.
                 // Start on a power of two so growth fits the block.
                 data: Vec::with_capacity(
@@ -117,15 +116,14 @@ pub(super) fn append(
         }
         let mut decoder = Decoder {
             window: window.take(),
-            kind,
-            remaining,
+            stage,
             intermediate: None,
         };
         // Earlier filters supply contiguous input to the next stage.
         let done = decoder.fill(&input, target, last)?;
-        peak = peak.max(remaining - decoder.remaining);
+        peak = peak.max(remaining - decoder.stage.remaining);
         if let Some(w) = &decoder.window {
-            peak = peak.max(remaining - w.remaining);
+            peak = peak.max(remaining - w.stage.remaining);
         }
         if !done {
             if let Cow::Owned(stage) = input {
@@ -349,39 +347,36 @@ fn emit(out: &mut Vec<u8>, left: &mut usize, bytes: &[u8]) -> Result<()> {
 // Keep offsets into the compressed payload rather than borrowing a file
 // reader's temporary stream across calls to Segments::read.
 pub(super) struct Decoder {
-    kind: Kind,
+    stage: Stage,
     window: Option<Window>,
-    // Count all bytes before PNG marker removal across successive blocks.
-    remaining: usize,
     // A resumed filter may consume the preceding filter’s output.
     pub(super) intermediate: Option<Vec<u8>>,
 }
 
-// A byte filter can pause between packets. Retain only unread input to
-// the final codec, whose byte counter is relative to the entire stream.
-struct Window {
-    filter: simple::Filter,
-    offset: Option<usize>,
+struct Stage {
+    kind: Kind,
+    // Count all bytes before PNG marker removal across successive blocks.
     remaining: usize,
+}
+
+// Pause the preceding filter at a packet or predictor row boundary.
+// The final codec counts input from the start of the reconstructed data.
+struct Window {
+    stage: Stage,
+    done: bool,
     data: Vec<u8>,
     base: usize,
 }
 
 impl Window {
     fn refill(&mut self, input: &[u8]) -> Result<()> {
-        let Some(pos) = self.offset else {
-            return Ok(());
-        };
-        self.base += self.data.len();
-        self.data.clear();
-        self.offset = (self.filter)(
-            &input[pos..],
-            &mut self.data,
-            self.remaining,
-            crate::writer::BATCH_BYTES,
-        )?
-        .map(|n| pos + n);
-        self.remaining -= self.data.len();
+        if !self.done {
+            self.base += self.data.len();
+            self.data.clear();
+            self.done = self.stage.fill(input, &mut self.data, true, |codec, buf| {
+                codec.step(&input[codec.consumed()..], buf, true)
+            })?;
+        }
         Ok(())
     }
 
@@ -390,11 +385,11 @@ impl Window {
             self.refill(input)?;
         }
         let unread = &self.data[codec.consumed() - self.base..];
-        let (n, done) = codec.step(unread, buf, self.offset.is_none())?;
+        let (n, done) = codec.step(unread, buf, self.done)?;
         if done {
             // The codec may finish before the wrapper's end marker. Still
             // enforce the wrapper's syntax and budget, including its tail.
-            while self.offset.is_some() {
+            while !self.done {
                 self.refill(input)?;
                 if matches!(codec, Codec::Brotli { .. }) && !self.data.is_empty() {
                     return Err(invalid("trailing Brotli content"));
@@ -502,9 +497,26 @@ impl Codec {
     }
 }
 impl Decoder {
+    pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, chunked: bool) -> Result<bool> {
+        self.stage.fill(input, out, chunked, |codec, target| {
+            match &mut self.window {
+                Some(w) => w.step(codec, input, target),
+                None => codec.step(&input[codec.consumed()..], target, true),
+            }
+        })
+    }
+}
+
+impl Stage {
     /// Return true only after reading the end marker. At the exact byte
     /// budget allow one probe byte so overflow cannot look like EOF.
-    pub(super) fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, chunked: bool) -> Result<bool> {
+    fn fill(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        chunked: bool,
+        mut step: impl FnMut(&mut Codec, &mut [u8]) -> Result<(usize, bool)>,
+    ) -> Result<bool> {
         let start = out.len();
         let (codec, prediction) = match &mut self.kind {
             Kind::Bytes { filter, offset } => {
@@ -532,10 +544,7 @@ impl Decoder {
         while batch != 0 && !done {
             let capacity = buf.len().min(batch).min(self.remaining.saturating_add(1));
             let target = &mut buf[..capacity];
-            let (n, end) = match &mut self.window {
-                Some(w) => w.step(codec, input, target)?,
-                None => codec.step(&input[codec.consumed()..], target, true)?,
-            };
+            let (n, end) = step(codec, target)?;
             // Do not allocate a wide row based on dictionary values alone.
             // Grow with actual output and stop at the next row boundary.
             if chunked && n > out.capacity() - out.len() && n <= self.remaining {
@@ -627,6 +636,25 @@ mod tests {
         );
         assert_eq!(out, b"q 0 0 10 10 re f Q");
         assert!(append(&pdf, &stream, &mut Vec::new(), BR.len() - 1).is_err());
+    }
+
+    #[test]
+    fn outer_brotli_accounts_for_compressed_bytes_and_requires_exact_eof() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        // brotli -q 0 over a zlib stream containing "q Q".
+        let mut stream = Stream::new(
+            dictionary! {"Filter"=>vec!["BrotliDecode".into(), "FlateDecode".into()]},
+            b"\x0f\x05\x80x\x9c+T\x08\x04\x00\x01\xe7\x00\xe3\x03".to_vec(),
+        );
+        let mut out = vec![];
+        assert_eq!(append(&pdf, &stream, &mut out, 11).unwrap().peak, 11);
+        assert_eq!(out, b"q Q");
+        assert!(append(&pdf, &stream, &mut vec![], 10).is_err());
+        stream.content.push(0);
+        assert!(append(&pdf, &stream, &mut vec![], 11).is_err());
+        stream.content.truncate(14);
+        assert!(append(&pdf, &stream, &mut vec![], 11).is_err());
     }
 
     #[test]
@@ -760,7 +788,17 @@ mod tests {
                 runs.extend_from_slice(chunk);
             }
             runs.push(128);
-            for (outer, payload) in [("ASCII85Decode", ascii), ("RunLengthDecode", runs)] {
+            let mut wrap = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            wrap.write_all(&compressed)?;
+            let wrapped_lzw = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+                .encode(&compressed)
+                .unwrap();
+            for (outer, payload) in [
+                ("ASCII85Decode", ascii),
+                ("RunLengthDecode", runs),
+                ("FlateDecode", wrap.finish()?),
+                ("LZWDecode", wrapped_lzw),
+            ] {
                 let mut stream = Stream::new(
                     dictionary! {"Filter"=>vec![outer.into(),name.into()]},
                     payload,

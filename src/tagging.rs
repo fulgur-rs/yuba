@@ -1179,6 +1179,10 @@ impl PageEntries {
     }
 }
 impl Marks {
+    pub(crate) fn tagged_group(&self) -> bool {
+        self.stream.is_some() || self.tagged_child
+    }
+
     pub(crate) fn parent_slots(&self) -> usize {
         self.parents.len()
     }

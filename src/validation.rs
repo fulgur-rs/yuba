@@ -28,6 +28,7 @@ pub(crate) struct UaChecks {
     pub widget_owner: Option<Site>,
     pub has_forms: bool,
     pub form_child: Option<Site>,
+    pub reused_form: Option<Ref>,
 }
 
 // PDF/UA-1 §7.2, RFC 3066 §2.1. Check syntax only, not the registry.
@@ -75,6 +76,22 @@ impl UaChecks {
             );
         }
         self.content.report(emit);
+        if let Some(id) = self.reused_form {
+            emit(
+                Diagnostic {
+                    profile: Profile::Ua1,
+                    rule: "yuba.tagged-form-reuse".into(),
+                    message: format!(
+                        "form {} containing tagged content is painted more than once",
+                        id.get()
+                    ),
+                },
+                Location {
+                    object: Some(id),
+                    ..Default::default()
+                },
+            );
+        }
         self.headings.report(emit);
         self.siblings.report(emit);
         self.tables.report(emit);

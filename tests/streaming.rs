@@ -164,6 +164,34 @@ fn deferred_objects_and_custom_pages() {
 }
 
 #[test]
+fn invalid_form_references_do_not_bind_a_resource() -> io::Result<()> {
+    use pdf_writer::Ref;
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.reserve()?;
+    let first = doc.start_page(10., 10.)?.finish_with(|_| {})?;
+    let mut page = doc.start_page(10., 10.)?;
+    for bad in [Ref::new(i32::MAX), Ref::new(1), first] {
+        assert!(page.draw_form("A", bad).is_err());
+    }
+    page.draw_form("A", id)?;
+    page.finish()?;
+    doc.start_page(10., 10.)?.finish_as_form(id)?;
+    strict(doc.finish()?).unwrap();
+    Ok(())
+}
+
+#[test]
+fn raw_form_rejects_direct_self_reference() -> io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.reserve()?;
+    let mut form = doc.start_page(30., 30.)?;
+    form.draw_form("Self", id)?;
+    assert!(form.finish_as_form(id).is_err());
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
 fn forward_form() {
     let mut doc = Document::new(Vec::new()).unwrap();
     let form = doc.reserve().unwrap();

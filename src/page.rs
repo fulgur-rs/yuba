@@ -535,9 +535,6 @@ impl<'a, W: Write> Page<'a, W> {
     /// Complete a pending form without adding a page to the page tree.
     pub fn finish_deferred_form(self, form: DeferredForm) -> Result<Ref> {
         let id = form.reference(self.doc)?;
-        if self.drawing.xobjects.values().any(|object| object.id == id) {
-            return Err(invalid("self-referencing form"));
-        }
         self.finish_as_form(id)?;
         Ok(form.id)
     }
@@ -555,10 +552,8 @@ impl<'a, W: Write> Page<'a, W> {
     /// Paint a form with a known extent, including a forward reference.
     /// Supply the bounding box after the form matrix, before page transforms.
     pub fn draw_bounded_form(&mut self, name: &str, id: Ref, bounds: Rect) -> Result<()> {
-        if let Some(fit) = &mut self.drawing.fit {
-            fit.form(id, bounds)?;
-        }
-        self.draw_form(name, id)
+        self.check_form(id)?;
+        self.place_form(name, id, Some(bounds))
     }
 
     /// Include an additional rectangle in PDF page coordinates, for example
@@ -571,8 +566,23 @@ impl<'a, W: Write> Page<'a, W> {
         Ok(())
     }
 
-    /// Paint a Form XObject. Its definition can follow this page.
+    /// Paint a Form XObject reserved with [Document::reserve]. Its definition
+    /// can follow this page. Use [Self::draw_group] for tagged groups.
+    /// The caller is responsible for the type and origin of raw references.
     pub fn draw_form(&mut self, name: &str, id: Ref) -> Result<()> {
+        self.check_form(id)?;
+        self.place_form(name, id, None)
+    }
+    fn check_form(&self, id: Ref) -> Result<()> {
+        if id == self.doc.catalog {
+            return Err(invalid("catalog used as a form"));
+        }
+        self.doc.writer.check_plain_form(id)
+    }
+    pub(crate) fn place_form(&mut self, name: &str, id: Ref, bounds: Option<Rect>) -> Result<()> {
+        if let (Some(fit), Some(bounds)) = (&mut self.drawing.fit, bounds) {
+            fit.form(id, bounds)?;
+        }
         self.bind_xobject(name, id)?;
         self.drawing
             .content
@@ -603,7 +613,14 @@ impl<'a, W: Write> Page<'a, W> {
                 self.doc.pages,
                 false,
                 self.drawing.marks.parent_slots(),
-                |name| lookup_object(name, &self.drawing.xobjects, &self.doc.writer),
+                |name| {
+                    lookup_object(
+                        name,
+                        &self.drawing.xobjects,
+                        &mut self.doc.writer,
+                        &mut checks.reused_form,
+                    )
+                },
             );
         }
         // PDF readers may concatenate streams without inserting whitespace.
@@ -640,6 +657,11 @@ impl<'a, W: Write> Page<'a, W> {
         if !self.parents.is_empty() {
             return Err(invalid("unclosed group"));
         }
+        if let Target::Form(id, _) = target
+            && self.drawing.xobjects.values().any(|object| object.id == id)
+        {
+            return Err(invalid("self-referencing form"));
+        }
         if self.drawing.scope.is_some() {
             return Err(invalid("unclosed graphics scope"));
         }
@@ -663,7 +685,9 @@ impl<'a, W: Write> Page<'a, W> {
         }
         let mut coverage = None;
         if let Some(checks) = &mut doc.ua_checks {
-            let lookup = |name: &[u8]| lookup_object(name, &self.drawing.xobjects, w);
+            let lookup = |name: &[u8]| {
+                lookup_object(name, &self.drawing.xobjects, w, &mut checks.reused_form)
+            };
             let slots = self.drawing.marks.parent_slots();
             match target {
                 Target::Page => checks.content.page(&bytes, doc.pages, true, slots, lookup),
@@ -740,6 +764,7 @@ impl<'a, W: Write> Page<'a, W> {
                 id
             }
             Target::Form(id, group) => {
+                let tagged = self.drawing.marks.tagged_group();
                 let key = if self.drawing.marks.stream.is_some() {
                     self.drawing.marks.finish(w, doc.tags.as_deref_mut())?.1.key
                 } else {
@@ -769,6 +794,9 @@ impl<'a, W: Write> Page<'a, W> {
                     );
                     resources(f.insert(Name(b"Resources")).start());
                 })?;
+                if tagged {
+                    w.mark_tagged_form(id);
+                }
                 if let Some(bits) = coverage {
                     w.set_form_coverage(id, bits);
                 }
@@ -897,13 +925,17 @@ fn write_stream(w: &mut Writer<impl Write>, bytes: Vec<u8>, compress: bool) -> R
 fn lookup_object(
     name: &[u8],
     objects: &std::collections::BTreeMap<String, XObject>,
-    writer: &Writer<impl Write>,
+    writer: &mut Writer<impl Write>,
+    reused_form: &mut Option<Ref>,
 ) -> Option<crate::validation::ContentObject> {
     use crate::validation::ContentObject;
     let object = object_named(name, objects)?;
     Some(if object.image {
         ContentObject::Image
     } else {
+        if writer.repeated_tagged_form(object.id) {
+            reused_form.get_or_insert(object.id);
+        }
         ContentObject::Form(object.id, writer.form_coverage(object.id))
     })
 }

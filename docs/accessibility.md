@@ -62,7 +62,7 @@ In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { 
 
 If reading order is unknown, create the root, obtain a content ID with `page.begin_deferred_tag()?` and close the run with `page.end_mark()?`. After finishing the page, call `doc.attach_tag(&parent, &id)?` in logical order. For each page or form, Yuba keeps a count of unassigned marks and can store a single contiguous range of marks with the same parent inline. A gap between assigned marks or a second parent requires a reference array. Yuba writes the reverse index and releases its storage as soon as all marks have parents. `doc.stats().pending_tag_pages` counts unresolved pages. `pending_tag_parent_bytes` tracks allocated parent array bytes for completed pages and forms. Missing assignments fail document finalization.
 
-Tags inside transparency groups use group-local MCIDs and reference both page and form. Place tagged groups exactly once in their immediate parent. Use untagged groups for soft masks or repeated drawing.
+Tags inside transparency groups use group-local MCIDs and reference both page and form. Place tagged groups exactly once in their immediate parent with `page.draw_group`. This also applies to groups containing a tagged child. Use untagged groups for soft masks or repeated drawing. In checked PDF/UA-1 output, replaying the same tagged group via raw `Do` operators triggers `yuba.tagged-form-reuse`, even across page content streams. The diagnostic identifies the repeated Form XObject.
 
 ### Deferred annotations
 

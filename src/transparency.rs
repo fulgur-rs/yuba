@@ -16,6 +16,32 @@ pub struct Group {
     bounds: pdf_writer::Rect,
 }
 
+#[test]
+fn tagged_group_references_cannot_be_rebound_as_plain_forms() -> Result<()> {
+    use crate::{Document, Role, Tag};
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let bounds = pdf_writer::Rect::new(0., 0., 100., 100.);
+    page.begin_group(bounds)?;
+    page.begin_group(bounds)?;
+    page.begin_tag(&root)?;
+    page.content().rect(0., 0., 5., 5.).stroke();
+    page.end_mark()?;
+    let inner = page.end_group(Default::default())?;
+    page.draw_group(&inner)?;
+    let outer = page.end_group(Default::default())?;
+    assert!(page.draw_form("inner", inner.id).is_err());
+    assert!(page.draw_bounded_form("outer", outer.id, bounds).is_err());
+    page.draw_group(&outer)?;
+    page.finish()?;
+    let mut next = doc.start_page(100., 100.)?;
+    assert!(next.draw_form("outer", outer.id).is_err());
+    next.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
 /// Isolated groups start with a transparent RGB backdrop. Nonisolated
 /// groups inherit the parent blending space and backdrop.
 #[derive(Debug, Clone, Copy)]
@@ -67,7 +93,7 @@ impl<W: Write> Page<'_, W> {
             None => self.doc.reserve()?,
         };
         let group = Group {
-            tagged: self.drawing.marks.stream.is_some() || self.drawing.marks.tagged_child,
+            tagged: self.drawing.marks.tagged_group(),
             owner: self.doc.owner.clone(),
             id,
             isolated: options.isolated,
@@ -92,7 +118,7 @@ impl<W: Write> Page<'_, W> {
                 return Err(invalid("tagged group must be drawn once in its parent"));
             }
         }
-        self.draw_bounded_form(&format!("G{}", id.get()), id, group.bounds)?;
+        self.place_form(&format!("G{}", id.get()), id, Some(group.bounds))?;
         if group.tagged {
             self.drawing.marks.pending_groups.remove(&id);
             self.drawing.marks.tagged_child = true;

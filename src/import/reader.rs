@@ -369,13 +369,14 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
                         }
                         if attr == b"Resources" {
                             let x = v.try_get_key(b"/XObject").map_err(malformed)?;
-                            if x.is_indirect() {
-                                input.objects.insert(id(&x)?, value(&x, 0, true)?);
+                            if (x.is_indirect() || !x.try_is_null().map_err(malformed)?)
+                                && !x.try_is_dictionary().map_err(malformed)?
+                            {
+                                return Err(invalid("invalid PDF XObject dictionary"));
                             }
                         }
-                        if v.is_indirect() {
-                            input.objects.insert(id(&v)?, value(&v, 0, true)?);
-                        }
+                        // The graph copier fetches indirect dictionaries once per
+                        // destination. Keep inherited resources indirect here.
                         value(&v, 0, false)?
                     }
                     _ => array(&v)?,
@@ -395,4 +396,45 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         input.objects.insert(key, Object::Dictionary(page));
         Ok(input)
     }
+}
+
+#[test]
+fn shared_dictionaries_stay_indirect_until_graph_copy() -> Result<()> {
+    use lopdf::dictionary;
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let pages = pdf.new_object_id();
+    let objects = pdf.add_object(dictionary! {});
+    let resources = pdf.add_object(dictionary! {"XObject"=>objects});
+    let group = pdf.add_object(dictionary! {"S"=>"Transparency"});
+    let page = pdf.add_object(dictionary! {"Type"=>"Page", "Parent"=>pages, "Group"=>group});
+    pdf.objects.insert(
+        pages,
+        dictionary! {
+            "Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1,
+            "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],"Resources"=>resources
+        }
+        .into(),
+    );
+    let root = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes)?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.open_pdf_source(io::Cursor::new(bytes), Limits::default())?;
+    for form in [true, false] {
+        let loaded = src.input.load(page, form)?;
+        assert_eq!(loaded.page.objects.len(), 1);
+        let dict = loaded.page.get_dictionary(page).unwrap();
+        assert_eq!(
+            dict.get(b"Resources").unwrap().as_reference().unwrap(),
+            resources
+        );
+        assert_eq!(dict.get(b"Group").unwrap().as_reference().unwrap(), group);
+    }
+    doc.import_page(&mut src, 0)?;
+    assert_eq!(src.ids.len(), 3);
+    doc.append_pdf_page(&mut src, 0)?;
+    assert_eq!(src.ids.len(), 3);
+    doc.finish()?;
+    Ok(())
 }

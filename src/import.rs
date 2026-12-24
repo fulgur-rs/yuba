@@ -34,6 +34,30 @@ struct Loaded<'a> {
     reader: Option<&'a std::cell::RefCell<dyn reader::ReadSource>>,
 }
 
+impl Loaded<'_> {
+    fn data(&self, id: ObjectId) -> Result<Data<'_>> {
+        let data = Data::get(&self.page, id)?;
+        // The file reader checks dictionary types on the original handles.
+        // A borrowed document still needs the same check before writing.
+        if let std::borrow::Cow::Borrowed(pdf) = &self.page {
+            if let Some(group) = data.group {
+                page::resolve(pdf, group)?.as_dict().map_err(malformed)?;
+            }
+            if let Some(resources) = data.resources {
+                let dict = page::resolve(pdf, resources)?
+                    .as_dict()
+                    .map_err(malformed)?;
+                if let Ok(objects) = dict.get(b"XObject")
+                    && !objects.is_null()
+                {
+                    page::resolve(pdf, objects)?.as_dict().map_err(malformed)?;
+                }
+            }
+        }
+        Ok(data)
+    }
+}
+
 impl Input<'_> {
     fn load(&mut self, _id: ObjectId, _form: bool) -> Result<Loaded<'_>> {
         use std::borrow::Cow;
@@ -164,7 +188,7 @@ impl<W: Write> Document<W> {
         reserved: Option<Ref>,
     ) -> Result<ImportedPage> {
         let input = source.input.load(old, true)?;
-        let data = Data::get(&input.page, old)?;
+        let data = input.data(old)?;
         let (matrix, size) = data.matrix()?;
         let compress = self.compress;
         let contents = data.form_data(&input, source.limits, self.writer.ascii && !compress)?;

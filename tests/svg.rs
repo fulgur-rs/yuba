@@ -653,13 +653,7 @@ fn filter_budget_counts_each_primitive_and_merge_input_per_use()
         doc.finish()
     };
     // Each use visits a group, a path, two primitives and two merge inputs.
-    assert_eq!(
-        render(Some(11))
-            .err()
-            .expect("node limit must reject the filter")
-            .to_string(),
-        "SVG node budget exhausted"
-    );
+    assert!(matches!(render(Some(11)), Err(e) if e.to_string() == "SVG node budget exhausted"));
     assert_eq!(render(Some(12))?, render(None)?);
     Ok(())
 }
@@ -695,10 +689,9 @@ fn filter_depth_counts_groups_and_referenced_roots() -> Result<(), Box<dyn std::
         };
         // Filtered group, child group and two linked mask or clip roots.
         for depth in [0, 3] {
-            let error = render(Some(depth))
-                .err()
-                .expect("depth limit must reject the filter");
-            assert_eq!(error.to_string(), "SVG filter depth limit exceeded");
+            assert!(
+                matches!(render(Some(depth)), Err(e) if e.to_string() == "SVG filter depth limit exceeded")
+            );
         }
         assert_eq!(render(Some(4))?, render(None)?);
     }

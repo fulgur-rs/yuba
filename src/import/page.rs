@@ -3,7 +3,6 @@ use super::*;
 pub(super) struct Data<'a> {
     pub settings: PageSettings,
     pub crop: PageBox,
-    pub unit: f32,
     pub resources: Option<&'a Object>,
     pub group: Option<&'a Object>,
     pub contents: Option<&'a Object>,
@@ -27,49 +26,49 @@ fn rect(pdf: &lopdf::Document, o: &Object) -> Result<PageBox> {
     }
     Ok(PageBox::new(x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)))
 }
+pub(super) fn attributes<'a>(
+    pdf: &'a lopdf::Document,
+    page: &'a Dictionary,
+) -> Result<(PageSettings, Option<&'a Object>)> {
+    let mut current = page;
+    let (mut media, mut crop, mut rotate, mut resources) = (None, None, None, None);
+    // index() has already checked the complete immutable parent chain.
+    loop {
+        media = media.or_else(|| get(current, b"MediaBox"));
+        crop = crop.or_else(|| get(current, b"CropBox"));
+        rotate = rotate.or_else(|| get(current, b"Rotate"));
+        resources = resources.or_else(|| get(current, b"Resources"));
+        let Some(parent) = get(current, b"Parent") else {
+            break;
+        };
+        let parent = parent.as_reference().map_err(malformed)?;
+        current = pdf.get_dictionary(parent).map_err(malformed)?;
+    }
+    let media = rect(pdf, media.ok_or_else(|| invalid("missing MediaBox"))?)?;
+    let crop = crop.map(|v| rect(pdf, v)).transpose()?.unwrap_or(media);
+    let optional = |key: &[u8]| get(page, key).map(|o| rect(pdf, o)).transpose();
+    let settings = PageSettings::new(media)
+        .with_crop_box(Some(crop))
+        .with_art_box(optional(b"ArtBox")?)
+        .with_bleed_box(optional(b"BleedBox")?)
+        .with_trim_box(optional(b"TrimBox")?);
+    let rotation = rotate
+        .map(|r| resolve(pdf, r)?.as_i64().map_err(malformed))
+        .transpose()?;
+    let unit = get(page, b"UserUnit")
+        .map(|r| resolve(pdf, r)?.as_float().map_err(malformed))
+        .transpose()?
+        .unwrap_or(1.);
+    let settings = settings.with_rotation(rotation).with_user_unit(unit);
+    let settings = settings.with_crop_box(Some(settings.effective_crop()));
+    settings.validate()?;
+    Ok((settings, resources))
+}
+
 impl<'a> Data<'a> {
     pub fn get(pdf: &'a lopdf::Document, id: ObjectId) -> Result<Self> {
         let page = pdf.get_dictionary(id).map_err(malformed)?;
-        let mut current = page;
-        let (mut media, mut crop, mut rotate, mut resources) = (None, None, None, None);
-        // index() has already checked the complete immutable parent chain.
-        loop {
-            media = media.or_else(|| get(current, b"MediaBox"));
-            crop = crop.or_else(|| get(current, b"CropBox"));
-            rotate = rotate.or_else(|| get(current, b"Rotate"));
-            resources = resources.or_else(|| get(current, b"Resources"));
-            let Some(parent) = get(current, b"Parent") else {
-                break;
-            };
-            let parent = parent.as_reference().map_err(malformed)?;
-            current = pdf.get_dictionary(parent).map_err(malformed)?;
-        }
-        let media = rect(pdf, media.ok_or_else(|| invalid("missing MediaBox"))?)?;
-        let crop = crop.map(|v| rect(pdf, v)).transpose()?.unwrap_or(media);
-        let crop = PageBox::new(
-            crop.x1.max(media.x1),
-            crop.y1.max(media.y1),
-            crop.x2.min(media.x2),
-            crop.y2.min(media.y2),
-        );
-        let optional = |key: &[u8]| get(page, key).map(|o| rect(pdf, o)).transpose();
-        let settings = PageSettings::new(media)
-            .with_crop_box(Some(crop))
-            .with_art_box(optional(b"ArtBox")?)
-            .with_bleed_box(optional(b"BleedBox")?)
-            .with_trim_box(optional(b"TrimBox")?);
-        let rotation = rotate
-            .map(|r| resolve(pdf, r)?.as_i64().map_err(malformed))
-            .transpose()?;
-        let settings = settings.with_rotation(rotation);
-        settings.validate()?;
-        let unit = get(page, b"UserUnit")
-            .map(|r| resolve(pdf, r)?.as_float().map_err(malformed))
-            .transpose()?
-            .unwrap_or(1.);
-        if !unit.is_finite() || unit <= 0. {
-            return Err(invalid("invalid PDF UserUnit"));
-        }
+        let (settings, resources) = attributes(pdf, page)?;
         let group = get(page, b"Group");
         let contents = get(page, b"Contents");
         let mut streams = Vec::new();
@@ -96,8 +95,7 @@ impl<'a> Data<'a> {
         }
         Ok(Self {
             settings,
-            crop,
-            unit,
+            crop: settings.effective_crop(),
             resources,
             group,
             contents,
@@ -112,15 +110,15 @@ impl<'a> Data<'a> {
     }
     pub fn matrix(&self) -> Result<([f32; 6], [f32; 2])> {
         let PageBox { x1, y1, x2, y2 } = self.crop;
-        let u = self.unit;
-        let (w, h) = ((x2 - x1) * u, (y2 - y1) * u);
-        let (m, s) = match self.settings.rotation() {
-            0 => ([u, 0., 0., u, -u * x1, -u * y1], [w, h]),
-            90 => ([0., -u, u, 0., -u * y1, u * x2], [h, w]),
-            180 => ([-u, 0., 0., -u, u * x2, u * y2], [w, h]),
-            _ => ([0., u, -u, 0., u * y2, -u * x1], [h, w]),
+        let u = self.settings.user_unit();
+        let s = self.settings.visible_size()?;
+        let m = match self.settings.rotation() {
+            0 => [u, 0., 0., u, -u * x1, -u * y1],
+            90 => [0., -u, u, 0., -u * y1, u * x2],
+            180 => [-u, 0., 0., -u, u * x2, u * y2],
+            _ => [0., u, -u, 0., u * y2, -u * x1],
         };
-        if !m.iter().all(|v| v.is_finite()) || !s.iter().all(|v| v.is_finite() && *v > 0.) {
+        if !m.iter().all(|v| v.is_finite()) {
             return Err(invalid("overflow in PDF page dimensions"));
         }
         Ok((m, s))

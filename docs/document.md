@@ -59,7 +59,12 @@ cargo run --features pdf --example import -- input.pdf > output.pdf
 
 Call `Document::pdf_source` with a parsed `yuba::import::lopdf::Document`.
 Pages are zero-based. Reuse the same `Source` to share indirectly referenced fonts and images.
-`append_pdf_page` preserves page boxes and rotation.
+Use `source.page_settings(index)?` to plan placement before importing any artwork.
+The returned `PageSettings` resolves inherited media and crop boxes and rotation, clips the crop to the media box, and preserves the page's print boxes and user unit.
+Call `settings.visible_size()?` for width and height in points after rotation and scaling, or `doc.start_page_with(settings)?` for a new page with matching coordinates.
+Reading settings skips content and resource validation. The actual import can still fail.
+
+`append_pdf_page` preserves page boxes, rotation and user units. Non-default user units require PDF 1.6 or later for direct appending. As a form, `import_page` applies the scale in its matrix even in earlier output versions.
 With `append_pdf_page_with`, use `import::AppendOptions` to override rotation, add a background form or defer annotations.
 For a deferred background, call `Document::reserve_form` and pass the reservation and a unique XObject name to `underlay`.
 Write the page without decompressing its original content streams, then complete the background with `Page::finish_deferred_form`.

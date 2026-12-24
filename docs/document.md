@@ -10,6 +10,8 @@
 
 `finish_with_metadata` uses the final page count and writes the information dictionary and optional XMP directly at the end. PDF 2.0 stores title and author only in XMP. Call `doc.enable_content_ids()?` immediately after document creation to compute unspecified XMP identifiers incrementally from emitted objects and metadata. Missing date components default to January, the first day of the month and midnight UTC.
 
+By default, `Metadata::created` supplies both creation and modification times. Use `doc.set_modified("2026-12-25T10:00:00+09:00".parse()?)` to record a separate modification time. Leave `created` unset if the creation time is unknown. Attachment dates are independent.
+
 Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
 
 Use `doc.set_version_id("revision 2")?` to label a revision in XMP independently of the PDF format version and generated identifiers. Set `doc.set_trapped(true)` if print trapping was applied, or pass `false` if it was skipped. Leave the status unset when unknown. PDF 1.x records trapping in Info and optionally in XMP. PDF 2.0 records it only in XMP.

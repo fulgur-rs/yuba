@@ -197,6 +197,7 @@ mod external {
                     Some("sRGB"),
                 )?;
             }
+            doc.set_modified("2026-02-03T16:45:00+05:45".parse()?);
             doc.set_version_id("2")?;
             doc.set_trapped(true);
             if matches!(archive, A4 | A4e | A4f) {
@@ -327,6 +328,11 @@ mod external {
             for token in ["/Identity-H", "/Identity-V", "/Type /FontDescriptor"] {
                 assert_eq!(xml.matches(token).count(), 1, "{archive:?}: {token}");
             }
+            assert!(xml.contains("<xmp:ModifyDate>2026-02-03T16:45:00+05:45</xmp:ModifyDate>"));
+            assert_eq!(
+                xml.contains("/ModDate (D:20260203164500+05'45)"),
+                targets.version()? != (2, 0)
+            );
             failures.extend(errors);
             let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("validated.pdf");
             std::fs::write(&path, &bytes)?;

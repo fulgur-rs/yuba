@@ -316,6 +316,43 @@ fn local_timestamp_is_consistent_in_info_xmp_and_both_attachment_paths() -> std:
 }
 
 #[test]
+fn document_modified_is_independent_of_creation() -> std::io::Result<()> {
+    for version in [(1, 4), (1, 7), (2, 0)] {
+        for xmp in [true, false] {
+            for created in [None, Some("2024-02-29".parse()?)] {
+                let mut doc = Document::with_header(Vec::new(), version, false)?;
+                doc.start_page(100., 100.)?.finish()?;
+                doc.set_modified("2025".parse()?);
+                doc.set_modified("2026-01-01T12:30:00-00:30".parse()?);
+                let bytes = doc.finish_with_metadata(
+                    &Metadata {
+                        created,
+                        ..Default::default()
+                    },
+                    xmp,
+                    |_| {},
+                )?;
+                let pdf = String::from_utf8_lossy(&bytes);
+                assert_eq!(pdf.matches("/ModDate ").count(), 1);
+                assert!(pdf.contains("/ModDate (D:20260101123000-00'30)"));
+                assert_eq!(
+                    pdf.contains("/CreationDate (D:20240229000000Z)"),
+                    created.is_some()
+                );
+                assert_eq!(pdf.contains("/CreationDate "), created.is_some());
+                assert_eq!(pdf.matches("<xmp:ModifyDate>").count(), usize::from(xmp));
+                assert_eq!(
+                    pdf.contains("<xmp:ModifyDate>2026-01-01T12:30:00-00:30</xmp:ModifyDate>"),
+                    xmp
+                );
+                assert_eq!(pdf.contains("<xmp:CreateDate>"), xmp && created.is_some());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_offsets_are_rejected() {
     for suffix in [
         "+24:00",

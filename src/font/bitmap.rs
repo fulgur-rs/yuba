@@ -4,7 +4,7 @@ use super::*;
 mod index;
 use index::{location, sizes};
 use read_fonts::{
-    FontRead,
+    FontRead, FontRef, TableProvider,
     tables::{
         bitmap::{BitmapContent, BitmapDataFormat, BitmapMetrics},
         cbdt::Cbdt,
@@ -270,15 +270,19 @@ impl<W: Write> Document<W> {
         let mut content = pdf_writer::Content::new();
         content.start_color_glyph(width);
         let mut bounds = [0.; 4];
-        // Generic lookup may select a monochrome EBDT strike first.
-        let tables = face.tables();
-        let raster = tables
-            .sbix
-            .and_then(|table| table.best_strike(u16::MAX))
-            .and_then(|strike| strike.get(glyph))
-            .or_else(|| color_strike(&face, glyph));
-        let image = if let Some(raster) = raster {
-            let (key, [x, y, w, h]) = self.bitmap_strike_image(raster, 1000.)?;
+        let mut placement = None;
+        if face.tables().sbix.is_some() {
+            let raw = FontRef::from_index(data.as_ref().as_ref(), font.index)
+                .map_err(|_| invalid("invalid bitmap face"))?;
+            let table = raw.sbix().map_err(|_| invalid("invalid sbix table"))?;
+            placement = self.sbix_image(id, &table, gid, 1000.)?;
+        }
+        if placement.is_none()
+            && let Some(raster) = color_strike(&face, glyph)
+        {
+            placement = Some(self.bitmap_strike_image(raster, 1000.)?);
+        }
+        let image = if let Some((key, [x, y, w, h])) = placement {
             bounds = [x, y, x + w, y + h];
             content
                 .transform([w, 0., 0., h, x, y])

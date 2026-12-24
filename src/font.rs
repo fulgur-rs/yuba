@@ -587,7 +587,9 @@ impl<W: Write> Document<W> {
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         let units_per_em = face.units_per_em();
-        let encoding = if !bitmap::has_outlines(&face) && bitmap::has_strikes(&face) {
+        let encoding = if !bitmap::has_outlines(&face)
+            && (face.tables().sbix.is_some() || bitmap::has_strikes(&face))
+        {
             Encoding::Bitmap {
                 codes: Default::default(),
                 banks: Vec::new(),

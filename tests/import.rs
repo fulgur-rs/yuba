@@ -1119,8 +1119,20 @@ fn indirect_filters_and_predictors_preserve_merged_instructions() -> Test {
 fn predicted_filter_chain_resumes_at_row_boundaries() -> Test {
     // 10,922 encoded rows fit per block. Vary the previous row at each
     // boundary and use every PNG method, including Average and Paeth.
-    let prefix = b"%abc\n%123\n%xyz\n".repeat(17000);
+    // Vary the comments enough that even the compressed stream spans
+    // multiple ASCIIHex windows while the predictor spans output blocks.
+    let mut prefix = Vec::new();
+    for i in 0u32..51000 {
+        let bytes = i.wrapping_mul(2654435761).to_le_bytes();
+        prefix.push(b'%');
+        prefix.extend(bytes[..3].iter().map(|b| b'!' + b % 94));
+        prefix.push(b'\n');
+    }
     let input = predicted_content(15, &prefix);
+    assert!(input.objects.values().any(|obj| {
+        obj.as_stream()
+            .is_ok_and(|s| s.dict.has(b"DecodeParms") && s.content.len() > 2 * 65536)
+    }));
     let expected = [
         b"1 0 0 rg 10 20 40 40 re f \n".as_slice(),
         &prefix,

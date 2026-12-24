@@ -29,8 +29,8 @@ pub use labels::{NumberingStyle, PageLabel};
 pub use tagging::Span;
 pub use tagging::{
     AnnotationParent, AnnotationSlot, AnnotationTag, ArtifactSubtype, ArtifactType, ContentId,
-    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, TableHeaderScope,
-    TableHeaders, Tag, TagId, TagLayoutId,
+    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, StructureId,
+    TableHeaderScope, TableHeaders, Tag, TagId, TagLayoutId,
 };
 pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;
@@ -189,7 +189,11 @@ pub struct DocumentStats {
     /// Heap capacity of child lists held by open tags. Excludes inline
     /// children, element attributes and the reverse ParentTree index.
     pub open_tag_child_bytes: usize,
-    /// Note references retained for the structure ID tree.
+    /// Explicit structure identifiers, excluding table header associations.
+    pub structure_ids: usize,
+    /// Serialized key bytes of explicit structure identifiers, excluding map overhead.
+    pub structure_id_bytes: usize,
+    /// Automatically generated note references retained for the structure ID tree.
     pub note_ids: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
@@ -374,6 +378,8 @@ impl<W: Write> Document<W> {
             .map(tagging::Structure::header_stats)
             .unwrap_or_default();
         DocumentStats {
+            structure_ids: self.tags.as_ref().map_or(0, |tree| tree.identifier_count()),
+            structure_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.identifier_bytes),
             table_header_ids,
             note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,

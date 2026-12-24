@@ -353,7 +353,11 @@ For a short language change or abbreviation inside a paragraph, call `page.begin
 
 A span supports `language` from PDF 1.4 and `alt`, `expanded` and `actual_text` from PDF 1.5. A span’s `actual_text` replaces all enclosed glyph runs once, even across content stream boundaries. Prefer `expanded` for abbreviations when copied text should preserve the short form.
 
-Use `Tag::new(Role::Note)` for footnotes and endnotes. Each note receives a unique document ID in the same `IDTree` as table headers. The index retains one object reference per note after closing its tag. Check the count with `doc.stats().note_ids`.
+Use `tag.identifier = Some(yuba::StructureId::new(b"chapter-2"));` to give an element a persistent ID. Input bytes must be unique across explicit identifiers in the document, including closed elements. `StructureId::as_bytes()` returns the serialized key with a prefix that separates it from table header IDs and automatic note IDs. The index retains one shared key per identifier. Check `doc.stats().structure_ids` and `structure_id_bytes` for the count and total serialized key length.
+
+Use `Tag::new(Role::Note)` for footnotes and endnotes. A note without an explicit identifier gets an automatic ID. The index retains one object reference per automatic ID. Check the count with `doc.stats().note_ids`.
+
+For an abbreviation such as PDF, set `tag.expanded = Some("Portable Document Format".into());` on its span in PDF 1.5 or later. This provides the full term to assistive technology while preserving the visible abbreviation for extraction.
 
 In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { id, headers }))`. Each header cell (`TH`) needs a unique, nonempty document-wide `id`. For header and data cells (`TD`), list same-table header IDs in reading order in `headers`. Forward references across pages are allowed. Unresolved IDs fail at finalization. After closing cells, Yuba retains table and header references per ID and writes the `IDTree` at finalization. In `doc.stats()`, `table_header_ids` counts distinct IDs, `table_header_id_bytes` counts key bytes and `pending_table_headers` counts unresolved IDs. Key bytes exclude index overhead and open tag attributes.
 

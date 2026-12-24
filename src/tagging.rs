@@ -239,6 +239,26 @@ impl From<FieldRole> for PrintField {
     }
 }
 
+/// Document-wide identifier for an element in the structure ID tree.
+/// Unlike [TagId], this identifier is serialized and survives closing the tag.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct StructureId(Arc<[u8]>);
+
+impl StructureId {
+    /// Assign arbitrary bytes in a namespace distinct from UTF-8 table
+    /// headers and generated note IDs. The same input gives the same PDF key.
+    pub fn new(bytes: &[u8]) -> Self {
+        // 0xfd follows every valid leading UTF-8 byte and precedes the
+        // 0xfe 0xff prefix of generated note IDs.
+        Self(std::iter::once(0xfd).chain(bytes.iter().copied()).collect())
+    }
+
+    /// Exact bytes stored in the PDF /ID entry, including the namespace byte.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
 #[derive(Debug, Clone)]
 pub struct Tag {
@@ -247,6 +267,11 @@ pub struct Tag {
     pub custom: Option<String>,
     pub language: Option<String>,
     pub title: Option<String>,
+    /// An explicit ID replaces the generated ID on a Note. For table header
+    /// associations use [TableHeaders::id] instead. A tag can have only one ID.
+    pub identifier: Option<StructureId>,
+    /// Expanded form of an abbreviation (/E, PDF 1.5+). Does not replace text.
+    pub expanded: Option<String>,
     pub alt: Option<String>,
     pub actual_text: Option<String>,
     /// Numbering style for an L element.
@@ -269,6 +294,8 @@ impl Tag {
             custom: None,
             language: None,
             title: None,
+            identifier: None,
+            expanded: None,
             alt: None,
             actual_text: None,
             numbering: None,
@@ -288,6 +315,13 @@ impl Tag {
     }
 
     fn validate(&self, version: (u8, u8)) -> Result<()> {
+        if self.expanded.is_some() && version < (1, 5) {
+            return Err(invalid("abbreviation expansion requires PDF 1.5"));
+        }
+        if self.identifier.is_some() && self.table_headers.as_ref().is_some_and(|h| h.id.is_some())
+        {
+            return Err(invalid("multiple identifiers on one structure element"));
+        }
         if let Some(field) = &self.print_field {
             if self.role != Role::Form || version < (1, 6) {
                 return Err(invalid(
@@ -374,6 +408,9 @@ impl Element {
             if let Some(s) = &self.tag.title {
                 node.title(TextStr(s));
             }
+            if let Some(s) = &self.tag.expanded {
+                node.expanded(TextStr(s));
+            }
             if let Some(s) = &self.tag.alt {
                 node.alt(TextStr(s));
             }
@@ -381,7 +418,9 @@ impl Element {
                 node.actual_text(TextStr(s));
             }
             let headers = self.tag.table_headers.as_deref();
-            if let Some(name) = headers.and_then(|h| h.id.as_ref()) {
+            if let Some(key) = &self.tag.identifier {
+                node.id(Str(key.as_bytes()));
+            } else if let Some(name) = headers.and_then(|h| h.id.as_ref()) {
                 node.id(Str(name.as_bytes()));
             } else if self.tag.role == Role::Note {
                 node.id(Str(&note_id(id)));
@@ -522,6 +561,25 @@ fn note_id(id: Ref) -> [u8; 20] {
     key
 }
 
+// Move keys into each leaf without copying shared identifiers or allocating
+// a byte vector per generated note.
+#[derive(Clone)]
+enum IdKey {
+    Header(Vec<u8>),
+    Explicit(StructureId),
+    Note([u8; 20]),
+}
+
+impl AsRef<[u8]> for IdKey {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Header(key) => key,
+            Self::Explicit(key) => key.as_bytes(),
+            Self::Note(key) => key,
+        }
+    }
+}
+
 pub(crate) struct Structure {
     pub(crate) checks: TagChecks,
     root: Ref,
@@ -529,6 +587,8 @@ pub(crate) struct Structure {
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
     headers: HeaderIndex,
+    identifiers: BTreeMap<StructureId, Ref>,
+    pub(crate) identifier_bytes: usize,
     pub(crate) notes: Vec<Ref>,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
@@ -556,6 +616,10 @@ impl Structure {
             self.headers.key_bytes,
             self.headers.pending,
         )
+    }
+
+    pub(crate) fn identifier_count(&self) -> usize {
+        self.identifiers.len()
     }
 
     pub(crate) fn open_count(&self) -> usize {
@@ -588,14 +652,20 @@ impl Structure {
         }
         // Deferred tags can be attached in a different order than reserved.
         self.notes.sort_unstable();
-        let ids = crate::name_tree::write_sorted(
-            w,
-            self.headers
-                .entries
-                .into_iter()
-                .map(|(key, (_, target))| (key, target.unwrap())),
-            self.notes.into_iter().map(|id| (note_id(id).to_vec(), id)),
-        )?;
+        let headers = self
+            .headers
+            .entries
+            .into_iter()
+            .map(|(key, (_, target))| (IdKey::Header(key), target.unwrap()));
+        let explicit = self
+            .identifiers
+            .into_iter()
+            .map(|(key, id)| (IdKey::Explicit(key), id));
+        let notes = self
+            .notes
+            .into_iter()
+            .map(|id| (IdKey::Note(note_id(id)), id));
+        let ids = crate::name_tree::write_sorted(w, headers.chain(explicit).chain(notes))?;
         for (id, element) in self.open {
             element.write(w, id)?;
         }
@@ -728,6 +798,14 @@ impl<W: Write> Document<W> {
         reserved: Option<AnnotationTag>,
     ) -> Result<TagId> {
         tag.validate(self.version())?;
+        if let Some(key) = &tag.identifier
+            && self
+                .tags
+                .as_ref()
+                .is_some_and(|tree| tree.identifiers.contains_key(key))
+        {
+            return Err(invalid("duplicate structure identifier"));
+        }
         if let Some(name) = tag.custom.as_mut() {
             if name.is_empty() || name.contains('\0') {
                 return Err(invalid("invalid role name"));
@@ -786,6 +864,8 @@ impl<W: Write> Document<W> {
                 open: Default::default(),
                 roles: Default::default(),
                 headers: Default::default(),
+                identifiers: Default::default(),
+                identifier_bytes: 0,
                 notes: Vec::new(),
                 parents: Default::default(),
                 pending: Default::default(),
@@ -798,7 +878,10 @@ impl<W: Write> Document<W> {
             (document, root, tag.role, None)
         };
         let tree = self.tags.as_mut().unwrap();
-        if tag.role == Role::Note {
+        if let Some(key) = &tag.identifier {
+            tree.identifier_bytes += key.as_bytes().len();
+            tree.identifiers.insert(key.clone(), id);
+        } else if tag.role == Role::Note {
             tree.notes.push(id);
         }
         if let Some(name) = &tag.custom {

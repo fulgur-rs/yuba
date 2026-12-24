@@ -2546,7 +2546,7 @@ fn ua_form_paint(
     Ok((bytes, issues))
 }
 
-fn check_form_index(bytes: Vec<u8>) -> io::Result<()> {
+fn check_form_index(bytes: Vec<u8>, pages: usize) -> io::Result<()> {
     let mut pdf = flpdf::Pdf::open_with_options(
         std::io::Cursor::new(bytes),
         flpdf::PdfOpenOptions {
@@ -2560,7 +2560,7 @@ fn check_form_index(bytes: Vec<u8>) -> io::Result<()> {
             .get_all_pages()
             .map_err(io::Error::other)?
             .len(),
-        2
+        pages
     );
     for (id, entry) in pdf.get_xref_table() {
         if let flpdf::XrefEntry::Uncompressed { .. } = entry {
@@ -2625,7 +2625,7 @@ fn external_ua_form_paint() -> io::Result<()> {
 fn ua_unmarked_form_paint() -> io::Result<()> {
     for (usage, expected) in form_cases() {
         let (bytes, issues) = ua_form_paint(Accept(io::sink()), usage)?;
-        check_form_index(bytes)?;
+        check_form_index(bytes, 2)?;
         assert_eq!(
             issues.len(),
             usize::from(expected.is_some()),
@@ -2640,6 +2640,87 @@ fn ua_unmarked_form_paint() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn ua_tagged_form_uses_across_flushes() -> io::Result<()> {
+    for nested in [false, true] {
+        let issues = replay_tagged_form(Accept(io::sink()), nested)?;
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].rule, "yuba.tagged-form-reuse");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "verapdf")]
+#[test]
+#[ignore = "requires veraPDF"]
+fn external_ua_tagged_form_uses() -> io::Result<()> {
+    let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;
+    let issues = replay_tagged_form(v, false)?;
+    assert!(issues.iter().any(|d| d.rule == "7.20-2"), "{issues:?}");
+    assert!(
+        issues.iter().any(|d| d.rule == "yuba.tagged-form-reuse"),
+        "{issues:?}"
+    );
+    Ok(())
+}
+
+fn replay_tagged_form(verifier: impl Verifier, nested: bool) -> io::Result<Vec<Diagnostic>> {
+    use yuba::{PageBox, Role, Tag};
+    let mut doc = Document::new_checked(Vec::new(), Targets::UA1, verifier)?;
+    if nested {
+        doc.use_xref_stream()?;
+    }
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let para = doc.tag(Some(&root), Tag::new(Role::P))?;
+    let mut page = doc.start_page(100., 100.)?;
+    let bounds = PageBox::new(0., 0., 50., 50.);
+    if nested {
+        page.begin_group(bounds)?;
+    }
+    page.begin_group(bounds)?;
+    page.begin_tag(&para)?;
+    page.content().rect(1., 1., 8., 8.).stroke();
+    page.end_mark()?;
+    let group = page.end_group(Default::default())?;
+    page.draw_group(&group)?;
+    if nested {
+        let outer = page.end_group(Default::default())?;
+        page.draw_group(&outer)?;
+    }
+    // Replay the registered Do through the raw API, bypassing draw_group.
+    let ops = std::mem::replace(page.content(), pdf_writer::Content::new()).finish();
+    let ops = std::str::from_utf8(&ops).unwrap();
+    for _ in 0..3 {
+        page.content().op(ops);
+        page.flush_content()?;
+    }
+    page.finish()?;
+    let mut repeated = None;
+    let (bytes, issues) = doc.finish_checked_with_locations(
+        &Metadata {
+            title: Some("Reuse"),
+            language: Some("en"),
+            ..Default::default()
+        },
+        Mode::Report,
+        |_| {},
+        |d, location| {
+            if d.rule == "yuba.tagged-form-reuse" {
+                repeated = location.object;
+            }
+        },
+    )?;
+    let id = repeated.expect("missing reference to repeated form");
+    assert!(ops.contains(&format!("/G{} Do", id.get())));
+
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).contains("pdfuaid:part"),
+        issues.is_empty()
+    );
+    check_form_index(bytes, 1)?;
+    Ok(issues)
 }
 
 #[test]

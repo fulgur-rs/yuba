@@ -9,6 +9,8 @@ const CLASSIC_MAX: u64 = 9_999_999_999;
 // Reserve 56 bits for file positions. Use the high byte for navigation
 // and PDF/UA form coverage without allocating a second per-object index.
 const PAGE: u64 = 1 << 63;
+const TAGGED_FORM: u64 = 1 << 62;
+const TAGGED_FORM_USED: u64 = 1 << 61;
 const FORM_SHIFT: u32 = 56;
 const OFFSET_MASK: u64 = (1 << FORM_SHIFT) - 1;
 const _: () = assert!(CLASSIC_MAX <= OFFSET_MASK);
@@ -142,6 +144,33 @@ impl<W: Write> Writer<W> {
         self.offsets
             .get(id.get() as usize)
             .is_some_and(|v| v & PAGE != 0)
+    }
+    pub(crate) fn check_plain_form(&self, id: Ref) -> Result<()> {
+        match self.offsets.get(id.get() as usize) {
+            None => Err(invalid("unreserved form reference")),
+            Some(offset) if offset & PAGE != 0 => Err(invalid("page used as a form")),
+            Some(offset) if offset & TAGGED_FORM != 0 => {
+                Err(invalid("tagged group requires draw_group"))
+            }
+            _ => Ok(()),
+        }
+    }
+    pub(crate) fn mark_tagged_form(&mut self, id: Ref) {
+        let slot = &mut self.offsets[id.get() as usize];
+        debug_assert_ne!(*slot, 0);
+        *slot |= TAGGED_FORM;
+    }
+    // Observe actual Do operators, including replays through raw content.
+    pub(crate) fn repeated_tagged_form(&mut self, id: Ref) -> bool {
+        let Some(slot) = self.offsets.get_mut(id.get() as usize) else {
+            return false;
+        };
+        if *slot & TAGGED_FORM == 0 {
+            return false;
+        }
+        let used = *slot & TAGGED_FORM_USED != 0;
+        *slot |= TAGGED_FORM_USED;
+        used
     }
     // Only called after object() has accepted this form's reservation.
     pub(crate) fn set_form_coverage(&mut self, id: Ref, coverage: u8) {

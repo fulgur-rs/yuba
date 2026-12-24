@@ -170,7 +170,7 @@ impl Sequence {
         &mut self,
         mut bytes: &[u8],
         parents: usize,
-        lookup: impl Fn(&[u8]) -> Option<Object>,
+        mut lookup: impl FnMut(&[u8]) -> Option<Object>,
         mut place: impl FnMut(Ref, Scope, bool),
     ) -> Paint {
         let mut paint = Paint::default();
@@ -213,7 +213,7 @@ impl Sequence {
                     self.tag = self.tag.saturating_sub(1);
                     self.artifact = self.artifact.saturating_sub(1);
                 }
-                b"Do" => match name.and_then(&lookup) {
+                b"Do" => match name.and_then(&mut lookup) {
                     Some(Object::Image) => paint.add(self.scope()),
                     Some(Object::Form(id, coverage)) => {
                         if let Some(bits) = coverage {
@@ -262,7 +262,7 @@ impl ContentChecks {
         id: Ref,
         bytes: &[u8],
         parents: usize,
-        lookup: impl Fn(&[u8]) -> Option<Object>,
+        lookup: impl FnMut(&[u8]) -> Option<Object>,
     ) -> u8 {
         let mut sequence = Sequence::default();
         let paint = sequence.scan(bytes, parents, lookup, |child, scope, forward| {
@@ -290,7 +290,7 @@ impl ContentChecks {
         completed: u32,
         last: bool,
         parents: usize,
-        lookup: impl Fn(&[u8]) -> Option<Object>,
+        lookup: impl FnMut(&[u8]) -> Option<Object>,
     ) {
         let page = u64::from(completed) + 1;
         let paint = self

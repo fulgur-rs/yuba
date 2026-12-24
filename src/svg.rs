@@ -15,7 +15,13 @@ pub struct Options {
     /// Use paths alone, without registering fonts or emitting selectable text.
     pub outline_text: bool,
     pub image_limits: crate::ImageLimits,
+    /// Maximum drawing node visits, including each filter primitive and
+    /// each merge input per application. None allows unlimited visits.
     pub max_nodes: Option<usize>,
+    /// Maximum nested groups in a rasterized subtree, including the filtered
+    /// group itself and roots of referenced resources. None imposes no limit.
+    /// This limits input nesting, not the renderer's stack size.
+    pub max_filter_depth: Option<usize>,
     /// Opt in to resvg for filtered subtrees of trusted documents.
     /// Pixels per SVG unit. The output pixmap respects image_limits.
     /// Unless `outline_text` is set, filtered text remains selectable at its
@@ -24,6 +30,15 @@ pub struct Options {
     /// Temporary filter buffers and resvg's own recursion are not bounded
     /// by this setting. None rejects filters before rasterization.
     pub filter_scale: Option<f32>,
+}
+
+fn charge_nodes(left: &mut Option<usize>, count: usize) -> Result<()> {
+    if let Some(n) = left {
+        *n = n
+            .checked_sub(count)
+            .ok_or_else(|| invalid("SVG node budget exhausted"))?;
+    }
+    Ok(())
 }
 
 /// Heap-backed traversal. Keep a cursor per active group, not one task per sibling.
@@ -185,11 +200,7 @@ impl<W: Write> Page<'_, W> {
                     let Some(node) = children.next() else {
                         continue;
                     };
-                    if let Some(n) = &mut left {
-                        *n = n
-                            .checked_sub(1)
-                            .ok_or_else(|| invalid("SVG node budget exhausted"))?;
-                    }
+                    charge_nodes(&mut left, 1)?;
                     tasks.push(Task::Children(children, clip));
                     match node {
                         usvg::Node::Group(g) if !g.filters().is_empty() && !clip => {

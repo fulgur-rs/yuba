@@ -1,5 +1,5 @@
 //! Render only filtered layers. Surrounding text and graphics stay native.
-use super::{Options, blend};
+use super::{Options, blend, charge_nodes};
 use crate::{Page, PageBox, PixelFormat, Transparency, writer::invalid};
 use resvg::tiny_skia::{Pixmap, Transform};
 use std::io::{self, Result, Write};
@@ -77,36 +77,49 @@ pub(super) fn draw(
 // Count every visit, including repeated pattern and filter-image references.
 fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Result<bool> {
     let mut has_text = false;
-    let mut pending = vec![group];
-    while let Some(g) = pending.pop() {
+    let descend = |remaining: usize| {
+        remaining
+            .checked_sub(1)
+            .ok_or_else(|| invalid("SVG filter depth limit exceeded"))
+    };
+    let mut pending = vec![(
+        group,
+        descend(options.max_filter_depth.unwrap_or(usize::MAX))?,
+    )];
+    while let Some((g, remaining)) = pending.pop() {
+        // Each referenced clip or mask is nested in the previous one.
+        let mut clip_depth = remaining;
         let mut clip = g.clip_path();
         while let Some(c) = clip {
-            pending.push(c.root());
+            clip_depth = descend(clip_depth)?;
+            pending.push((c.root(), clip_depth));
             clip = c.clip_path();
         }
+        let mut mask_depth = remaining;
         let mut mask = g.mask();
         while let Some(m) = mask {
-            pending.push(m.root());
+            mask_depth = descend(mask_depth)?;
+            pending.push((m.root(), mask_depth));
             mask = m.mask();
         }
         for filter in g.filters() {
+            charge_nodes(left, filter.primitives().len())?;
             for primitive in filter.primitives() {
-                if let usvg::filter::Kind::Image(im) = primitive.kind() {
-                    pending.push(im.root());
+                use usvg::filter::Kind;
+                match primitive.kind() {
+                    Kind::Image(im) => pending.push((im.root(), descend(remaining)?)),
+                    Kind::Merge(merge) => charge_nodes(left, merge.inputs().len())?,
+                    _ => {}
                 }
             }
         }
         for node in g.children() {
-            if let Some(n) = left {
-                *n = n
-                    .checked_sub(1)
-                    .ok_or_else(|| invalid("SVG node budget exhausted"))?;
-            }
+            charge_nodes(left, 1)?;
             match node {
-                usvg::Node::Group(child) => pending.push(child),
+                usvg::Node::Group(child) => pending.push((child, descend(remaining)?)),
                 usvg::Node::Text(t) => {
                     has_text = true;
-                    pending.push(t.flattened());
+                    pending.push((t.flattened(), descend(remaining)?));
                 }
                 usvg::Node::Path(p) => {
                     for paint in p
@@ -116,13 +129,13 @@ fn check(group: &usvg::Group, options: &Options, left: &mut Option<usize>) -> Re
                         .chain(p.stroke().map(usvg::Stroke::paint))
                     {
                         if let usvg::Paint::Pattern(tile) = paint {
-                            pending.push(tile.root());
+                            pending.push((tile.root(), descend(remaining)?));
                         }
                     }
                 }
                 usvg::Node::Image(im) => {
                     if let usvg::ImageKind::SVG(tree) = im.kind() {
-                        pending.push(tree.root());
+                        pending.push((tree.root(), descend(remaining)?));
                     } else {
                         let size = im.size().to_int_size();
                         options

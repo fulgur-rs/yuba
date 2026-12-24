@@ -229,36 +229,38 @@ impl Prediction {
         if !data.len().is_multiple_of(stride) {
             return Err(invalid("incomplete predictor row"));
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         let mut dst = 0;
-        for pos in (0..data.len()).step_by(stride) {
-            let method = data[pos];
-            let src = pos + 1;
-            for x in 0..row {
-                let left = if x >= pixel { data[dst - pixel] } else { 0 };
-                let up = if dst >= row {
-                    data[dst - row]
-                } else {
-                    previous.get(x).copied().unwrap_or(0)
-                };
-                let prediction = match method {
-                    0 => 0,
-                    1 => left,
-                    2 => up,
-                    3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                    4 => {
-                        let corner = if x < pixel {
-                            0
-                        } else if dst >= row {
-                            data[dst - row - pixel]
-                        } else {
-                            previous.get(x - pixel).copied().unwrap_or(0)
-                        };
-                        paeth(left, up, corner)
-                    }
+        // With default predictor dimensions each row is a single byte.
+        // There is no left neighbour, so Paeth reduces to Up.
+        if row == 1 {
+            let mut up = previous.first().copied().unwrap_or(0);
+            for pos in (0..data.len()).step_by(2) {
+                let delta = match data[pos] {
+                    0 | 1 => 0,
+                    2 | 4 => up,
+                    3 => up / 2,
                     _ => return Err(invalid("invalid PNG row filter")),
                 };
-                data[dst] = data[src + x].wrapping_add(prediction);
+                up = data[pos + 1].wrapping_add(delta);
+                data[dst] = up;
                 dst += 1;
+            }
+        } else {
+            for pos in (0..data.len()).step_by(stride) {
+                let method = data[pos];
+                // Compact over the filter byte before borrowing disjoint rows.
+                data.copy_within(pos + 1..pos + stride, dst);
+                let (prior, rest) = data.split_at_mut(dst);
+                let up = if prior.is_empty() {
+                    previous.as_slice()
+                } else {
+                    &prior[dst - row..]
+                };
+                png_row(method, &mut rest[..row], pixel, up)?;
+                dst += row;
             }
         }
         if !done {
@@ -313,6 +315,47 @@ fn tiff(line: &mut [u8], samples: usize, colors: usize, bits: usize) {
             }
         }
     }
+}
+
+fn png_row(method: u8, line: &mut [u8], pixel: usize, up: &[u8]) -> Result<()> {
+    // The missing row above the first scanline is all zeroes.
+    let method = if method == 4 && up.is_empty() {
+        1
+    } else {
+        method
+    };
+    match method {
+        0 => {}
+        1 => {
+            for x in pixel..line.len() {
+                line[x] = line[x].wrapping_add(line[x - pixel]);
+            }
+        }
+        2 => {
+            for (byte, &above) in line.iter_mut().zip(up) {
+                *byte = byte.wrapping_add(above);
+            }
+        }
+        3 => {
+            for x in 0..line.len() {
+                let left = if x >= pixel { line[x - pixel] } else { 0 };
+                let above = up.get(x).copied().unwrap_or(0);
+                let avg = (u16::from(left) + u16::from(above)) / 2;
+                line[x] = line[x].wrapping_add(avg as u8);
+            }
+        }
+        4 => {
+            for x in 0..pixel {
+                line[x] = line[x].wrapping_add(up[x]);
+            }
+            for x in pixel..line.len() {
+                let delta = paeth(line[x - pixel], up[x], up[x - pixel]);
+                line[x] = line[x].wrapping_add(delta);
+            }
+        }
+        _ => return Err(invalid("invalid PNG row filter")),
+    }
+    Ok(())
 }
 
 fn paeth(left: u8, up: u8, corner: u8) -> u8 {
@@ -688,6 +731,37 @@ mod tests {
         assert_eq!(append(&pdf, &stream, &mut out, 5).unwrap().peak, 5);
         assert_eq!(out, b"q Q");
         assert!(append(&pdf, &stream, &mut Vec::new(), 4).is_err());
+    }
+
+    #[test]
+    fn png_default_width_preserves_up_and_rejects_invalid_methods() {
+        use lopdf::dictionary;
+        let pdf = lopdf::Document::new();
+        let params = dictionary! {"Predictor"=>15};
+        let mut predictor = Prediction::parse(&pdf, Some(&params)).unwrap();
+        let mut first = vec![4, 7, 0, 200, 1, 255];
+        predictor.reconstruct(&mut first, 0, false).unwrap();
+        assert_eq!(first, [7, 200, 255]);
+        let mut next = vec![42, 4, 2, 2, 8, 3, 1];
+        predictor.reconstruct(&mut next, 1, true).unwrap();
+        assert_eq!(next, [42, 1, 9, 5]);
+        assert!(unfilter(&pdf, Some(&params), &mut vec![5, 7], 0).is_err());
+    }
+
+    #[test]
+    fn png_mixed_rows_keep_the_last_pixel_row_across_empty_refills() {
+        let mut predictor = Prediction::Png {
+            row: 4,
+            pixel: 2,
+            previous: Vec::new(),
+        };
+        let mut first = vec![42, 0, 10, 20, 30, 40, 2, 255, 1, 5, 0];
+        predictor.reconstruct(&mut first, 1, false).unwrap();
+        assert_eq!(first, [42, 10, 20, 30, 40, 9, 21, 35, 40]);
+        predictor.reconstruct(&mut first, 9, false).unwrap();
+        let mut next = vec![3, 0, 0, 0, 0, 4, 1, 1, 1, 1, 1, 255, 20, 2, 5];
+        predictor.reconstruct(&mut next, 0, true).unwrap();
+        assert_eq!(next, [4, 10, 19, 25, 5, 11, 20, 26, 255, 20, 1, 25]);
     }
 
     #[test]

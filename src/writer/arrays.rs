@@ -31,6 +31,21 @@ impl<W: Write> Writer<W> {
         block: usize,
         emit: impl Fn(&mut pdf_writer::Array<'_>, T),
     ) -> Result<()> {
+        self.array_blocks(id, values, block, |array, value| {
+            emit(array, value);
+            1
+        })
+    }
+
+    /// Charge each complete entry against a block budget. A single long
+    /// string can exceed that budget and must remain an indivisible value.
+    pub(crate) fn array_blocks<T>(
+        &mut self,
+        id: Ref,
+        values: impl Iterator<Item = T>,
+        block: usize,
+        emit: impl Fn(&mut pdf_writer::Array<'_>, T) -> usize,
+    ) -> Result<()> {
         assert!(block > 0);
         self.drain()?;
         self.failed = true;
@@ -47,8 +62,13 @@ impl<W: Write> Writer<W> {
         loop {
             let mut chunk = Chunk::with_capacity(32 * 1024);
             let mut array = chunk.indirect(id).array();
-            for value in values.by_ref().take(block) {
-                emit(&mut array, value);
+            let mut remaining = block;
+            for value in values.by_ref() {
+                let cost = emit(&mut array, value);
+                if cost >= remaining {
+                    break;
+                }
+                remaining -= cost;
             }
             let first = total == 0;
             total += array.len() as usize;

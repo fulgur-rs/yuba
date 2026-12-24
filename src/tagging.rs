@@ -418,7 +418,11 @@ impl Element {
                         }
                     })?;
                 }
-                Children::Elements(ids) => w.references(array, ids.iter().copied())?,
+                Children::Elements(ids) => {
+                    w.array_parts(array, ids.iter(), block, |kids, id| {
+                        kids.item(id);
+                    })?
+                }
                 _ => w.array_parts(
                     array,
                     self.children.expanded(self.trailing_annotations),

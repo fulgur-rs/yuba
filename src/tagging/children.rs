@@ -22,6 +22,68 @@ impl Child {
     }
 }
 
+// Object numbers are positive. Two literal IDs followed by a negative
+// word describe an increasing arithmetic progression. The magnitude is
+// the number of additional IDs beyond the two literals. A run costs at
+// most as much as its literals, including for irregular reading orders.
+#[derive(Default)]
+pub(super) struct ElementIds(Vec<i32>);
+
+impl ElementIds {
+    fn push(&mut self, id: Ref) {
+        let id = id.get();
+        match self.0.as_mut_slice() {
+            [.., first, second, extra] if *extra < 0 => {
+                // The next ID may be outside the i32 range, but a matching
+                // positive ID always fits, as does the new run length.
+                let step = i64::from(*second - *first);
+                if i64::from(*second) + step * (1 - i64::from(*extra)) == i64::from(id) {
+                    *extra -= 1;
+                    return;
+                }
+            }
+            [.., first, second]
+                if *first > 0 && *second > *first && id - *second == *second - *first =>
+            {
+                self.0.push(-1);
+                return;
+            }
+            _ => {}
+        }
+        self.0.push(id);
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<i32>()
+    }
+
+    fn len(&self) -> usize {
+        self.0
+            .iter()
+            .map(|&n| if n < 0 { -n as usize } else { 1 })
+            .sum()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Ref> + '_ {
+        let mut words = self.0.as_slice();
+        std::iter::from_fn(move || {
+            let (&first, rest) = words.split_first()?;
+            let (step, count) = match rest {
+                &[second, extra, ref tail @ ..] if extra < 0 => {
+                    words = tail;
+                    (second - first, 2 - extra)
+                }
+                _ => {
+                    words = rest;
+                    (0, 1)
+                }
+            };
+            Some((0..count).map(move |i| Ref::new(first + i * step)))
+        })
+        .flatten()
+    }
+}
+
 // Most paragraphs have one MCID. Long-lived parents usually hold only
 // indirect structure references, even after the children have closed.
 #[derive(Default)]
@@ -29,7 +91,7 @@ pub(super) enum Children {
     #[default]
     Empty,
     One(Child),
-    Elements(Vec<Ref>),
+    Elements(ElementIds),
     Mixed(Vec<Child>),
     Split(Box<Split>),
 }
@@ -37,7 +99,7 @@ pub(super) enum Children {
 // A late marked sequence or annotation need not copy or widen the entire
 // list of preceding element references. Only this transition needs two lists.
 pub(super) struct Split {
-    elements: Vec<Ref>,
+    elements: ElementIds,
     rest: Vec<Child>,
 }
 
@@ -80,11 +142,11 @@ impl Children {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Empty | Self::One(_) => 0,
-            Self::Elements(ids) => ids.capacity() * size_of::<Ref>(),
+            Self::Elements(ids) => ids.bytes(),
             Self::Mixed(children) => children.capacity() * size_of::<Child>(),
             Self::Split(list) => {
                 size_of::<Split>()
-                    + list.elements.capacity() * size_of::<Ref>()
+                    + list.elements.bytes()
                     + list.rest.capacity() * size_of::<Child>()
             }
         }
@@ -117,7 +179,9 @@ impl Children {
             Self::Empty => *self = Self::One(child),
             Self::One(first) => {
                 *self = match (*first, child) {
-                    (Child::Element(a), Child::Element(b)) => Self::Elements(vec![a, b]),
+                    (Child::Element(a), Child::Element(b)) => {
+                        Self::Elements(ElementIds(vec![a.get(), b.get()]))
+                    }
                     (a, b) => Self::Mixed(vec![a, b]),
                 };
             }
@@ -139,19 +203,19 @@ impl Children {
     // Reserved annotations were inserted first but follow logical content.
     // Only Mixed can have both reserved annotations and subsequent children.
     fn ordered(&self, trailing: usize) -> impl Iterator<Item = Child> + '_ {
-        let (elements, rest, annotations): (&[Ref], &[Child], &[Child]) = match self {
-            Self::Empty => (&[], &[], &[]),
-            Self::One(child) => (&[], std::slice::from_ref(child), &[]),
-            Self::Elements(ids) => (ids, &[], &[]),
-            Self::Split(list) => (&list.elements, &list.rest, &[]),
+        let (elements, rest, annotations): (Option<&ElementIds>, &[Child], &[Child]) = match self {
+            Self::Empty => (None, &[], &[]),
+            Self::One(child) => (None, std::slice::from_ref(child), &[]),
+            Self::Elements(ids) => (Some(ids), &[], &[]),
+            Self::Split(list) => (Some(&list.elements), &list.rest, &[]),
             Self::Mixed(children) => {
                 let (annotations, rest) = children.split_at(trailing);
-                (&[], rest, annotations)
+                (None, rest, annotations)
             }
         };
         elements
-            .iter()
-            .copied()
+            .into_iter()
+            .flat_map(ElementIds::iter)
             .map(Child::Element)
             .chain(rest.iter().chain(annotations).copied())
     }
@@ -224,5 +288,43 @@ impl Child {
                 kids.push().start::<ObjectRef>().page(page).object(object);
             }
         }
+    }
+}
+
+#[test]
+fn element_runs_round_trip_irregular_and_reserved_references() {
+    let max = i32::MAX;
+    let mut ids = ElementIds::default();
+    let mut expected = Vec::new();
+    for value in [
+        3,
+        5,
+        7,
+        9,
+        1,
+        4,
+        8,
+        12,
+        16,
+        15,
+        14,
+        13,
+        5,
+        2,
+        1,
+        max - 2,
+        max - 1,
+        max,
+        1,
+        max - 1,
+        4,
+        5,
+        6,
+    ] {
+        let id = Ref::new(value);
+        ids.push(id);
+        expected.push(id);
+        assert_eq!(ids.len(), expected.len());
+        assert!(ids.iter().eq(expected.iter().copied()));
     }
 }

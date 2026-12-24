@@ -622,3 +622,96 @@ fn inline_solid_svg_groups_keep_transforms_local() -> Result<(), Box<dyn std::er
         2,
     )
 }
+
+fn transformed_strokes(limit: usize) -> std::io::Result<Vec<u8>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+        <g transform="translate(10 0)" stroke-width="6">
+          <path d="M0 10H40" stroke="red" stroke-dasharray="10 10" fill="none"/>
+          <path d="M0 22H40V36H0Z" stroke="blue" fill="lime"/>
+        </g>
+        <g transform="translate(60 0)" stroke-width="6" opacity=".5">
+          <path d="M0 10H40" stroke="red" fill="none"/>
+          <path d="M20 0V20" stroke="blue" fill="none"/>
+        </g>
+        <path d="M65 30H115" stroke="black" stroke-width="4" fill="none"/>
+        </svg>"#,
+        &usvg::Options::default(),
+    )
+    .unwrap();
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(120., 40.)?;
+    page.draw_svg(
+        &tree,
+        PageBox::new(0., 0., 120., 40.),
+        &Options {
+            max_nodes: Some(limit),
+            ..Default::default()
+        },
+    )?;
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn small_opaque_strokes_only_need_the_parent_form() -> std::io::Result<()> {
+    assert!(transformed_strokes(6).is_err());
+    let pdf = transformed_strokes(7)?;
+    // The root and the opacity layer remain separate forms.
+    assert_eq!(
+        String::from_utf8_lossy(&pdf)
+            .matches("/Subtype /Form")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn inline_strokes_preserve_dashes_fill_and_group_opacity() -> Result<(), Box<dyn std::error::Error>>
+{
+    common::check_pixels(
+        transformed_strokes(7)?,
+        120,
+        40,
+        &[
+            (15, 10, [255, 0, 0]),
+            (25, 10, [255; 3]),
+            (35, 10, [255, 0, 0]),
+            (25, 22, [0, 0, 255]),
+            (25, 29, [0, 255, 0]),
+            (65, 10, [255, 127, 127]),
+            (80, 10, [127, 127, 255]),
+            (66, 30, [0; 3]),
+            (111, 30, [0; 3]),
+        ],
+        2,
+    )
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn inline_strokes_stop_at_the_form_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+        <g transform="translate(1 0)">
+          <path d="M1 2H9" stroke="red" fill="none" stroke-width="2" stroke-dasharray="2 2"/>
+          <path d="M2 5H8V8H2Z" fill="lime" stroke="blue" stroke-width="2"/>
+        </g>
+        <rect x="15" y="1" width="4" height="8"/>
+        </svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(20., 10.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 20., 10.), &Options::default())?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        20,
+        10,
+        &[(9, 6, [0, 0, 255]), (10, 6, [255; 3])],
+        2,
+    )
+}

@@ -30,6 +30,8 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
 
 `Page::finish` writes the page content to the output. Call `Document::flush` to flush the underlying writer and `Document::finish` to complete the PDF. Discard the output if a write fails. Yuba does not produce linearized PDFs for viewing before the download finishes.
 
+Yuba builds each font subset and ToUnicode map in memory. Large uncompressed streams are written in chunks from those buffers, avoiding a second full copy for the PDF object. This also applies to ASCII output.
+
 Call `doc.compress_fonts(true)` to compress embedded outline font subsets and ToUnicode maps as they are written. This setting defaults to off and takes effect when the font is finalized. Use `doc.compress_content(true)` separately for page content.
 
 ## Large pages and resource usage

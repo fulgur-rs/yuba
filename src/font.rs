@@ -1457,11 +1457,9 @@ fn write_font_stream(
             |out| crate::stream_data::copy(&mut bytes, out, ascii, true),
         );
     }
-    let encoded = w.stream_data(bytes)?;
-    w.object(id, |c| {
-        let mut stream = c.stream(id, encoded.bytes());
-        encoded.filters(&mut stream, None);
-        dict(&mut stream);
+    w.write_payload(id, bytes, false, |stream, ascii| {
+        crate::stream_data::filters(stream, ascii, None);
+        dict(stream);
     })
 }
 

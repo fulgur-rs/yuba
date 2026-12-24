@@ -307,20 +307,10 @@ impl<W: Write> Document<W> {
             }
         }
         let space = self.image_space(channels, options, hash.as_mut())?;
-        // Keep only the last encoded identity to avoid re-decoding consecutive duplicates.
-        let encoded = hash.as_mut().map(|h| {
+        if let Some(h) = &mut hash {
             h.update(&[format as u8, options.interpolate as u8, depth as u8])
                 .update(&width.to_le_bytes())
                 .update(&height.to_le_bytes());
-            h.clone()
-                .update(&budget.to_le_bytes())
-                .update(data)
-                .finalize()
-        });
-        if let Some((known, id)) = self.images.last_png
-            && Some(known) == encoded
-        {
-            return Ok(Some((id, width, height)));
         }
         // A tolerant image decoder may accept a missing checksum or excess
         // scanlines. Only forward a complete stream of exactly the expected size.
@@ -477,7 +467,6 @@ impl<W: Write> Document<W> {
             };
             self.images.record(key, id)
         };
-        self.images.last_png = encoded.map(|digest| (digest, image));
         Ok(Some((image, width, height)))
     }
 }

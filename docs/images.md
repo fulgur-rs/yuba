@@ -44,7 +44,9 @@ For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately dur
 
 For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to skip hashing and storing image identities. To deduplicate in batches, pass a positive entry count. After the batch fills, the next distinct image starts a new batch. Use `None` for document-wide deduplication. Call `doc.clear_image_cache()` to release the index between sections. Existing handles remain valid in every mode. Keep handles for recurring images such as logos. Re-registering an evicted image writes another copy.
 
-`doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
+With deduplication enabled, Yuba remembers the most recent PNG, GIF, WebP or decoded JPEG registration. Repeating the same bytes, effective image options and decoder limits can skip decoding. Only the digest, registration settings, dimensions, length and handle are kept. The original bytes and decoded pixels can be released immediately. Direct JPEGs reuse their compressed-data index. Reusing an `ImageId` also avoids the cost of hashing.
+
+`doc.stats().image_decode_cache_hits` counts registrations that skipped decoding through this shortcut. `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
 ## Transparency in PDF/A-1
 

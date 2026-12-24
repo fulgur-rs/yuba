@@ -26,6 +26,7 @@ impl Data<'_> {
             remaining: limit,
             scratch: Vec::new(),
             cached: None,
+            pending: None,
             raw: Some(&[]),
             pos: 0,
             newline: false,
@@ -84,7 +85,7 @@ impl FormData<'_> {
 }
 
 /// Combines page content streams, borrowing unfiltered input and reusing
-/// the same allocation for decoded segments. File input is fetched on demand.
+/// one scratch buffer across decoded chunks. File input is fetched on demand.
 pub(super) struct Segments<'a> {
     input: &'a Loaded<'a>,
     #[cfg(feature = "flpdf")]
@@ -94,6 +95,7 @@ pub(super) struct Segments<'a> {
     remaining: usize,
     scratch: Vec<u8>,
     cached: Option<(&'a Stream, usize)>,
+    pending: Option<(Cow<'a, [u8]>, Box<decode::Decoder>)>,
     raw: Option<&'a [u8]>,
     pos: usize,
     newline: bool,
@@ -120,6 +122,17 @@ impl Segments<'_> {
     }
 
     fn advance(&mut self) -> Result<bool> {
+        if let Some((input, decoder)) = &mut self.pending {
+            // Continue the same segment without inserting a separator.
+            self.pos = 0;
+            self.newline = false;
+            self.scratch.clear();
+            if decoder.fill(input, &mut self.scratch, self.remaining, true)? {
+                self.pending = None;
+            }
+            self.remaining -= self.scratch.len();
+            return Ok(true);
+        }
         let Some(&(id, stream)) = self.streams.next() else {
             return Ok(false);
         };
@@ -141,9 +154,18 @@ impl Segments<'_> {
             let source = self.payload(id, stream)?;
             if source.dict.has(b"Filter") {
                 self.scratch.clear();
-                let peak =
+                let decoded =
                     decode::append(&self.input.page, &source, &mut self.scratch, self.remaining)?;
-                self.cached = Some((stream, peak));
+                if let Some(decoder) = decoded.more {
+                    self.cached = None;
+                    let bytes = match source {
+                        Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
+                        Cow::Owned(raw) => Cow::Owned(raw.content),
+                    };
+                    self.pending = Some((bytes, decoder));
+                } else {
+                    self.cached = Some((stream, decoded.peak));
+                }
             } else {
                 match source {
                     Cow::Borrowed(raw) => self.raw = Some(&raw.content),
@@ -213,5 +235,53 @@ fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
         assert!(reader.scratch.len() <= 4096 * 5);
     }
     assert_eq!(len, 64 * 4096 * 5 + 63);
+    Ok(())
+}
+
+#[test]
+fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
+    use lopdf::dictionary;
+    use weezl::{BitOrder, encode::Encoder};
+    let plain = b"q Q\n".repeat(65536);
+    let mut flate = Stream::new(dictionary! {}, plain.clone());
+    flate.compress().unwrap();
+    let lzw = Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+        .encode(&plain)
+        .unwrap();
+    for stream in [
+        flate,
+        Stream::new(dictionary! {"Filter" => "LZWDecode"}, lzw),
+    ] {
+        let mut pdf = lopdf::Document::with_version("1.7");
+        let id = pdf.add_object(stream);
+        let other = pdf.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let page = pdf.add_object(dictionary! {
+            "Type"=>"Page", "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+            "Contents"=>vec![Object::Reference(id),Object::Reference(other),Object::Reference(id)]
+        });
+        let data = Data::get(&pdf, page)?;
+        let mut input = Input::Parsed(&pdf);
+        let loaded = input.load(page, true)?;
+        let expected = [plain.as_slice(), b"q Q", &plain].join(&b'\n');
+        let mut limits = Limits {
+            max_decoded_bytes: Some(expected.len() - 1),
+            ..Default::default()
+        };
+        assert!(data.form_data(&loaded, limits, true).is_err());
+        limits.max_decoded_bytes = Some(expected.len());
+        let FormData::Segmented(mut reader) = data.form_data(&loaded, limits, true)? else {
+            panic!("unexpected buffered form");
+        };
+        assert!(
+            reader.scratch.capacity() <= crate::writer::BATCH_BYTES,
+            "scratch: {}",
+            reader.scratch.capacity()
+        );
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output)?;
+        assert!(output == expected);
+        assert!(reader.scratch.capacity() <= crate::writer::BATCH_BYTES);
+        assert_eq!(reader.remaining, 0);
+    }
     Ok(())
 }

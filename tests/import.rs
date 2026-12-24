@@ -966,7 +966,7 @@ fn lzw_end_marker_and_budget_are_required_for_both_width_switches() -> Test {
         } else {
             Encoder::new(BitOrder::Msb, 8)
         };
-        let plain = b"1 0 0 rg 10 20 40 40 re f ".repeat(2000);
+        let plain = b"1 0 0 rg 10 20 40 40 re f ".repeat(6000);
         let data = encoder.encode(&plain)?;
         *input.get_object_mut(first)?.as_stream_mut()? = Stream::new(
             dictionary! {"Filter"=>"LZWDecode","DecodeParms"=>dictionary!{"EarlyChange"=>early}},
@@ -1117,7 +1117,8 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
         Vec::new(),
         b"% comment without an end of line".to_vec(),
         b"0 0 0 rg 10 20".to_vec(),
-        b"40 40 re f %\x80\xff\n".repeat(5000),
+        // Only the final chunk requires ASCII encoding.
+        [b"40 40 re f %\n".repeat(6000), b"%\x80\xff\n".to_vec()].concat(),
         Vec::new(),
         b"%abc\n".repeat(14000),
         b"q Q".to_vec(),
@@ -1201,6 +1202,42 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
             limits.max_decoded_bytes = Some(expected.len() - 1);
         }
         let mut src = doc.pdf_source(&input, limits)?;
+        let before = doc.stats();
+        assert!(doc.import_page(&mut src, 0).is_err());
+        assert_eq!(doc.stats(), before);
+        doc.start_page(1., 1.)?.finish()?;
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn split_form_rejects_truncated_flate_after_full_chunks_before_output() -> Test {
+    let mut input = source();
+    let page = input.page_iter().next().unwrap();
+    let mut stream = Stream::new(dictionary! {}, b"q Q\n".repeat(65536));
+    stream.compress()?;
+    stream.content.pop();
+    let tail = input.add_object(stream);
+    let first = input.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+    input.get_dictionary_mut(page)?.set(
+        "Contents",
+        vec![Object::Reference(first), Object::Reference(tail)],
+    );
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = match file {
+            #[cfg(feature = "flpdf")]
+            true => {
+                let mut bytes = Vec::new();
+                input.clone().save_to(&mut bytes)?;
+                doc.open_pdf_source(Cursor::new(bytes), Limits::default())?
+            }
+            _ => doc.pdf_source(&input, Limits::default())?,
+        };
         let before = doc.stats();
         assert!(doc.import_page(&mut src, 0).is_err());
         assert_eq!(doc.stats(), before);

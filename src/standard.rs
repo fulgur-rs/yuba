@@ -200,12 +200,12 @@ impl<W: Write> Page<'_, W> {
             // Viewer-supplied fonts have no embedded outlines. Reserve a
             // conservative em envelope for the run, including overhang.
             fit.begin_text();
-            fit.glyph(pdf_writer::Rect::new(
-                x - size,
-                y - size,
-                x + size * (1. + 1.5 * count as f32),
-                y + 1.5 * size,
-            ))?;
+            let right = size * (1. + 1.5 * count as f32);
+            fit.glyph(
+                pdf_writer::Rect::new(x - size, y - size, x + right, y + 1.5 * size),
+                -size,
+                right,
+            )?;
         }
         self.content()
             .begin_text()

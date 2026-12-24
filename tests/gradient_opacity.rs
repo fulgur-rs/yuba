@@ -115,3 +115,32 @@ fn vector_alpha_tracks_geometry() -> Result<(), Box<dyn std::error::Error>> {
         9,
     )
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript with sgray.icc"]
+fn gray_defaults_do_not_change_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let gray = doc.register_icc_profile(&std::fs::read(
+        "/usr/share/ghostscript/iccprofiles/sgray.icc",
+    )?)?;
+    doc.set_default_profile(gray)?;
+    let mut page = doc.start_page(120., 40.)?;
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 120., 40.)
+        .fill_nonzero();
+    let group = page.create_gradient_group(AXIS, &FADE, GradientSpread::Pad, row(0.))?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        40,
+        &[
+            (30, 20, [64, 0, 191]),
+            (60, 20, [128, 0, 127]),
+            (90, 20, [191, 0, 64]),
+        ],
+        5,
+    )
+}

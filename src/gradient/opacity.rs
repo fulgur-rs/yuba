@@ -42,7 +42,7 @@ impl<W: Write> Page<'_, W> {
             (alpha != 255).then(|| Transparency::opacity(f32::from(alpha) / 255.))
         } else {
             for (entry, stop) in ramp.iter_mut().zip(stops) {
-                entry.1 = Color::Gray(stop.2);
+                entry.1 = self.doc.colors.mask_sample(stop.2);
             }
             let opacity = self.register_gradient_with_spread(shape, &ramp, spread, bounds)?;
             let mask = shading_group(self.doc, opacity, GroupOptions::default())?;

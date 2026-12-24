@@ -207,7 +207,9 @@ fn apply(
         let mut stops = Vec::with_capacity(base.stops().len() + 2);
         for s in base.stops() {
             let c = if alpha {
-                Color::Gray((255. * s.opacity().get()).round() as u8)
+                page.doc
+                    .colors
+                    .mask_sample((255. * s.opacity().get()).round() as u8)
             } else {
                 color(s.color())
             };

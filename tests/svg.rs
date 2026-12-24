@@ -790,3 +790,35 @@ fn inline_strokes_stop_at_the_form_boundary() -> Result<(), Box<dyn std::error::
         2,
     )
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript with sgray.icc"]
+fn svg_stop_opacity_is_independent_of_gray_profile() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+        <defs><linearGradient id="g"><stop stop-color="red" stop-opacity="0"/>
+        <stop offset="1" stop-color="red"/></linearGradient></defs>
+        <rect width="120" height="40" fill="blue"/>
+        <rect width="120" height="40" fill="url(#g)"/></svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let gray = doc.register_icc_profile(&std::fs::read(
+        "/usr/share/ghostscript/iccprofiles/sgray.icc",
+    )?)?;
+    doc.set_default_profile(gray)?;
+    let mut page = doc.start_page(120., 40.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 120., 40.), &Options::default())?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        40,
+        &[
+            (30, 20, [64, 0, 191]),
+            (60, 20, [128, 0, 127]),
+            (90, 20, [191, 0, 64]),
+        ],
+        5,
+    )
+}

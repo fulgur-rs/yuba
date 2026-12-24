@@ -90,8 +90,9 @@ When pages share indirect resource or transparency group dictionaries, the impor
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
 It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+When the last filter is ASCIIHex, ASCII85 or RunLength, Yuba decodes up to 64 KiB at a time and resumes at a packet boundary.
 When the last filter is Flate or LZW, Yuba decodes in blocks of up to 64 KiB, aligned to complete predictor rows. A wider row is processed on its own. PNG prediction retains one previous row across blocks. Large segments are decoded once for validation and again for output. Small decoded segments can be reused for repeated references.
-This bound covers the decoded chunks. Compressed input and decoder state also use memory. Earlier stages in a filter chain still use intermediate storage. Other final filters can require a full decoded segment.
+This bound covers the decoded chunks. Compressed input and decoder state also use memory. Earlier stages in a filter chain still use intermediate storage. Brotli still requires a full decoded segment.
 `import::Limits` bounds decompressed bytes during merging and the number of indirect dependencies imported.
 These limits exclude input parsing. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85, Brotli or RunLength data return errors. Single streams copied without decoding do not undergo these checks.

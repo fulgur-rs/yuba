@@ -13,6 +13,7 @@ pub(crate) struct Mappings {
 impl Mappings {
     const BLOCK: usize = 64;
 
+    #[inline]
     pub(super) fn entry(&mut self, cid: u16) -> &mut Option<Mapping> {
         let index = usize::from(cid) / Self::BLOCK;
         let i = match index.checked_sub(self.first) {
@@ -100,6 +101,7 @@ impl Mapping {
     // Inferred values are only used under ActualText, so replacing them
     // cannot change the logical text of pages already emitted. Keep the
     // first explicit mapping stable and mark later alternatives instead.
+    #[inline]
     pub fn set_explicit(&mut self, text: &str, source: Option<SourceId>, vertical: bool) -> bool {
         if self.value.is_empty() || self.inferred {
             self.value = text.into();

@@ -136,9 +136,12 @@ enum Encoding {
 }
 
 impl Encoding {
+    #[inline]
     fn remap(&mut self, gid: u16) -> u16 {
         match self {
-            Self::Outline(map) => map.remap(gid),
+            // Most glyphs already have a code. Only enter the insertion
+            // path on the first use of a glyph in this subset.
+            Self::Outline(map) => map.get(gid).unwrap_or_else(|| map.remap(gid)),
             Self::Bitmap { codes, .. } => {
                 // Validated glyph IDs are strictly below the u16 glyph
                 // count. Use a dense zero-based index even for .notdef.
@@ -202,6 +205,7 @@ impl Advances {
         })
     }
 
+    #[inline]
     fn width(&mut self, data: &[u8], gid: u16, cid: u16) -> Option<f32> {
         use skrifa::{MetadataProvider, instance::Size};
         let width = match &mut self.source {
@@ -1073,6 +1077,10 @@ impl<W: Write> Page<'_, W> {
         let count = font.count;
         let mut in_cluster = false;
         let mut cluster = Cluster::default();
+        // Only reuse the CID. Repeated glyphs can carry different Unicode
+        // text. The glyph count is outside the range checked by before_glyph.
+        let mut last_gid = count;
+        let mut cid = 0;
         let mut pending = GlyphString::new(size, vertical);
         // Keep the scratch local while drawing. On failure, discard it
         // together with any unflushed positioning adjustments.
@@ -1098,7 +1106,10 @@ impl<W: Write> Page<'_, W> {
                 pending.flush(&mut self.drawing.content);
             }
             self.before_glyph(&g, count)?;
-            let cid = self.doc.fonts[id.slot].encoding.remap(g.id);
+            if g.id != last_gid {
+                cid = self.doc.fonts[id.slot].encoding.remap(g.id);
+                last_gid = g.id;
+            }
             let mut code = cid.to_be_bytes();
             let mut bank_ref = if bitmap {
                 let (bank, byte) = self

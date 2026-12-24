@@ -136,7 +136,9 @@ fn large_run_keeps_one_text_object_across_streams() {
         id,
         x: 10. + (i % 50) as f32 * 10.,
         y: 590. - (i / 50) as f32 * 12.,
-        text: "文",
+        // The same glyph can have a different extraction string on the
+        // first placement after a content stream boundary.
+        text: if i == 1024 { "文\u{e0100}" } else { "文" },
     };
     doc.compress_content(true);
     let mut page = doc.start_page(520., 610.).unwrap();
@@ -165,7 +167,7 @@ fn large_run_keeps_one_text_object_across_streams() {
             .unwrap()
             .split_whitespace()
             .collect::<String>(),
-        "文".repeat(2049)
+        "文".repeat(1025) + "\u{e0100}" + &"文".repeat(1024)
     );
     let mut doc = Document::new(std::io::sink()).unwrap();
     let font = doc.register_font(data, 0, &[]).unwrap();

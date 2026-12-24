@@ -12,6 +12,10 @@ Use `begin_artifact_with(Artifact { ... })` for a bounding box, a subtype or pag
 
 `Tag` supports language, alternate descriptions, replacement text, list numbering, table header scope and cell spans. `page.tagged_annotation` associates annotations such as links with structure elements. Custom roles receive the prefix `Yuba.` and map to the specified standard role through RoleMap.
 
+Use `Tag::pdf2(Role2::Title)` for a document title and `Tag::pdf2(Role2::Strong)` or `Tag::pdf2(Role2::Em)` for emphasis. For a numbered heading, pass a nonzero level to `Role2::Heading`. All PDF 2.0 tags created this way share one standard namespace dictionary, even if you close a tag before writing the next page.
+
+In PDF 1.x, the same calls preserve the role names and add compatibility mappings where needed. Title and headings above H6 map to P. Strong and Em map to Span. Readers that use these mappings may lose the extra heading depth or emphasis. The generated `Tag::role` is also used for local validation. Leave it unchanged and keep `custom` unset. For page decorations that have no structure entry, use `begin_artifact`.
+
 Use `Document::set_tag_layout` or `Page::set_tag_layout` once per open tag to describe reflow, text orientation, decoration, ruby annotations or table geometry. For example, a paragraph with vertical Japanese text can carry the following reading direction.
 
 ```rust

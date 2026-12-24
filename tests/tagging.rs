@@ -54,6 +54,134 @@ fn sample() -> Vec<u8> {
 }
 
 #[test]
+fn standard_roles_follow_document_version() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::Role2;
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::with_header(Vec::new(), version, false)?;
+        let root = doc.tag(None, Tag::pdf2(Role2::Document))?;
+        let mut page = doc.start_page(100., 100.)?;
+        for role in [
+            Role2::Title,
+            Role2::Heading(1.try_into()?),
+            Role2::Heading(7.try_into()?),
+            Role2::Heading(u16::MAX.try_into()?),
+            Role2::Strong,
+            Role2::Em,
+            Role2::Strong,
+        ] {
+            let child = page.tag(&root, Tag::pdf2(role))?;
+            page.begin_tag(&child)?;
+            page.content().rect(5., 5., 10., 10.).fill_nonzero();
+            page.end_mark()?;
+            page.close_tag(&child)?;
+        }
+        page.finish()?;
+        let mut custom = Tag::new(Role::Span);
+        custom.custom = Some("Strong".into());
+        doc.tag(Some(&root), custom)?;
+        let bytes = doc.finish()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/H65535 <<"));
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let tree = pdf.root_handle()?.try_get_key(b"/StructTreeRoot")?;
+        let map = tree.try_get_key(b"/RoleMap")?;
+        assert_eq!(map.try_get_key(b"/Yuba.Strong")?.try_get_name()?, b"/Span");
+        let namespaces = tree.try_get_key(b"/Namespaces")?;
+        let ns = if version == (2, 0) {
+            let list = namespaces.try_get_array_as_vector()?;
+            assert_eq!(list.len(), 1);
+            assert_eq!(
+                list[0].try_get_key(b"/NS")?.try_get_utf8_value()?,
+                b"https://www.iso.org/pdf2/ssn"
+            );
+            Some(list[0].clone())
+        } else {
+            assert!(namespaces.is_null());
+            None
+        };
+        let document = tree.try_get_key(b"/K")?;
+        let children = document.try_get_key(b"/K")?.try_get_array_as_vector()?;
+        assert_eq!(children.len(), 8);
+        for (node, name) in children.iter().zip([
+            "/Title",
+            "/H1",
+            "/H7",
+            "/H65535",
+            "/Strong",
+            "/Em",
+            "/Strong",
+            "/Yuba.Strong",
+        ]) {
+            assert_eq!(node.try_get_key(b"/S")?.try_get_name()?, name.as_bytes());
+            let reference = node.try_get_key(b"/NS")?;
+            if let Some(ns) = &ns
+                && name != "/Yuba.Strong"
+            {
+                assert!(reference.is_same_object_as(ns));
+            } else {
+                assert!(reference.is_null());
+            }
+        }
+        for (name, fallback) in [
+            ("/Title", "/P"),
+            ("/H7", "/P"),
+            ("/H65535", "/P"),
+            ("/Strong", "/Span"),
+            ("/Em", "/Span"),
+        ] {
+            let value = map.try_get_key(name.as_bytes())?;
+            if ns.is_some() {
+                assert!(value.is_null());
+            } else {
+                assert_eq!(value.try_get_name()?, fallback.as_bytes());
+            }
+        }
+        assert!(map.try_get_key(b"/H1")?.is_null());
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
+fn standard_roles_reject_conflicting_properties() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let mut tag = Tag::pdf2(yuba::Role2::Em);
+    tag.custom = Some("Other".into());
+    assert!(doc.tag(Some(&root), tag).is_err());
+    let mut tag = Tag::pdf2(yuba::Role2::Title);
+    tag.role = Role::TH;
+    assert!(doc.tag(Some(&root), tag).is_err());
+    doc.start_page(100., 100.)?.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn structure_artifact_does_not_use_reserved_marked_content_name() -> std::io::Result<()> {
+    let mut doc = Document::with_header(Vec::new(), (2, 0), false)?;
+    let root = doc.tag(None, Tag::pdf2(yuba::Role2::Document))?;
+    let decoration = doc.tag(Some(&root), Tag::pdf2(yuba::Role2::Artifact))?;
+    let mut page = doc.start_page(120., 120.)?;
+    page.begin_tag(&decoration)?;
+    page.content().rect(1., 1., 50., 50.).stroke();
+    page.end_mark()?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert!(pdf.contains("/S /Artifact"));
+    assert!(!pdf.contains("/Artifact <<"));
+    assert!(pdf.contains("/Span <<"));
+    Ok(())
+}
+
+#[test]
 fn structure_and_reverse_links() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = sample();
     let s = String::from_utf8_lossy(&bytes);

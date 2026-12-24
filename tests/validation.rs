@@ -122,6 +122,57 @@ mod external {
         Ok(())
     }
     #[test]
+    #[ignore = "requires veraPDF and a Japanese font"]
+    fn standard_roles_with_japanese_text() -> Result<(), Box<dyn std::error::Error>> {
+        use yuba::Role2;
+        let font = Arc::new(std::fs::read(
+            std::env::var_os("YUBA_TEST_FONT")
+                .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+        )?);
+        for targets in [
+            Targets::UA1,
+            Targets {
+                archive: Some(PdfA::A4),
+                ua1: false,
+            },
+        ] {
+            let mut doc = Document::new_checked(Vec::new(), targets, vera()?)?;
+            let id = doc.register_font(font.clone(), 0, &[])?;
+            let root = doc.tag(None, Tag::pdf2(Role2::Document))?;
+            let mut page = doc.start_page(420., 220.)?;
+            for (kind, line, y) in [
+                (Role2::Title, "観察記録", 180.),
+                (Role2::Heading(1.try_into()?), "渡り鳥", 140.),
+            ] {
+                let child = page.tag(&root, Tag::pdf2(kind))?;
+                page.begin_tag(&child)?;
+                page.draw_text(id, 15., [24., y], line)?;
+                page.end_mark()?;
+                page.close_tag(&child)?;
+            }
+            let paragraph = page.tag(&root, Tag::pdf2(Role2::P))?;
+            for (kind, line, x) in [(Role2::Strong, "鶴", 24.), (Role2::Em, "が飛び立つ", 39.)]
+            {
+                let child = page.tag(&paragraph, Tag::pdf2(kind))?;
+                page.begin_tag(&child)?;
+                page.draw_text(id, 15., [x, 100.], line)?;
+                page.end_mark()?;
+                page.close_tag(&child)?;
+            }
+            page.finish()?;
+            let meta = Metadata {
+                title: Some("観察記録"),
+                language: Some("ja"),
+                created: Some("2026-02-01".parse()?),
+                ..Default::default()
+            };
+            let (_, errors) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
+            assert!(errors.is_empty(), "{targets:?}: {errors:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires veraPDF, qpdf, pdftotext and a Japanese font"]
     fn japanese_profiles() -> Result<(), Box<dyn std::error::Error>> {
         use PdfA::*;

@@ -30,8 +30,8 @@ pub use labels::{NumberingStyle, PageLabel};
 pub use tagging::Span;
 pub use tagging::{
     AnnotationParent, AnnotationSlot, AnnotationTag, ArtifactSubtype, ArtifactType, ContentId,
-    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, StructureId,
-    TableHeaderScope, TableHeaders, Tag, TagId, TagLayoutId,
+    DeferredAnnotations, FieldRole, FieldState, ListNumbering, PrintField, Role, Role2,
+    StructureId, TableHeaderScope, TableHeaders, Tag, TagId, TagLayoutId,
 };
 pub use tagging::{Artifact, ArtifactAttachment};
 mod forms;

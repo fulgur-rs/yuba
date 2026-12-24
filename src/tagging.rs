@@ -10,7 +10,7 @@ use crate::{
 };
 pub use pdf_writer::types::{
     ArtifactAttachment, ArtifactSubtype, ArtifactType, FieldRole, FieldState, ListNumbering,
-    StructRole as Role, TableHeaderScope,
+    StructRole as Role, StructRole2 as Role2, TableHeaderScope,
 };
 use pdf_writer::{
     Name, Ref, Str, TextStr,
@@ -213,10 +213,13 @@ impl StructureId {
     }
 }
 
-/// Logical element properties. Standard roles use the PDF 1.7 vocabulary.
+/// Logical element properties. Use [Tag::pdf2] for the PDF 2.0 vocabulary.
 #[derive(Debug, Clone)]
 pub struct Tag {
+    /// Standard role used for validation and PDF 1.x compatibility.
     pub role: Role,
+    /// PDF 2.0 standard role. Set together with [Self::role] by [Self::pdf2].
+    pub role2: Option<Role2>,
     /// Local role name. Written as `Yuba.<name>` and mapped to the standard role.
     pub custom: Option<String>,
     pub language: Option<String>,
@@ -245,6 +248,7 @@ impl Tag {
     pub fn new(role: Role) -> Self {
         Self {
             role,
+            role2: None,
             custom: None,
             language: None,
             title: None,
@@ -260,6 +264,22 @@ impl Tag {
             col_span: 1,
         }
     }
+    /// Create a tag in the PDF 2.0 standard structure namespace.
+    /// In PDF 1.x the same name maps to a compatible role when needed.
+    /// For example, Strong maps to Span and headings above H6 map to P.
+    /// Keep the generated fallback role and leave [Self::custom] unset.
+    ///
+    /// ```
+    /// use yuba::{Role, Role2, Tag};
+    /// let heading = Tag::pdf2(Role2::Heading(7.try_into().unwrap()));
+    /// assert_eq!(heading.role, Role::P);
+    /// ```
+    pub fn pdf2(role: Role2) -> Self {
+        let mut tag = Self::new(role.compatibility_1_7(Default::default()).role());
+        tag.role2 = Some(role);
+        tag
+    }
+
     /// Describe a noninteractive control. Pass a [FieldRole] for the role alone
     /// or a [PrintField] for a check state or description.
     pub fn print_field(field: impl Into<PrintField>) -> Self {
@@ -269,6 +289,12 @@ impl Tag {
     }
 
     fn validate(&self, version: (u8, u8)) -> Result<()> {
+        if let Some(role) = self.role2
+            && (self.custom.is_some()
+                || self.role != role.compatibility_1_7(Default::default()).role())
+        {
+            return Err(invalid("inconsistent PDF 2.0 structure role"));
+        }
         if self.expanded.is_some() && version < (1, 5) {
             return Err(invalid("abbreviation expansion requires PDF 1.5"));
         }
@@ -319,7 +345,10 @@ impl Tag {
         }
         Ok(())
     }
-    fn name(&self) -> Name<'_> {
+    fn name<'a>(&'a self, buffer: &'a mut [u8; 6]) -> Name<'a> {
+        if let Some(role) = self.role2 {
+            return role.to_name(buffer);
+        }
         self.custom
             .as_ref()
             .map_or_else(|| self.role.to_name(), |s| Name(s.as_bytes()))
@@ -351,11 +380,22 @@ impl Element {
             && !self.children.single_object()
     }
 
-    fn write(self, w: &mut Writer<impl Write>, id: Ref, compact: bool) -> Result<()> {
+    fn write(
+        self,
+        w: &mut Writer<impl Write>,
+        id: Ref,
+        compact: bool,
+        namespace: Option<Ref>,
+    ) -> Result<()> {
         let pdf2 = w.version >= (2, 0);
         w.object(id, |c| {
             let mut node = c.struct_element(id);
-            node.parent(self.parent).custom_kind(self.tag.name());
+            node.parent(self.parent);
+            if let (Some(role), Some(ns)) = (self.tag.role2, namespace) {
+                node.kind_2(role, ns);
+            } else {
+                node.custom_kind(self.tag.name(&mut [0; 6]));
+            }
             if let Some(s) = &self.tag.language {
                 node.lang(TextStr(s));
             }
@@ -552,6 +592,7 @@ pub(crate) struct Structure {
     document: Ref,
     open: BTreeMap<Ref, Element>,
     roles: BTreeMap<String, Role>,
+    namespace: Option<Ref>,
     headers: HeaderIndex,
     identifiers: BTreeMap<StructureId, Ref>,
     pub(crate) identifier_bytes: usize,
@@ -633,12 +674,18 @@ impl Structure {
             .map(|id| (IdKey::Note(note_id(id)), id));
         let ids = crate::name_tree::write_sorted(w, headers.chain(explicit).chain(notes))?;
         for (id, element) in self.open {
-            element.write(w, id, compact)?;
+            element.write(w, id, compact, self.namespace)?;
+        }
+        if let Some(ns) = self.namespace {
+            w.object(ns, |c| c.namespace(ns).pdf_2_ns())?;
         }
         let parents = self.parents.finish(w)?;
         w.object(self.root, |c| {
             let mut tree = c.indirect(self.root).start::<StructTreeRoot>();
             tree.child(self.document);
+            if let Some(ns) = self.namespace {
+                tree.namespaces().item(ns);
+            }
             if let Some(id) = ids {
                 tree.pair(Name(b"IDTree"), id);
             }
@@ -829,6 +876,7 @@ impl<W: Write> Document<W> {
                 document,
                 open: Default::default(),
                 roles: Default::default(),
+                namespace: None,
                 headers: Default::default(),
                 identifiers: Default::default(),
                 identifier_bytes: 0,
@@ -852,6 +900,23 @@ impl<W: Write> Document<W> {
         }
         if let Some(name) = &tag.custom {
             tree.roles.insert(name.clone(), tag.role);
+        } else if let Some(role) = tag.role2 {
+            if self.writer.version >= (2, 0) {
+                if tree.namespace.is_none() {
+                    tree.namespace = Some(self.writer.reserve()?);
+                }
+            } else if role
+                .compatibility_1_7(Default::default())
+                .role_mapped_1_7()
+                .is_some()
+            {
+                let mut buffer = [0; 6];
+                let name = std::str::from_utf8(role.to_name(&mut buffer).0)
+                    .expect("standard role is ASCII");
+                if !tree.roles.contains_key(name) {
+                    tree.roles.insert(name.to_owned(), tag.role);
+                }
+            }
         }
         let site = Site {
             id,
@@ -967,7 +1032,12 @@ impl<W: Write> Document<W> {
                 });
             }
         }
-        element.write(&mut self.writer, tag.id, self.compact_tag_refs)
+        element.write(
+            &mut self.writer,
+            tag.id,
+            self.compact_tag_refs,
+            tree.namespace,
+        )
     }
 }
 
@@ -1194,10 +1264,13 @@ impl<W: Write> Page<'_, W> {
         node.children
             .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
         marks.parents.push(tag.id);
-        let name = if span.is_some() {
+        let mut buffer = [0; 6];
+        // /Artifact in a content stream is reserved for decorations outside
+        // the parent tree. A structure element named Artifact still has MCIDs.
+        let name = if span.is_some() || node.tag.role2 == Some(Role2::Artifact) {
             Name(b"Span")
         } else {
-            node.tag.name()
+            node.tag.name(&mut buffer)
         };
         properties.write(&mut self.drawing.content, name, mcid);
         marks.active = true;

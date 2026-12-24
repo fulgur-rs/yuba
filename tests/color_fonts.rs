@@ -515,6 +515,64 @@ fn cbdt_alongside_outlines() -> Test {
     )
 }
 
+fn mixed_run(vertical: bool, batch: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(cbdt_fixture(1, true)?, 0, &[])?;
+    let mut page = doc.start_page(250., 250.)?;
+    page.batch_glyphs(batch);
+    let glyphs = (0..5).map(|i| {
+        let offset = i as f32 * 50.;
+        let (id, text) = if i == 2 { (1, "山") } else { (2, "川") };
+        Glyph {
+            id,
+            text,
+            x: if vertical { 0. } else { offset },
+            y: if vertical { 200. - offset } else { 0. },
+        }
+    });
+    if vertical {
+        page.draw_vertical_clustered_glyphs(id, 50., glyphs.enumerate())?;
+    } else {
+        page.draw_glyphs_iter(id, 50., glyphs)?;
+    }
+    page.finish()?;
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn mixed_text_batches_outlines_on_both_sides_of_artwork() -> Test {
+    for vertical in [false, true] {
+        for (batch, matrices) in [(false, 5), (true, 3)] {
+            let bytes = mixed_run(vertical, batch)?;
+            let raw = String::from_utf8_lossy(&bytes);
+            assert_eq!(raw.matches(" Tm").count(), matrices);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn mixed_text_batching_preserves_pixels_and_extraction() -> Test {
+    for vertical in [false, true] {
+        let reference = std::cell::RefCell::new(std::collections::HashMap::new());
+        for batch in [false, true] {
+            let bytes = mixed_run(vertical, batch)?;
+            check_extraction(&bytes, "川川山川川")?;
+            common::check_first_page(bytes, 250, 250, 1, |renderer, raster| {
+                if batch {
+                    assert!(reference.borrow()[renderer] == raster, "{renderer}");
+                } else {
+                    reference
+                        .borrow_mut()
+                        .insert(renderer.to_owned(), raster.to_vec());
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "svg")]
 #[path = "color_fonts/svg.rs"]
 mod svg;

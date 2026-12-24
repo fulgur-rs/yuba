@@ -160,7 +160,7 @@ impl<W: Write> Page<'_, W> {
             }
             count += 1;
         }
-        self.standard_run(font, size, origin, count, |page| {
+        self.standard_run(font, size, origin, count, text.as_bytes(), |page| {
             let mut codes = text.chars().filter_map(|c| font.encode(c));
             let mut block = [0u8; SEGMENT_GLYPHS];
             loop {
@@ -193,7 +193,7 @@ impl<W: Write> Page<'_, W> {
         origin: [f32; 2],
         codes: &[u8],
     ) -> Result<()> {
-        self.standard_run(font, size, origin, codes.len(), |page| {
+        self.standard_run(font, size, origin, codes.len(), codes, |page| {
             page.standard_chunk(codes)
         })
     }
@@ -204,6 +204,7 @@ impl<W: Write> Page<'_, W> {
         size: f32,
         [x, y]: [f32; 2],
         count: usize,
+        source: &[u8],
         show: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         if !size.is_finite() || size <= 0. || !x.is_finite() || !y.is_finite() {
@@ -220,12 +221,19 @@ impl<W: Write> Page<'_, W> {
         if let Some(fit) = &mut self.drawing.fit {
             // Viewer-supplied fonts have no embedded outlines. Reserve a
             // conservative em envelope for the run, including overhang.
-            fit.begin_text();
+            // All supported encodings map only ASCII space to code 32.
+            // Spacing after the final code does not move any ink.
+            let spaces = source[..source.len() - 1]
+                .iter()
+                .filter(|&&b| b == b' ')
+                .count();
             let right = size * (1. + 1.5 * count as f32);
-            fit.glyph(
+            fit.standard_text(
                 pdf_writer::Rect::new(x - size, y - size, x + right, y + 1.5 * size),
                 -size,
                 right,
+                count - 1 - spaces,
+                spaces,
             )?;
         }
         self.content()

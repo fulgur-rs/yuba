@@ -267,6 +267,7 @@ impl<W: Write> Document<W> {
             return page.finish_deferred_form(form);
         }
         self.copy_form(source, old, Some(id))?;
+        self.form_dependencies.resolved(id);
         Ok(id)
     }
 

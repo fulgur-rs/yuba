@@ -35,6 +35,12 @@ Use `settings.fit_media_to_content()` to set the final MediaBox from the drawing
 
 Fitting uses conservative bounds for curves, clips, joins, text and groups. Viewer-supplied standard fonts use estimated dimensions. Images, registered SVGs, imported pages, links and widgets contribute their placement rectangles. For a forward form, use `page.draw_bounded_deferred_form(name, &form, bounds)?`. For deferred annotations or custom page entries, call `page.include_page_bounds(rect)?` before finishing. Inline images occupy the transformed unit square. Keep each inline image in one content chunk. Fitting supports image masks and device gray, RGB and CMYK samples with no filter or a single ASCIIHex, ASCII85, RunLength or Flate filter without decode parameters. Yuba checks the decoded byte count and discards Flate samples as it reads them. Use registered images for other encodings. Raw text objects, unsupported inline images, forms without known bounds and shading without a clip return an error during output. Use fixed boxes for custom graphics state that changes text or line metrics outside these APIs.
 
+### Forward Form XObjects
+
+Reserve a reusable drawing with `doc.reserve_form()`, place it on earlier pages with `page.draw_deferred_form("Footer", &footer)`, then supply its drawing with `finish_deferred_form(footer)`. A page can be sent to the output before the drawing is available.
+
+When one generated form references another, Yuba keeps only unresolved dependencies. `doc.stats().pending_form_nodes` counts the forms in those chains, including the reserved targets. Supplying a missing drawing releases all newly resolved links. A cycle between generated forms fails document finalization before the index is published. Discard the partial output after an error. Yuba treats imported artwork and objects supplied through `doc.object` as leaves, so validate their internal references separately.
+
 ## Gradients
 
 Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.

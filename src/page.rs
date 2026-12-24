@@ -1,8 +1,10 @@
+mod dependencies;
 mod fit;
 use crate::{
     Document,
     writer::{Writer, invalid},
 };
+pub(crate) use dependencies::FormDependencies;
 use pdf_writer::{Content, Name, Rect, Ref};
 use std::io::{Result, Write};
 const FANOUT: usize = 32;
@@ -737,7 +739,7 @@ impl<'a, W: Write> Page<'a, W> {
             }
             if !self.drawing.xobjects.is_empty() {
                 let mut objects = resources.x_objects();
-                for (name, object) in self.drawing.xobjects {
+                for (name, object) in &self.drawing.xobjects {
                     objects.pair(Name(name.as_bytes()), object.id);
                 }
             }
@@ -794,6 +796,16 @@ impl<'a, W: Write> Page<'a, W> {
                     );
                     resources(f.insert(Name(b"Resources")).start());
                 })?;
+                // Commit dependency edges only after the form was accepted.
+                doc.form_dependencies.define(
+                    id,
+                    self.drawing
+                        .xobjects
+                        .values()
+                        .filter(|o| !o.image)
+                        .map(|o| o.id),
+                    |child| w.is_reserved(child),
+                );
                 if tagged {
                     w.mark_tagged_form(id);
                 }

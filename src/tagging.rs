@@ -367,7 +367,7 @@ fn outside_crop(area: pdf_writer::Rect, crop: pdf_writer::Rect) -> bool {
 }
 
 mod children;
-use children::{Child, Children};
+use children::{Child, Children, ElementIds};
 
 struct Element {
     source: Option<SourceId>,
@@ -593,6 +593,49 @@ fn note_id(id: Ref) -> [u8; 20] {
     key
 }
 
+// Most notes are attached in object order. A deferred annotation may
+// arrive late, but it need not force earlier runs back into a flat list.
+#[derive(Default)]
+pub(crate) struct NoteIds {
+    ordered: ElementIds,
+    last: Option<Ref>,
+    late: Vec<Ref>,
+    count: usize,
+}
+
+impl NoteIds {
+    fn push(&mut self, id: Ref) {
+        if self.last.is_some_and(|last| id < last) {
+            self.late.push(id);
+        } else {
+            self.ordered.push(id);
+            self.last = Some(id);
+        }
+        self.count += 1;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.ordered.bytes() + self.late.capacity() * size_of::<Ref>()
+    }
+
+    fn sorted(&mut self) -> impl ExactSizeIterator<Item = Ref> + '_ {
+        self.late.sort_unstable();
+        let mut ordered = self.ordered.iter().peekable();
+        let mut late = self.late.iter().copied().peekable();
+        // The name tree needs the exact leaf count before writing any keys.
+        // Each push contributes one reference to exactly one of these lists.
+        (0..self.count).map(move |_| match (ordered.peek(), late.peek()) {
+            (Some(a), Some(b)) if b < a => late.next().unwrap(),
+            (Some(_), _) => ordered.next().unwrap(),
+            _ => late.next().unwrap(),
+        })
+    }
+}
+
 // Move keys into each leaf without copying shared identifiers or allocating
 // a byte vector per generated note.
 #[derive(Clone)]
@@ -622,7 +665,7 @@ pub(crate) struct Structure {
     headers: HeaderIndex,
     identifiers: BTreeMap<StructureId, Ref>,
     pub(crate) identifier_bytes: usize,
-    pub(crate) notes: Vec<Ref>,
+    pub(crate) notes: NoteIds,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
     // A form belongs to one page, shared by all its MCIDs. Keeping this
@@ -687,8 +730,6 @@ impl Structure {
         if self.headers.pending != 0 {
             return Err(invalid("unresolved table header"));
         }
-        // Deferred tags can be attached in a different order than reserved.
-        self.notes.sort_unstable();
         let headers = self
             .headers
             .entries
@@ -698,11 +739,9 @@ impl Structure {
             .identifiers
             .into_iter()
             .map(|(key, id)| (IdKey::Explicit(key), id));
-        let notes = self
-            .notes
-            .into_iter()
-            .map(|id| (IdKey::Note(note_id(id)), id));
+        let notes = self.notes.sorted().map(|id| (IdKey::Note(note_id(id)), id));
         let ids = crate::name_tree::write_sorted(w, headers.chain(explicit).chain(notes))?;
+        drop(self.notes);
         for (id, element) in self.open {
             element.write(w, id, compact, self.namespace)?;
         }
@@ -950,7 +989,7 @@ impl<W: Write> Document<W> {
                 headers: Default::default(),
                 identifiers: Default::default(),
                 identifier_bytes: 0,
-                notes: Vec::new(),
+                notes: NoteIds::default(),
                 parents: Default::default(),
                 pending: Default::default(),
                 form_pages: Default::default(),

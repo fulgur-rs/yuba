@@ -63,7 +63,7 @@ impl Child {
 pub(super) struct ElementIds(Vec<i32>);
 
 impl ElementIds {
-    fn push(&mut self, id: Ref) {
+    pub(super) fn push(&mut self, id: Ref) {
         let id = id.get();
         match self.0.as_mut_slice() {
             [.., first, second, extra] if *extra < 0 => {
@@ -86,7 +86,7 @@ impl ElementIds {
         self.0.push(id);
     }
 
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.0.capacity() * size_of::<i32>()
     }
 

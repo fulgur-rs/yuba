@@ -97,7 +97,7 @@ The default combined limit is 65,536 expanded paints and gradient stops per glyp
 
 Use `doc.set_glyph_image_limits(limits)` to set `ImageLimits` for subsequent CBDT, EBDT, `sbix` and SVG glyph image decodes. Limits cover width, height and estimated memory allocation. Reusing a previously emitted glyph requires no decoding.
 
-For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then the highest-resolution PNG available for the glyph in 32-bit EBDT strikes. Monochrome EBDT hints alone preserve batched outline text.
+For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then the highest-resolution PNG available for the glyph in 32-bit EBDT strikes. For CBDT and EBDT, horizontal and vertical pixels per em scale each axis independently, including the glyph bearings. Monochrome EBDT hints alone preserve batched outline text.
 
 Outline-free fonts use Type 3 glyph programs. For `sbix`, each program places the PNG or JPEG relative to the glyph origin. A `dupe` uses its own offsets and shares the target image across pages.
 

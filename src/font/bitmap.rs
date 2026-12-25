@@ -11,7 +11,19 @@ use read_fonts::{
         eblc::Eblc,
     },
 };
-use ttf_parser::RasterImageFormat;
+
+// CBLC and EBLC may describe rectangular pixels. Keep both resolutions
+// until the caller chooses Type 3 units or the outline font's units.
+pub(super) struct StrikeImage<'a> {
+    x: i8,
+    y: i16,
+    width: u8,
+    height: u8,
+    ppem_x: u8,
+    ppem_y: u8,
+    format: BitmapDataFormat,
+    data: &'a [u8],
+}
 
 fn embedded_sizes<'a>(face: &Face<'a>) -> Option<Eblc<'a>> {
     face.tables().ebdt?;
@@ -25,10 +37,7 @@ pub(super) fn has_strikes(face: &Face<'_>) -> bool {
             .is_some_and(|table| table.bitmap_sizes().iter().any(|s| s.bit_depth() == 32))
 }
 
-pub(super) fn color_strike<'a>(
-    face: &Face<'a>,
-    glyph: GlyphId,
-) -> Option<ttf_parser::RasterGlyphImage<'a>> {
+pub(super) fn color_strike<'a>(face: &Face<'a>, glyph: GlyphId) -> Option<StrikeImage<'a>> {
     let raw = face.raw_face();
     if face.tables().cbdt.is_some()
         && let Some(index) = raw.table(Tag::from_bytes(b"CBLC")).and_then(sizes)
@@ -50,7 +59,7 @@ fn best_strike<'a>(
     bytes: &'a [u8],
     glyph: GlyphId,
     allow_bgra: bool,
-) -> Option<ttf_parser::RasterGlyphImage<'a>> {
+) -> Option<StrikeImage<'a>> {
     let data = Cbdt::read(bytes.into()).ok()?;
     // Bound repeated scans of aliased subtable lists by the source size.
     // Each index subtable record occupies eight bytes.
@@ -60,6 +69,7 @@ fn best_strike<'a>(
     for size in index.bitmap_sizes() {
         if size.bit_depth() != 32
             || size.ppem_x() <= ppem
+            || size.ppem_y() == 0
             || !(size.start_glyph_index().to_u16()..=size.end_glyph_index().to_u16())
                 .contains(&glyph.0)
         {
@@ -81,14 +91,12 @@ fn best_strike<'a>(
         let Ok(image) = data.data(&location) else {
             continue;
         };
-        let (format, bytes) = match image.content {
-            BitmapContent::Data(BitmapDataFormat::Png, bytes) => (RasterImageFormat::PNG, bytes),
-            BitmapContent::Data(
-                BitmapDataFormat::ByteAligned | BitmapDataFormat::BitAligned,
-                bytes,
-            ) if allow_bgra => (RasterImageFormat::BitmapPremulBgra32, bytes),
-            _ => continue,
+        let BitmapContent::Data(format, bytes) = image.content else {
+            continue;
         };
+        if !matches!(format, BitmapDataFormat::Png) && !allow_bgra {
+            continue;
+        }
         let (x, y, width, height) = match image.metrics {
             BitmapMetrics::Small(m) => (m.bearing_x.get(), m.bearing_y.get(), m.width, m.height),
             BitmapMetrics::Big(m) => (
@@ -99,12 +107,13 @@ fn best_strike<'a>(
             ),
         };
         ppem = size.ppem_x();
-        best = Some(ttf_parser::RasterGlyphImage {
-            x: i16::from(x),
+        best = Some(StrikeImage {
+            x,
             y: i16::from(y) - i16::from(height),
-            width: u16::from(width),
-            height: u16::from(height),
-            pixels_per_em: u16::from(ppem),
+            width,
+            height,
+            ppem_x: ppem,
+            ppem_y: size.ppem_y(),
             format,
             data: bytes,
         });
@@ -177,22 +186,22 @@ impl<W: Write> Document<W> {
 
     pub(super) fn bitmap_strike_image(
         &mut self,
-        raster: ttf_parser::RasterGlyphImage<'_>,
+        raster: StrikeImage<'_>,
         units: f32,
     ) -> Result<(crate::ImageId, [f32; 4])> {
-        if raster.pixels_per_em == 0 || raster.width == 0 || raster.height == 0 {
+        if raster.width == 0 || raster.height == 0 {
             return Err(invalid("invalid bitmap glyph dimensions"));
         }
         let (w, h) = (u32::from(raster.width), u32::from(raster.height));
         let key = match raster.format {
-            RasterImageFormat::PNG
+            BitmapDataFormat::Png
                 if raster.data.starts_with(b"\x89PNG\r\n\x1a\n")
                     && raster.data.get(16..20) == Some(&w.to_be_bytes())
                     && raster.data.get(20..24) == Some(&h.to_be_bytes()) =>
             {
                 self.register_image(raster.data, self.glyph_image_limits.clone())?
             }
-            RasterImageFormat::BitmapPremulBgra32 => {
+            BitmapDataFormat::ByteAligned | BitmapDataFormat::BitAligned => {
                 let mut limits = self.glyph_image_limits.clone();
                 limits
                     .check_dimensions(w, h)
@@ -203,11 +212,12 @@ impl<W: Write> Document<W> {
             }
             _ => return Err(invalid("invalid or unsupported bitmap glyph")),
         };
-        let scale = units / f32::from(raster.pixels_per_em);
-        let x = f32::from(raster.x) * scale;
-        let y = f32::from(raster.y) * scale;
-        let w = f32::from(raster.width) * scale;
-        let h = f32::from(raster.height) * scale;
+        let sx = units / f32::from(raster.ppem_x);
+        let sy = units / f32::from(raster.ppem_y);
+        let x = f32::from(raster.x) * sx;
+        let y = f32::from(raster.y) * sy;
+        let w = f32::from(raster.width) * sx;
+        let h = f32::from(raster.height) * sy;
         Ok((key, [x, y, w, h]))
     }
 

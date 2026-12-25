@@ -649,6 +649,8 @@ impl<'a, W: Write> Page<'a, W> {
     pub fn finish_as_form(self, id: Ref) -> Result<()> {
         self.emit(Target::Form(id, None), |_| {}).map(|_| ())
     }
+    /// Commit this page to the page tree. Call [`Document::flush`] on the
+    /// document to deliver buffered output before starting the next page.
     pub fn finish(self) -> Result<()> {
         self.finish_with(|_| {}).map(|_| ())
     }

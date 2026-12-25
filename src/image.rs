@@ -1,6 +1,8 @@
+mod canvas;
 mod gif_source;
 mod png_source;
 mod stencil;
+mod webp_source;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};
@@ -1490,6 +1492,12 @@ impl<W: Write> Document<W> {
             budget.reserve_usize(bytes.len()).map_err(error)?;
         }
         decoder.set_limits(budget).map_err(error)?;
+        if encoded == Some(ImageFormat::WebP)
+            && data.get(12..16) == Some(b"VP8X")
+            && data.get(20).is_some_and(|flags| flags & 2 != 0)
+        {
+            return self.webp_frame(data, decoder.dimensions(), icc.as_deref(), options);
+        }
         // DynamicImage stores 16-bit channels in native order. Normalize
         // in the decoder's buffer so alpha and color share one allocation.
         let mut image = DynamicImage::from_decoder(decoder).map_err(error)?;
@@ -1536,6 +1544,18 @@ impl<W: Write> Document<W> {
 // Borrow WebP metadata from the input. Do not allocate a second buffer
 // based on a RIFF chunk length before checking that it fits the file.
 fn webp_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>> {
+    let mut rest = webp_payload(data)?;
+    let mut found = None;
+    while !rest.is_empty() {
+        let (tag, payload) = webp_part(&mut rest)?;
+        if tag == name && found.replace(payload).is_some() {
+            return Err(invalid("duplicate WebP metadata chunk"));
+        }
+    }
+    Ok(found)
+}
+
+fn webp_payload(data: &[u8]) -> Result<&[u8]> {
     let bad = || invalid("invalid WebP chunk");
     let size = u32::from_le_bytes(
         *data
@@ -1544,21 +1564,18 @@ fn webp_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>> {
             .ok_or_else(bad)?,
     ) as usize;
     let riff = data[8..].get(..size).ok_or_else(bad)?;
-    let mut rest = riff.get(4..).ok_or_else(bad)?;
-    let mut found = None;
-    while !rest.is_empty() {
-        let header = rest.first_chunk::<8>().ok_or_else(bad)?;
-        let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-        let payload = &rest[8..];
-        if &header[..4] == name {
-            if found.is_some() {
-                return Err(invalid("duplicate WebP metadata chunk"));
-            }
-            found = Some(payload.get(..n).ok_or_else(bad)?);
-        }
-        rest = payload.get(n.saturating_add(n % 2)..).ok_or_else(bad)?;
-    }
-    Ok(found)
+    riff.get(4..).ok_or_else(bad)
+}
+
+fn webp_part<'a>(rest: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+    let bad = || invalid("invalid WebP chunk");
+    let header = rest.first_chunk::<8>().ok_or_else(bad)?;
+    let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    let payload = &rest[8..];
+    *rest = payload
+        .get(n.checked_add(n % 2).ok_or_else(bad)?..)
+        .ok_or_else(bad)?;
+    Ok((&header[..4], payload.get(..n).ok_or_else(bad)?))
 }
 
 /// Read Exif orientation from a JPEG, PNG or WebP without decoding pixels.

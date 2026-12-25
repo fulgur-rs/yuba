@@ -1,11 +1,10 @@
 //! Decode the first non-interlaced GIF frame in bounded blocks. Validate once
 //! before output, then replay the borrowed input for each required plane.
-mod canvas;
+use super::canvas::Canvas;
 use super::{
     Depth, Document, ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData, gif_icc_bytes,
     invalid,
 };
-use canvas::Canvas;
 use std::io::{self, Read, Result, Write};
 
 const BLOCK: usize = 8192;

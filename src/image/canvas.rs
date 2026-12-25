@@ -1,4 +1,4 @@
-//! Generate empty regions around a rectangular GIF frame. Hashing and
+//! Generate empty regions around a rectangular frame. Hashing and
 //! PDF planes use the same placement, with different sample widths.
 use std::io::{Read, Result};
 
@@ -17,7 +17,7 @@ impl Canvas {
         self.width == self.frame_width && self.height == self.frame_height
     }
 
-    // The products of two GIF dimensions fit in 32 bits. Combine adjacent
+    // Callers check that the canvas area fits in 32 bits. Combine adjacent
     // frame rows so a narrow full-width image still decodes in large blocks.
     pub(super) fn spans(self) -> impl Iterator<Item = (bool, usize)> {
         let start = self.top * self.width + self.left;

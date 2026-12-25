@@ -1,26 +1,6 @@
-//! Choose a finite operand first for SrcIn and DestIn without resolving
-//! variation deltas or building artwork. The main walk still validates and
-//! charges both operands, including discarded branches and repeated paints.
+//! Choose a finite operand first for SrcIn and DestIn. Resolve instance-
+//! dependent brushes once and transfer them to the main walk.
 use super::*;
-
-// A fully transparent solid contributes no area. Do not resolve
-// variation deltas twice: variable opacity may change at this instance.
-fn leaf(paint: &Paint<'_>, palette: &Palette<'_>) -> Result<Option<bool>> {
-    Ok(match paint {
-        Paint::Glyph(_) => Some(false),
-        Paint::Solid(s) => {
-            let color = palette.color(s.palette_index())?;
-            Some(s.alpha().to_f32() > 0. && color.is_none_or(|c| c.alpha() != 0))
-        }
-        Paint::VarSolid(s) => Some(
-            palette
-                .color(s.palette_index())?
-                .is_none_or(|c| c.alpha() != 0),
-        ),
-        p if is_brush(p) => Some(true),
-        _ => None,
-    })
-}
 
 enum Step<'a> {
     Visit(Paint<'a>),
@@ -30,27 +10,58 @@ enum Step<'a> {
     Finish(usize),
 }
 
-// None marks an active node. Share finished results across nested masks
-// so a deep chain never requires a fresh scan at each mask.
-#[derive(Default)]
-pub(super) struct Extents(HashMap<usize, Option<bool>>);
+struct Prepared<'a> {
+    stops: usize,
+    brush: Option<brush::Brush<'a>>,
+}
 
-impl Extents {
-    pub(super) fn unbounded<'a>(
+#[derive(Default)]
+pub(super) struct Extents<'a> {
+    // None marks an active node. Share finished results across nested masks.
+    bounds: HashMap<usize, Option<bool>>,
+    prepared: HashMap<usize, Prepared<'a>>,
+    reserved: usize,
+}
+
+impl<'a> Extents<'a> {
+    pub(super) fn resolve(
         &mut self,
-        colr: &Colr<'a>,
-        palette: &Palette<'_>,
+        paint: Paint<'a>,
+        colr: &mut Instance<'a>,
+        palette: &mut Palette<'a>,
+        left: &mut usize,
+    ) -> Result<Option<brush::Brush<'a>>> {
+        let key = paint.offset_data().as_ref().as_ptr() as usize;
+        if let Some(prepared) = self.prepared.remove(&key) {
+            // Charge stops here so replay costs include the correct subtree.
+            self.reserved -= prepared.stops;
+            *left = left
+                .checked_sub(prepared.stops)
+                .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
+            return Ok(prepared.brush);
+        }
+        brush::resolve(paint, colr, palette, left)
+    }
+
+    pub(super) fn unbounded(
+        &mut self,
+        colr: &mut Instance<'a>,
+        palette: &mut Palette<'a>,
         root: Paint<'a>,
         mut left: usize,
+        pending: &mut Option<std::io::Error>,
     ) -> Result<bool> {
         // The usual outline vs. solid case needs no extra storage.
+        left = left
+            .checked_sub(self.reserved)
+            .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
         let mut stack = Vec::new();
         let mut next = Some(Step::Visit(root));
         let mut unbounded = false;
         while let Some(step) = next.take().or_else(|| stack.pop()) {
             let paint = match step {
                 Step::Finish(key) => {
-                    self.0.insert(key, Some(unbounded));
+                    self.bounds.insert(key, Some(unbounded));
                     continue;
                 }
                 Step::Other(_, when) if unbounded != when => continue,
@@ -67,13 +78,40 @@ impl Extents {
             left = left
                 .checked_sub(1)
                 .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
-            if let Some(result) = leaf(&paint, palette)? {
-                unbounded = result;
-                continue;
+            let key = paint.offset_data().as_ref().as_ptr() as usize;
+            match &paint {
+                Paint::Glyph(_) => {
+                    unbounded = false;
+                    continue;
+                }
+                Paint::Solid(s) => {
+                    let color = palette.color(s.palette_index())?;
+                    unbounded = s.alpha().to_f32() > 0. && color.is_none_or(|c| c.alpha() != 0);
+                    continue;
+                }
+                p if is_brush(p) => {
+                    // Gradients can vanish through geometry or stop opacity.
+                    use std::collections::hash_map::Entry;
+                    let prepared = match self.prepared.entry(key) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            let before = left;
+                            let brush = defer_unsupported(
+                                brush::resolve(paint, colr, palette, &mut left),
+                                pending,
+                            )?;
+                            let stops = before - left;
+                            self.reserved += stops;
+                            e.insert(Prepared { stops, brush })
+                        }
+                    };
+                    unbounded = prepared.brush.is_some();
+                    continue;
+                }
+                _ => {}
             }
             // Transform offsets point forward. Walk these chains in
             // constant space, without one stack and cache entry per matrix.
-            let key = paint.offset_data().as_ref().as_ptr() as usize;
             if let Some(child) = transformed_child(&paint)? {
                 if child.offset_data().as_ref().as_ptr() as usize == key {
                     return Err(invalid("cyclic COLR paint"));
@@ -81,11 +119,11 @@ impl Extents {
                 next = Some(Step::Visit(child));
                 continue;
             }
-            if let Some(cached) = self.0.get(&key) {
+            if let Some(cached) = self.bounds.get(&key) {
                 unbounded = cached.ok_or_else(|| invalid("cyclic COLR paint"))?;
                 continue;
             }
-            self.0.insert(key, None);
+            self.bounds.insert(key, None);
             stack.push(Step::Finish(key));
             match paint {
                 Paint::Composite(c) => {

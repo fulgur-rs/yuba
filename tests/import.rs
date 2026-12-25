@@ -1647,6 +1647,7 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
         Vec::new(),
         b"% comment without an end of line".to_vec(),
         b"0 0 0 rg 10 20".to_vec(),
+        b"%padding\n".repeat(10000),
         // Only the final chunk requires ASCII encoding.
         [b"40 40 re f %\n".repeat(6000), b"%\x80\xff\n".to_vec()].concat(),
         Vec::new(),
@@ -1656,7 +1657,7 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
     let mut objects = Vec::new();
     for (i, data) in parts.iter().enumerate() {
         let mut stream = Stream::new(dictionary! {}, data.clone());
-        if i == 3 || i == 5 {
+        if i == 4 || i == 6 {
             stream.compress()?;
         }
         objects.push(Object::Reference(input.add_object(stream)));

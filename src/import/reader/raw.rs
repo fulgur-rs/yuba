@@ -1,6 +1,6 @@
 //! Copy a file-backed stream without asking flpdf for a second full buffer.
 use super::*;
-use crate::stream_data::Ascii85;
+use crate::stream_data::encode;
 use crate::writer::{BATCH_BYTES, Writer};
 use flpdf::{Pipeline, PipelineError, PipelineResult};
 
@@ -39,34 +39,35 @@ impl<'a> Raw<'a> {
             id,
             |d| dict(d, ascii),
             |out| {
-                let mut sink = Sink {
-                    out,
-                    remaining: self.length,
-                    failure: None,
-                    ascii: ascii.then(Ascii85::new),
-                };
-                let result = self.reader.borrow_mut().pipe(self.key, &mut sink);
-                if let Some(err) = sink.failure {
-                    return Err(err);
-                }
-                result?;
-                if sink.remaining != 0 {
-                    return Err(invalid("short PDF stream"));
-                }
-                if let Some(encoder) = sink.ascii {
-                    encoder.finish(sink.out)?;
-                }
-                Ok(())
+                encode(out, ascii, false, |sink| {
+                    self.visit(&mut |bytes| sink.write_all(bytes))
+                })
             },
         )
+    }
+
+    pub(in crate::import) fn visit(self, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let mut sink = Sink {
+            emit,
+            remaining: self.length,
+            failure: None,
+        };
+        let result = self.reader.borrow_mut().pipe(self.key, &mut sink);
+        if let Some(err) = sink.failure {
+            return Err(err);
+        }
+        result?;
+        if sink.remaining != 0 {
+            return Err(invalid("short PDF stream"));
+        }
+        Ok(())
     }
 }
 
 struct Sink<'a> {
-    out: &'a mut dyn Write,
+    emit: &'a mut dyn FnMut(&[u8]) -> Result<()>,
     remaining: usize,
     failure: Option<io::Error>,
-    ascii: Option<Ascii85>,
 }
 
 impl Pipeline for Sink<'_> {
@@ -84,11 +85,7 @@ impl Pipeline for Sink<'_> {
         };
         self.remaining = left;
         for chunk in data.chunks(BATCH_BYTES) {
-            let result = match &mut self.ascii {
-                None => self.out.write_all(chunk),
-                Some(encoder) => encoder.push(self.out, chunk),
-            };
-            if let Err(err) = result {
+            if let Err(err) = (self.emit)(chunk) {
                 self.failure = Some(err);
                 return Err(error());
             }

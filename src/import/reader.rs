@@ -329,7 +329,9 @@ fn stream(h: &Handle, fetch: Fetch, limits: StreamLimits) -> Result<Stream> {
     if dict.has(b"F") {
         return Err(invalid("external PDF stream"));
     }
-    if matches!(fetch, Fetch::Copy) && length >= crate::writer::BATCH_BYTES as i64 {
+    if encoded >= crate::writer::BATCH_BYTES
+        && (matches!(fetch, Fetch::Copy) || !dict.has(b"Filter"))
+    {
         // Keep the source length with the dictionary for Raw::new.
         i32::try_from(length).map_err(malformed)?;
         let mut stream = Stream::new(dict, Vec::new());

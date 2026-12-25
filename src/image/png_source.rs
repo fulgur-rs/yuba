@@ -1,4 +1,5 @@
 //! Forward opaque PNG streams and split alpha PNGs by row.
+mod adam7;
 mod alpha;
 use super::{Depth, ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData};
 use crate::{Document, ImageLimits, writer::invalid};
@@ -82,6 +83,8 @@ fn hash_gray<const N: usize>(hash: &mut blake3::Hasher, row: &[u8], mut width: u
     }
 }
 
+const INDEX_BLOCK: usize = 8192;
+
 // Check every index, even when no identity is needed. End-of-row padding
 // has no palette entry and must never participate in validation or hashing.
 fn indexed_row<const C: usize>(
@@ -116,7 +119,7 @@ fn unpack_indices<const N: usize, const C: usize>(
     visit: &mut dyn FnMut(&[[u8; C]]),
 ) -> Result<()> {
     // Reuse one block of RGB or RGBA pixels across scanlines.
-    pixels.resize(width.min(8192).next_multiple_of(N), [0; C]);
+    pixels.resize(width.min(INDEX_BLOCK).next_multiple_of(N), [0; C]);
     for chunk in row.chunks(pixels.len() / N) {
         let count = width.min(pixels.len());
         let (full, tail) = pixels[..count].as_chunks_mut::<N>();
@@ -208,7 +211,8 @@ impl<W: Write> Document<W> {
             _ => return Ok(None),
         };
         depth.check(self.version())?;
-        if header.interlaced {
+        let adam7 = header.interlaced;
+        if adam7 && !indexed {
             return Ok(None);
         }
         let (format, channels) = match header.color_type {
@@ -244,7 +248,7 @@ impl<W: Write> Document<W> {
         if info.animation_control.is_some() || info.frame_control.is_some() {
             return Ok(None);
         }
-        // Keep the compressed color stream. Expand tRNS only one row at
+        // For sequential rows keep the compressed color stream. Expand tRNS one row at
         // a time for pixel identity and, when needed, a separate mask.
         let keyed = info.trns.is_some();
         let mut key8 = None;
@@ -322,7 +326,7 @@ impl<W: Write> Document<W> {
             rest: &data[8..],
             current: &[],
         };
-        let length = if alpha {
+        let length = if alpha || adam7 {
             None
         } else {
             Some(source.checked_length(expected)?)
@@ -338,6 +342,17 @@ impl<W: Write> Document<W> {
             drop(reader);
             reader = replay()?;
         }
+        // Adam7 scatters each pass across the canvas. Retain only the packed
+        // indices, with zeroed row padding, and visit them in display order.
+        let mut packed = Vec::new();
+        if adam7 {
+            let size = reader
+                .output_buffer_size()
+                .ok_or_else(|| invalid("PNG canvas overflow"))?;
+            packed.try_reserve_exact(size).map_err(io::Error::other)?;
+            packed.resize(size, 0);
+            reader.next_frame(&mut packed).map_err(err)?;
+        }
         let mut samples = (has_alpha && hash.is_some()).then(blake3::Hasher::new);
         let mut rgb = Vec::new();
         let mut rgba = Vec::new();
@@ -345,45 +360,44 @@ impl<W: Write> Document<W> {
         let mut binary = !self.allows_transparency() && depth == Depth::Eight;
         // Hash decoded rows for identity with register_pixels. The PNG reader
         // also validates row filters, framing and chunk CRCs.
-        for _ in 0..height {
-            let line = reader
-                .next_row()
-                .map_err(err)?
-                .ok_or_else(|| invalid("missing PNG row"))?;
+        for y in 0..height as usize {
+            let line;
+            let bytes = if adam7 {
+                &packed[y * row as usize..][..row as usize]
+            } else {
+                line = reader
+                    .next_row()
+                    .map_err(err)?
+                    .ok_or_else(|| invalid("missing PNG row"))?;
+                line.data()
+            };
             if let Some(colors) = &rgba_palette {
-                indexed_row(
-                    bits,
-                    line.data(),
-                    colors,
-                    &mut rgba,
-                    width as usize,
-                    |block| {
-                        if let Some(h) = &mut samples {
-                            h.update(block.as_flattened());
-                        }
-                        if opaque || binary {
-                            for &[_, _, _, a] in block {
-                                opaque &= a == 255;
-                                binary &= matches!(a, 0 | 255);
-                                if !opaque && !binary {
-                                    break;
-                                }
+                indexed_row(bits, bytes, colors, &mut rgba, width as usize, |block| {
+                    if let Some(h) = &mut samples {
+                        h.update(block.as_flattened());
+                    }
+                    if opaque || binary {
+                        for &[_, _, _, a] in block {
+                            opaque &= a == 255;
+                            binary &= matches!(a, 0 | 255);
+                            if !opaque && !binary {
+                                break;
                             }
                         }
-                    },
-                )?;
+                    }
+                })?;
                 continue;
             }
             if let Some(key) = key8 {
                 if channels == 1 {
-                    keyed_row::<1, 2>(line.data(), [key[0]], samples.as_mut(), &mut opaque);
+                    keyed_row::<1, 2>(bytes, [key[0]], samples.as_mut(), &mut opaque);
                 } else {
-                    keyed_row::<3, 4>(line.data(), key, samples.as_mut(), &mut opaque);
+                    keyed_row::<3, 4>(bytes, key, samples.as_mut(), &mut opaque);
                 }
                 continue;
             }
             if has_alpha && (opaque || binary) {
-                for pixel in line.data().chunks_exact(stride) {
+                for pixel in bytes.chunks_exact(stride) {
                     let a = &pixel[stride - depth.bytes()..];
                     opaque &= a.iter().all(|&b| b == 255);
                     binary &= matches!(a[0], 0 | 255);
@@ -394,34 +408,27 @@ impl<W: Write> Document<W> {
             }
             if let Some(colors) = &palette {
                 if hash.is_some() || colors.len() != 1 << bits {
-                    indexed_row(
-                        bits,
-                        line.data(),
-                        colors,
-                        &mut rgb,
-                        width as usize,
-                        |block| {
-                            if let Some(h) = &mut hash {
-                                h.update(block.as_flattened());
-                            }
-                        },
-                    )?;
+                    indexed_row(bits, bytes, colors, &mut rgb, width as usize, |block| {
+                        if let Some(h) = &mut hash {
+                            h.update(block.as_flattened());
+                        }
+                    })?;
                 }
             } else if let Some(h) = &mut samples {
-                h.update(line.data());
+                h.update(bytes);
             } else if let Some(h) = &mut hash {
                 match bits {
-                    1 => hash_gray::<8>(h, line.data(), width as usize),
-                    2 => hash_gray::<4>(h, line.data(), width as usize),
-                    4 => hash_gray::<2>(h, line.data(), width as usize),
+                    1 => hash_gray::<8>(h, bytes, width as usize),
+                    2 => hash_gray::<4>(h, bytes, width as usize),
+                    4 => hash_gray::<2>(h, bytes, width as usize),
                     _ => {
-                        h.update(line.data());
+                        h.update(bytes);
                     }
                 }
             }
         }
         // Complete frame decoding before starting either output stream.
-        if reader.next_row().map_err(err)?.is_some() {
+        if !adam7 && reader.next_row().map_err(err)?.is_some() {
             return Err(invalid("unexpected PNG row"));
         }
         reader.finish().map_err(err)?;
@@ -441,8 +448,20 @@ impl<W: Write> Document<W> {
             };
             use alpha::{Plane, Rows};
             let rows = |kind| -> Result<_> { Ok(Rows::new(replay()?, format, depth, kind)) };
+            let canvas = adam7.then_some(adam7::Canvas {
+                data: &packed,
+                width: width as usize,
+                bits,
+            });
             let mask = if opaque {
                 None
+            } else if let (Some(canvas), Some(rgba)) = (canvas, &rgba_palette) {
+                if binary {
+                    Some(plane.write_stencil(&mut self.writer, canvas.stencil(rgba))?)
+                } else {
+                    let opacity: Vec<_> = rgba.iter().map(|p| [p[3]]).collect();
+                    plane.soft_mask(&mut self.writer, canvas.expand(&opacity), true)?
+                }
             } else if binary {
                 Some(plane.write_stencil(&mut self.writer, rows(Plane::Stencil)?)?)
             } else if indexed {
@@ -453,7 +472,28 @@ impl<W: Write> Document<W> {
             };
             self.record_image_mask(mask);
             // Interpolate RGB components, never palette indices.
-            let id = if let Some(length) = length.filter(|_| !(indexed && options.interpolate)) {
+            let id = if let (Some(canvas), Some(colors)) = (canvas, &palette) {
+                if options.interpolate {
+                    plane.write(
+                        &mut self.writer,
+                        space,
+                        mask,
+                        PlaneData::Samples(&mut canvas.expand(colors)),
+                    )?
+                } else {
+                    plane.write(
+                        &mut self.writer,
+                        space,
+                        mask,
+                        PlaneData::Indexed {
+                            bits,
+                            samples: &mut packed.as_slice(),
+                            palette: colors.as_flattened(),
+                            transparent: None,
+                        },
+                    )?
+                }
+            } else if let Some(length) = length.filter(|_| !(indexed && options.interpolate)) {
                 plane.write(
                     &mut self.writer,
                     space,

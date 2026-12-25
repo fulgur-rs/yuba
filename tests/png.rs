@@ -1159,12 +1159,17 @@ fn archival_indexed_and_keyed_rgb_use_embedded_profiles() -> Result<(), Box<dyn 
     add_palette_alpha(&mut data, &[0]);
     data.splice(33..33, icc.iter().copied());
     let id = doc.register_image(&data, Default::default())?;
+    let mut interlaced = adam7_palette(2, 0);
+    add_palette_alpha(&mut interlaced, &[0]);
+    interlaced.splice(33..33, icc.iter().copied());
+    let adam = doc.register_image(&interlaced, Default::default())?;
     let (mut keyed, _) = keyed_rgb();
     keyed.splice(33..33, icc);
     let transparent = doc.register_image(&keyed, Default::default())?;
     let mut page = doc.start_page(100., 40.)?;
     page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
     page.draw_image(transparent, PageBox::new(0., 0., 100., 40.))?;
+    page.draw_image(adam, PageBox::new(0., 0., 100., 40.))?;
     page.finish()?;
     let (pdf, issues) = doc.finish_checked(
         &yuba::Metadata {
@@ -1178,7 +1183,7 @@ fn archival_indexed_and_keyed_rgb_use_embedded_profiles() -> Result<(), Box<dyn 
     assert!(issues.is_empty(), "{issues:?}");
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains("/Indexed [/ICCBased"));
-    assert_eq!(text.matches("/ImageMask true").count(), 2);
+    assert_eq!(text.matches("/ImageMask true").count(), 3);
     assert!(!text.contains("/SMask "));
     Ok(())
 }
@@ -1226,5 +1231,151 @@ fn unused_palette_transparency_does_not_create_a_mask() -> Result<(), Box<dyn st
     assert!(text.contains("/Indexed"));
     assert_eq!(text.matches("/Subtype /Image").count(), 1);
     assert!(!text.contains("/SMask "));
+    Ok(())
+}
+
+// Adam7 passes 1, 2, 4 and 6 cover the top row, pass 7 the bottom.
+// Padding is deliberately nonzero, including the one-pixel passes.
+fn adam7_palette(bits: u8, last: u8) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(
+        &mut out,
+        b"IHDR",
+        &[0, 0, 0, 5, 0, 0, 0, 2, bits, 3, 0, 0, 1],
+    );
+    chunk(&mut out, b"PLTE", PALETTE);
+    let mut raw = Vec::new();
+    for pass in [&[0][..], &[1], &[1], &[0, 1], &[1, 1, 0, 0, last]] {
+        raw.push(0);
+        for group in pass.chunks(8 / bits as usize) {
+            let mut packed = 0u16;
+            for &index in group {
+                packed = (packed << bits) | u16::from(index);
+            }
+            let pad = 8 - group.len() * bits as usize;
+            raw.push(((packed << pad) | ((1 << pad) - 1)) as u8);
+        }
+    }
+    chunk(&mut out, b"IDAT", &zip(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn render_adam7(bits: u8, interpolate: bool, alpha: bool, raw: bool) -> std::io::Result<Vec<u8>> {
+    let mut data = adam7_palette(bits, 0);
+    let mut doc = Document::new(Vec::new())?;
+    let options = yuba::ImageOptions {
+        interpolate,
+        ..Default::default()
+    };
+    if alpha {
+        add_palette_alpha(&mut data, &[128]);
+    }
+
+    let mut pixels = Vec::new();
+    for index in [0, 0, 1, 1, 1, 1, 1, 0, 0, 0] {
+        pixels.extend_from_slice(&PALETTE[index * 3..][..3]);
+        if alpha {
+            pixels.push(if index == 0 { 128 } else { 255 });
+        }
+    }
+    let format = if alpha {
+        PixelFormat::Rgba
+    } else {
+        PixelFormat::Rgb
+    };
+    let id = if raw {
+        doc.register_pixels_with_options(5, 2, format, &pixels, options)?
+    } else {
+        let id = doc.register_image_with_options(&data, Default::default(), options)?;
+        assert_eq!(
+            id,
+            doc.register_pixels_with_options(5, 2, format, &pixels, options)?
+        );
+        id
+    };
+    let mut page = doc.start_page(100., 40.)?;
+    page.draw_image(id, PageBox::new(0., 0., 100., 40.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    if raw {
+        return Ok(pdf);
+    }
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.contains("/Indexed /DeviceRGB 1"), !interpolate);
+    assert_eq!(text.contains("/SMask "), alpha);
+    assert!(text.contains(&format!(
+        "/BitsPerComponent {}",
+        if interpolate { 8 } else { bits }
+    )));
+    Ok(pdf)
+}
+
+#[test]
+fn adam7_indices_match_raw_samples() -> std::io::Result<()> {
+    for bits in [1, 2, 4, 8] {
+        for interpolate in [false, true] {
+            for alpha in [false, true] {
+                render_adam7(bits, interpolate, alpha, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn adam7_checks_last_index_before_writing() -> std::io::Result<()> {
+    for cache in [None, Some(0)] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_cache_limit(cache);
+        let before = doc.stats().objects;
+        let mut data = adam7_palette(1, 0);
+        add_palette_alpha(&mut data, &[128]);
+        let mut limits = ImageLimits::default();
+        limits.max_alloc = Some(39);
+        assert!(doc.register_image(&data, limits).is_err());
+        for bits in [2, 4, 8] {
+            assert!(
+                doc.register_image(&adam7_palette(bits, 2), Default::default())
+                    .is_err()
+            );
+        }
+        assert_eq!(before, doc.stats().objects);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn adam7_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    for interpolate in [false, true] {
+        let expected = std::cell::RefCell::new(std::collections::HashMap::new());
+        common::check_first_page(
+            render_adam7(8, interpolate, true, true)?,
+            100,
+            40,
+            1,
+            |cmd, bytes| {
+                expected
+                    .borrow_mut()
+                    .insert(cmd.to_owned(), blake3::hash(bytes));
+            },
+        )?;
+        for bits in [1, 2, 4, 8] {
+            common::check_first_page(
+                render_adam7(bits, interpolate, true, false)?,
+                100,
+                40,
+                1,
+                |cmd, bytes| {
+                    assert_eq!(
+                        expected.borrow()[cmd],
+                        blake3::hash(bytes),
+                        "{cmd} {bits} {interpolate}"
+                    );
+                },
+            )?;
+        }
+    }
     Ok(())
 }

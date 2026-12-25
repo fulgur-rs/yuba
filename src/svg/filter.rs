@@ -19,6 +19,11 @@ pub(super) fn draw(
         .layer_bounding_box()
         .transform(group.transform())
         .ok_or_else(|| invalid("invalid SVG filter bounds"))?;
+    // Check the PDF flip before allocating pixels or registering an image.
+    let flip = local.top() + local.bottom();
+    if !crate::writer::encodable_coordinate(flip) {
+        return Err(invalid("invalid SVG filter translation"));
+    }
     let width = (local.width() * scale).ceil() as u32;
     let height = (local.height() * scale).ceil() as u32;
     // resvg expands the target rectangle five-fold and uses signed coordinates.
@@ -58,7 +63,7 @@ pub(super) fn draw(
     let area = PageBox::new(local.left(), local.top(), local.right(), local.bottom());
     page.content()
         .save_state()
-        .transform([1., 0., 0., -1., 0., local.top() + local.bottom()]);
+        .transform([1., 0., 0., -1., 0., flip]);
     if group.blend_mode() == usvg::BlendMode::Normal {
         page.draw_image(id, area)?;
     } else {

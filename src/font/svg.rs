@@ -120,16 +120,16 @@ impl<W: Write> Page<'_, W> {
         let tree = usvg::Tree::from_str(&selected, &opts)
             .map_err(|_| invalid("invalid SVG glyph tree"))?;
         // The baseline is y=0. The em square is a viewport, not a clip.
-        let sx = em / tree.size().width();
-        let sy = em / tree.size().height();
+        let matrix = crate::svg::placement(tree.size(), Rect::new(0., -em, em, 0.))?;
+        let [sx, _, _, neg_sy, _, _] = matrix;
         let bounds = tree.root().abs_layer_bounding_box();
         self.begin_group(Rect::new(
             bounds.left() * sx,
-            -bounds.bottom() * sy,
+            bounds.bottom() * neg_sy,
             bounds.right() * sx,
-            -bounds.top() * sy,
+            bounds.top() * neg_sy,
         ))?;
-        self.content().transform([sx, 0., 0., -sy, 0., 0.]);
+        self.content().transform(matrix);
         self.render_svg(
             &tree,
             &Options {

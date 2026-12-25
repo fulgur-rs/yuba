@@ -131,7 +131,12 @@ pub(crate) fn encode(
     };
     if compress {
         let mut z = flate2::write::ZlibEncoder::new(&mut sink, flate2::Compression::fast());
-        generate(&mut z)?;
+        if let Err(error) = generate(&mut z) {
+            // Drop may finish the zlib stream. Disconnect the pipe first,
+            // even if the error came from the input rather than the sink.
+            z.get_mut().out = None;
+            return Err(error);
+        }
         z.finish()?;
     } else {
         generate(&mut sink)?;

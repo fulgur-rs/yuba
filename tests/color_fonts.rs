@@ -1489,7 +1489,13 @@ fn bitmap_space_in_trimmed_unicode_cmap_needs_no_strike() -> Test {
     let data = test_font::without_outlines(fixture(vec![
         (b"CBDT", table(b"CBDT")),
         (b"CBLC", table(b"CBLC")),
-        (b"cmap", words(&[0, 1, 3, 1, 0, 12, 6, 12, 0, 32, 1, 2])),
+        // The first Unicode subtable has no space. Continue past .notdef.
+        (
+            b"cmap",
+            words(&[
+                0, 2, 0, 3, 0, 20, 3, 1, 0, 32, 6, 12, 0, 32, 1, 0, 6, 12, 0, 32, 1, 2,
+            ]),
+        ),
     ]));
     let mut doc = Document::new(Vec::new())?;
     let font = doc.register_font(data, 0, &[])?;

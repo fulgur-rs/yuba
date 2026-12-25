@@ -120,7 +120,7 @@ impl<'a> Face<'a> {
     // Skrifa selects format 4 or 12. Older fonts may have only a
     // trimmed format 6 or another Unicode subtable.
     pub(super) fn nominal(&self, cmap: &skrifa::charmap::Charmap<'_>, ch: char) -> Option<GlyphId> {
-        cmap.map(ch).or_else(|| {
+        cmap.map(ch).filter(|g| *g != GlyphId::NOTDEF).or_else(|| {
             use read_fonts::{TableProvider, tables::cmap::PlatformId};
             let table = self.font.cmap().ok()?;
             table
@@ -131,7 +131,12 @@ impl<'a> Face<'a> {
                     PlatformId::Windows => matches!(r.encoding_id(), 1 | 10),
                     _ => false,
                 })
-                .find_map(|r| r.subtable(table.offset_data()).ok()?.map_codepoint(ch))
+                .find_map(|r| {
+                    r.subtable(table.offset_data())
+                        .ok()?
+                        .map_codepoint(ch)
+                        .filter(|g| *g != GlyphId::NOTDEF)
+                })
         })
     }
 

@@ -4,7 +4,7 @@ use super::*;
 use crate::Group;
 use read_fonts::{
     FontRef, TableProvider,
-    tables::sbix::{GlyphData, HeaderFlags, Strike},
+    tables::sbix::{GlyphData, HeaderFlags, Sbix, Strike},
     types::GlyphId as Id,
 };
 use std::collections::{HashMap, HashSet};
@@ -75,17 +75,16 @@ impl<W: Write> Document<W> {
         }
         Ok(image)
     }
-}
 
-impl<W: Write> Page<'_, W> {
-    pub(super) fn sbix_glyph(
+    // Offsets are relative to the outline's lower left corner, or to
+    // the glyph origin in a font with no outlines.
+    pub(super) fn sbix_image(
         &mut self,
         font: FontId,
-        raw: &FontRef<'_>,
-        face: &Face<'_>,
+        table: &Sbix<'_>,
         gid: u16,
-    ) -> Result<Option<Group>> {
-        let table = raw.sbix().map_err(|_| invalid("invalid sbix table"))?;
+        units: f32,
+    ) -> Result<Option<(crate::ImageId, [f32; 4])>> {
         let mut best = None;
         // A font may omit the requested glyph in its largest strike.
         for (slot, strike) in table.strikes().iter().enumerate() {
@@ -106,7 +105,29 @@ impl<W: Write> Page<'_, W> {
         let Some((slot, strike, glyph)) = best else {
             return Ok(None);
         };
-        let scale = f32::from(face.units_per_em()) / f32::from(strike.ppem());
+        let scale = units / f32::from(strike.ppem());
+        let x = f32::from(glyph.origin_offset_x()) * scale;
+        let y = f32::from(glyph.origin_offset_y()) * scale;
+        let (id, w, h) = self.strike_image(font, slot, &strike, gid, glyph)?;
+        Ok(Some((id, [x, y, w as f32 * scale, h as f32 * scale])))
+    }
+}
+
+impl<W: Write> Page<'_, W> {
+    pub(super) fn sbix_glyph(
+        &mut self,
+        font: FontId,
+        raw: &FontRef<'_>,
+        face: &Face<'_>,
+        gid: u16,
+    ) -> Result<Option<Group>> {
+        let table = raw.sbix().map_err(|_| invalid("invalid sbix table"))?;
+        let Some((id, [dx, dy, w, h])) =
+            self.doc
+                .sbix_image(font, &table, gid, f32::from(face.units_per_em()))?
+        else {
+            return Ok(None);
+        };
         let overlay = table.flags().contains(HeaderFlags::DRAW_OUTLINES);
         let mut outline = outline::Outline::default();
         let bbox = if overlay {
@@ -114,12 +135,9 @@ impl<W: Write> Page<'_, W> {
         } else {
             face.glyph_bounding_box(GlyphId(gid))
         };
-        let x =
-            bbox.map_or(0., |b| f32::from(b.x_min)) + f32::from(glyph.origin_offset_x()) * scale;
-        let y =
-            bbox.map_or(0., |b| f32::from(b.y_min)) + f32::from(glyph.origin_offset_y()) * scale;
-        let (id, w, h) = self.doc.strike_image(font, slot, &strike, gid, glyph)?;
-        let rect = Rect::new(x, y, x + w as f32 * scale, y + h as f32 * scale);
+        let x = bbox.map_or(0., |b| f32::from(b.x_min)) + dx;
+        let y = bbox.map_or(0., |b| f32::from(b.y_min)) + dy;
+        let rect = Rect::new(x, y, x + w, y + h);
         let mut bounds = rect;
         if overlay && let Some(b) = bbox {
             bounds.x1 = bounds.x1.min(b.x_min.into());

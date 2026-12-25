@@ -233,13 +233,15 @@ fn sbix_image(alias: u16, tag: &[u8; 4], bytes: &[u8], flags: u16) -> Arc<Vec<u8
 
 #[test]
 fn circular_sbix_is_an_error() -> Test {
-    let mut doc = Document::new(Vec::new())?;
-    let id = doc.register_font(sbix(3), 0, &[])?;
-    let mut page = doc.start_page(100., 100.)?;
-    assert!(
-        page.draw_glyphs(id, 100., &[Glyph { id: 3, ..GLYPH }])
-            .is_err()
-    );
+    for data in [sbix(3), test_font::without_outlines(sbix(3))] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert!(
+            page.draw_glyphs(id, 100., &[Glyph { id: 3, ..GLYPH }])
+                .is_err()
+        );
+    }
     Ok(())
 }
 
@@ -295,15 +297,17 @@ fn sbix_positions_duplicates_and_missing_strikes() -> Test {
 
 #[test]
 fn sbix_checks_limits_before_embedding() -> Test {
-    let mut doc = Document::new(Vec::new())?;
-    let mut limits = yuba::ImageLimits::default();
-    limits.max_image_width = Some(3);
-    doc.set_glyph_image_limits(limits);
-    let id = doc.register_font(sbix(1), 0, &[])?;
-    let mut page = doc.start_page(100., 100.)?;
-    assert!(page.draw_glyphs(id, 100., &[GLYPH]).is_err());
-    drop(page);
-    assert_eq!(doc.stats().images, 0);
+    for data in [sbix(1), test_font::without_outlines(sbix(1))] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(3);
+        doc.set_glyph_image_limits(limits);
+        let id = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert!(page.draw_glyphs(id, 100., &[GLYPH]).is_err());
+        drop(page);
+        assert_eq!(doc.stats().images, 0);
+    }
     Ok(())
 }
 
@@ -320,10 +324,16 @@ fn sbix_jpeg_direct_and_outline_overlay() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let image = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 1), 0, &[])?;
     let overlay = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 3), 0, &[])?;
-    let mut page = doc.start_page(200., 100.)?;
+    let bitmap = doc.register_font(
+        test_font::without_outlines(sbix_image(1, b"jpg ", &jpeg, 1)),
+        0,
+        &[],
+    )?;
+    let mut page = doc.start_page(300., 100.)?;
     page.content().set_fill_rgb(0., 0., 1.);
     page.draw_glyphs(image, 100., &[GLYPH])?;
     page.draw_glyphs(overlay, 100., &[Glyph { x: 100., ..GLYPH }])?;
+    page.draw_glyphs(bitmap, 100., &[Glyph { x: 200., ..GLYPH }])?;
     page.finish()?;
     let bytes = doc.finish()?;
     assert_eq!(
@@ -335,9 +345,13 @@ fn sbix_jpeg_direct_and_outline_overlay() -> Test {
     assert!(bytes.windows(jpeg.len()).any(|w| w == jpeg));
     common::check_pixels(
         bytes,
-        200,
+        300,
         100,
-        &[(30, 70, [0, 255, 0]), (130, 70, [0, 0, 255])],
+        &[
+            (30, 70, [0, 255, 0]),
+            (130, 70, [0, 0, 255]),
+            (230, 70, [0, 255, 0]),
+        ],
         4,
     )
 }
@@ -1269,4 +1283,75 @@ fn cbdt_resolution_tracks_each_glyph_in_sparse_and_dense_indices() -> Test {
         }
     }
     Ok(())
+}
+
+#[test]
+fn bitmap_only_sbix_reuses_aliases_after_invisible_text() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::without_outlines(sbix(1)), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_invisible_clustered_glyphs(id, 100., [(0, GLYPH)])?;
+    p.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    for gid in [4, 3, 1] {
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[Glyph { id: gid, ..GLYPH }])?;
+        p.finish()?;
+        doc.clear_image_cache();
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_alloc = Some(0);
+        doc.set_glyph_image_limits(limits);
+    }
+    assert_eq!(doc.stats().images, 1);
+    let bytes = doc.finish()?;
+    assert!(String::from_utf8_lossy(&bytes).contains("/Subtype /Type3"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn bitmap_only_sbix_origins_and_extraction() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::without_outlines(sbix(1)), 0, &[])?;
+    let mut p = doc.start_page(300., 100.)?;
+    p.draw_glyphs(
+        id,
+        100.,
+        &[
+            GLYPH,
+            Glyph {
+                id: 3,
+                x: 100.,
+                text: "川",
+                ..GLYPH
+            },
+        ],
+    )?;
+    p.draw_glyph_outlines(
+        id,
+        100.,
+        [Glyph {
+            id: 4,
+            x: 200.,
+            ..GLYPH
+        }],
+    )?;
+    p.finish()?;
+    let pdf = doc.finish()?;
+    check_extraction(&pdf, "山川")?;
+    let red = [255, 0, 0];
+    common::check_pixels(
+        pdf,
+        300,
+        100,
+        &[
+            (15, 70, [255; 3]),
+            (25, 85, red),
+            (105, 75, red),
+            (105, 85, [255; 3]),
+            (205, 75, [255; 3]),
+            (215, 95, red),
+        ],
+        2,
+    )
 }

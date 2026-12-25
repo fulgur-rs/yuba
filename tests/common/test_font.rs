@@ -202,17 +202,23 @@ pub fn bitmap_fixture(
         let (ebdt, eblc) = strike(2, 1, 1, &[0xf0; 4]);
         tables.extend([(b"EBDT", ebdt), (b"EBLC", eblc)]);
     }
-    let mut data = fixture(tables);
-    if !scalable {
-        // Hide the outline table without changing directory order.
-        let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
-        let record = Arc::make_mut(&mut data)[12..12 + 16 * count]
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .find(|r| &r[..4] == b"glyf")
-            .unwrap();
-        record[..4].copy_from_slice(b"gzzz");
+    let data = fixture(tables);
+    if scalable {
+        data
+    } else {
+        without_outlines(data)
     }
+}
+
+pub fn without_outlines(mut data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    // Hide the outline table without changing directory order.
+    let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let record = Arc::make_mut(&mut data)[12..12 + 16 * count]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|r| &r[..4] == b"glyf")
+        .unwrap();
+    record[..4].copy_from_slice(b"gzzz");
     data
 }

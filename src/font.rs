@@ -1343,6 +1343,11 @@ impl<W: Write> Page<'_, W> {
     }
 }
 impl Font {
+    #[cfg(feature = "svg")]
+    pub(crate) fn source_data(&self) -> &FontData {
+        &self.data
+    }
+
     pub(crate) fn used_glyphs(&self) -> u64 {
         match &self.encoding {
             Encoding::Outline(map) => u64::from(map.num_gids().saturating_sub(1)),

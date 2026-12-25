@@ -14,6 +14,8 @@ By default, `Metadata::created` supplies both creation and modification times. U
 
 Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
 
+When XMP is enabled, standard and custom text must use XML 1.0 characters. Yuba escapes markup and accepts tabs, line breaks and supplementary Unicode characters. A NUL or another forbidden character returns `InvalidData` before Yuba submits a candidate for verification or writes the final index. Discard any bytes already streamed. This check also applies in report mode. Info-only output does not require XML-compatible text.
+
 Yuba builds the XML packet in memory. Large packets are written in blocks, including ASCII85 output and output sent to a verifier. With automatic IDs, the temporary XML used to compute the ID is released before building the final packet. Use `doc.set_custom_xmp_limit(Some(bytes))` to bound application-defined properties. This budget excludes standard fields such as the title and description.
 
 Use `doc.set_version_id("revision 2")?` to label a revision in XMP independently of the PDF format version and generated identifiers. Set `doc.set_trapped(true)` if print trapping was applied, or pass `false` if it was skipped. Leave the status unset when unknown. PDF 1.x records trapping in Info and optionally in XMP. PDF 2.0 records it only in XMP.

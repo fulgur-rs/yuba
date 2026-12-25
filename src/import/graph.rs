@@ -163,9 +163,14 @@ impl Graph<'_> {
             }
             Object::Dictionary(d) => self.collect_dict(doc, d, queue, depth, |_| false)?,
             Object::Integer(i) => {
-                i32::try_from(*i).map_err(malformed)?;
+                // pdf-writer tracks integer limits using the signed absolute value.
+                if i32::try_from(*i).map_err(malformed)? == i32::MIN {
+                    return Err(invalid("unencodable PDF integer"));
+                }
             }
-            Object::Real(r) if !r.is_finite() => return Err(invalid("non-finite PDF number")),
+            Object::Real(r) if !encodable_coordinate(*r) => {
+                return Err(invalid("unencodable PDF real"));
+            }
             Object::Stream(_) => return Err(invalid("direct PDF stream")),
             _ => {}
         }

@@ -120,4 +120,7 @@ These optional limits apply to content and resource streams, including streams c
 
 These limits exclude input parsing and decoder working memory. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85, Brotli or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
+
+When copying resource dictionaries, Yuba accepts integers from −2,147,483,647 to 2,147,483,647. It rejects nonfinite reals and values that round to ±2,147,483,648 as `f32`, including computed form matrix entries and placement scales. These checks reflect the numeric encoding limits of pdf-writer 0.14. They do not inspect drawing instructions inside imported streams.
+
 Import skips annotations, bookmarks and document tags. It does not sanitize unsafe content.

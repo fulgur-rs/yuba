@@ -375,3 +375,27 @@ fn sweep_interval_controls_color_and_coverage() -> Result<(), Box<dyn std::error
         9,
     )
 }
+
+#[test]
+fn dense_groups_reuse_both_borrowed_ramps() -> std::io::Result<()> {
+    let mut doc = Document::new(std::io::sink())?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Blue"), Color::Rgb(0, 0, 255))?;
+    let stops: Vec<_> = (0..=1024)
+        .map(|i| (i as f32 / 1024., i as u8, (i * 31) as u8))
+        .collect();
+    for shape in [AXIS, Gradient::Sweep([60., 20., 0.])] {
+        let colors: Vec<_> = stops.iter().map(|&(x, t, _)| (x, t)).collect();
+        let mask: Vec<_> = stops.iter().map(|&(x, _, a)| (x, Color::Gray(a))).collect();
+        doc.register_spot_gradient(&ink, shape, &colors)?;
+        doc.register_gradient(shape, &mask)?;
+        let before = doc.stats().cached_gradients;
+        let mut page = doc.start_page(120., 40.)?;
+        let group =
+            page.create_spot_gradient_group(&ink, shape, &stops, GradientSpread::Pad, row(0.))?;
+        page.draw_group(&group)?;
+        page.finish()?;
+        assert_eq!(doc.stats().cached_gradients, before);
+    }
+    doc.finish()?;
+    Ok(())
+}

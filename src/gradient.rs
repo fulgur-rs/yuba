@@ -106,6 +106,31 @@ impl StopColor for u8 {
     }
 }
 
+// A cheap, borrowed view. A transparency group reads two different
+// channels of the same caller-owned slice, including during subdivision.
+trait Stops: Copy {
+    type Sample: StopColor;
+    fn len(self) -> usize;
+    fn at(self, index: usize) -> (f32, Self::Sample);
+    fn slice(self, range: std::ops::Range<usize>) -> Self;
+    fn pairs(self) -> impl ExactSizeIterator<Item = [(f32, Self::Sample); 2]> {
+        (1..self.len()).map(move |i| [self.at(i - 1), self.at(i)])
+    }
+}
+
+impl<C: StopColor> Stops for &[(f32, C)] {
+    type Sample = C;
+    fn len(self) -> usize {
+        <[_]>::len(self)
+    }
+    fn at(self, index: usize) -> (f32, C) {
+        self[index]
+    }
+    fn slice(self, range: std::ops::Range<usize>) -> Self {
+        &self[range]
+    }
+}
+
 fn components(color: impl StopColor) -> impl Iterator<Item = f32> {
     let (values, n) = color.samples();
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)
@@ -322,7 +347,7 @@ impl<W: Write> Document<W> {
     fn register_spread(
         &mut self,
         geometry: GradientGeometry,
-        stops: &[(f32, impl StopColor)],
+        stops: impl Stops,
         spread: GradientSpread,
         bounds: crate::geom::Rect,
         space: Option<Override>,
@@ -341,7 +366,7 @@ impl<W: Write> Document<W> {
     fn register_shading(
         &mut self,
         shape: Gradient,
-        stops: &[(f32, impl StopColor)],
+        stops: impl Stops,
         periods: Option<spread::Periods>,
         space: Option<Override>,
     ) -> Result<GradientId> {
@@ -461,7 +486,7 @@ impl<W: Write> Document<W> {
             id
         } else {
             let mut segments = Vec::with_capacity(stops.len() - 1);
-            let spans = || stops.windows(2).filter(|pair| pair[0].0 < pair[1].0);
+            let spans = || stops.pairs().filter(|pair| pair[0].0 < pair[1].0);
             for pair in spans() {
                 let id = self.reserve()?;
                 self.object(id, |chunk| {
@@ -711,14 +736,14 @@ impl<W: Write> Page<'_, W> {
 // Fill the caller's buffer and return whether another block follows.
 // At most 32 extra subdivisions per turn and 65 bytes per CMYK patch
 // keep each block below 36 KiB. Carry the shared edge across blocks.
-fn sweep_blocks(start: f32, stops: &[(f32, impl StopColor)]) -> impl FnMut(&mut Vec<u8>) -> bool {
+fn sweep_blocks(start: f32, stops: impl Stops) -> impl FnMut(&mut Vec<u8>) -> bool {
     let angle = f64::from(start).rem_euclid(360.).to_radians();
     let point = move |t: f64| {
         let (y, x) = (angle + t * std::f64::consts::TAU).sin_cos();
         [x, y]
     };
     let mut a = point(0.);
-    let mut pairs = stops.windows(2);
+    let mut pairs = stops.pairs();
     move |data| {
         for pair in pairs.by_ref().take(512) {
             let (from, n) = pair[0].1.samples();
@@ -759,7 +784,7 @@ fn sweep_blocks(start: f32, stops: &[(f32, impl StopColor)]) -> impl FnMut(&mut 
 
 fn shading_key<'a>(
     shape: &'a Gradient,
-    stops: &[(f32, impl StopColor)],
+    stops: impl Stops,
     periods: Option<&spread::Periods>,
     space: Option<Override>,
     anti_alias: bool,
@@ -779,12 +804,12 @@ fn shading_key<'a>(
         .copied()
         .all(crate::writer::encodable_coordinate)
         || stops.len() < 2
-        || stops[0].0 != 0.
-        || stops.last().unwrap().0 != 1.
+        || stops.at(0).0 != 0.
+        || stops.at(stops.len() - 1).0 != 1.
     {
         return Err(invalid("invalid gradient coordinates or endpoints"));
     }
-    let count = stops[0].1.samples().1;
+    let count = stops.at(0).1.samples().1;
     let mut hash = blake3::Hasher::new();
     // Hash the calculator inputs separately from the geometry that
     // places it. Sweep angles and radial cone parameters affect the code.
@@ -813,7 +838,8 @@ fn shading_key<'a>(
         hash.update(&[0]);
     }
     let mut previous = -1.;
-    for &(offset, color) in stops {
+    for i in 0..stops.len() {
+        let (offset, color) = stops.at(i);
         let (bytes, n) = color.samples();
         if !offset.is_finite()
             || offset < previous

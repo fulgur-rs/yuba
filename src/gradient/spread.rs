@@ -1,4 +1,4 @@
-use super::{Gradient, StopColor, invalid};
+use super::{Gradient, StopColor, Stops, invalid};
 use crate::geom::Rect;
 use std::io::{Result, Write};
 
@@ -229,7 +229,7 @@ impl Periods {
 
 pub(super) fn function(
     code: &mut impl Write,
-    stops: &[(f32, impl StopColor)],
+    stops: impl Stops,
     periods: Option<&Periods>,
 ) -> Result<()> {
     code.write_all(b"{ ")?;
@@ -252,8 +252,8 @@ pub(super) fn function(
         let chunk = spans.div_ceil(groups);
         for start in (0..stops.len() - 1).step_by(chunk) {
             let end = (start + chunk).min(stops.len() - 1);
-            let limit = stops[end].0;
-            if limit == stops[start].0 {
+            let limit = stops.at(end).0;
+            if limit == stops.at(start).0 {
                 continue;
             }
             if end == stops.len() - 1 {
@@ -261,7 +261,7 @@ pub(super) fn function(
             } else {
                 write!(code, "dup {limit} lt {{ ")?;
             }
-            interpolate(code, &stops[start..=end], depth)?;
+            interpolate(code, stops.slice(start..end + 1), depth)?;
             // The coordinate is in [0, 1]. Leave a sentinel above the
             // result so every subsequent guard skips its clause.
             code.write_all(b"2 } if ")?;
@@ -285,19 +285,19 @@ fn width(code: &mut impl Write, start: f32, end: f32) -> Result<()> {
 // Each branch consumes one coordinate and returns the color components.
 // Split overlapping slices at a shared stop. An all-equal half contains
 // no intervals, but its shared endpoint preserves the hard edge.
-fn interpolate(code: &mut impl Write, stops: &[(f32, impl StopColor)], depth: u8) -> Result<()> {
+fn interpolate(code: &mut impl Write, stops: impl Stops, depth: u8) -> Result<()> {
     if depth == 0 && stops.len() > 2 {
         return select_interval(code, stops);
     }
     if stops.len() > 2 {
         let mid = (stops.len() - 1) / 2;
-        let left = &stops[..=mid];
-        let right = &stops[mid..];
-        let split = stops[mid].0;
-        if split == stops[0].0 {
+        let left = stops.slice(0..mid + 1);
+        let right = stops.slice(mid..stops.len());
+        let split = stops.at(mid).0;
+        if split == stops.at(0).0 {
             return interpolate(code, right, depth);
         }
-        if split == stops[stops.len() - 1].0 {
+        if split == stops.at(stops.len() - 1).0 {
             return interpolate(code, left, depth);
         }
         write!(code, "dup {split} lt {{ ")?;
@@ -306,7 +306,7 @@ fn interpolate(code: &mut impl Write, stops: &[(f32, impl StopColor)], depth: u8
         interpolate(code, right, depth - 1)?;
         return code.write_all(b"} ifelse ");
     }
-    let pair = stops;
+    let pair = [stops.at(0), stops.at(1)];
     let (a, n) = pair[0].1.samples();
     let (b, _) = pair[1].1.samples();
     write!(code, "{} sub ", pair[0].0)?;
@@ -332,11 +332,11 @@ fn interpolate(code: &mut impl Write, stops: &[(f32, impl StopColor)], depth: u8
 // At a leaf, choose the last interval starting at or before x. Keep
 // the coordinate and one tuple of interpolation operands on the stack.
 // A zero-width interval never contributes, even at a hard edge.
-fn select_interval(code: &mut impl Write, stops: &[(f32, impl StopColor)]) -> Result<()> {
-    let n = stops[0].1.samples().1;
+fn select_interval(code: &mut impl Write, stops: impl Stops) -> Result<()> {
+    let n = stops.at(0).1.samples().1;
     let tuple = 2 * n + 2;
     let both = 2 * tuple;
-    for (i, pair) in stops.windows(2).filter(|p| p[0].0 < p[1].0).enumerate() {
+    for (i, pair) in stops.pairs().filter(|p| p[0].0 < p[1].0).enumerate() {
         let (a, _) = pair[0].1.samples();
         let (b, _) = pair[1].1.samples();
         for j in (0..n).rev() {

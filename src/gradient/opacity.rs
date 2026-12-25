@@ -6,6 +6,29 @@ use crate::{
 };
 use std::io::{Result, Write};
 
+#[derive(Clone, Copy)]
+struct Layer<'a, C, F> {
+    stops: &'a [(f32, C, u8)],
+    sample: F,
+}
+
+impl<C: Copy, F: Fn(C, u8) -> Color + Copy> super::Stops for Layer<'_, C, F> {
+    type Sample = Color;
+    fn len(self) -> usize {
+        self.stops.len()
+    }
+    fn at(self, index: usize) -> (f32, Color) {
+        let (x, color, alpha) = self.stops[index];
+        (x, (self.sample)(color, alpha))
+    }
+    fn slice(self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            stops: &self.stops[range],
+            ..self
+        }
+    }
+}
+
 impl<W: Write> Page<'_, W> {
     /// Create a reusable vector gradient clipped to a rectangle in local PDF coordinates.
     /// Each stop contains a position, color and opacity (0 transparent, 255 opaque).
@@ -71,7 +94,7 @@ impl<W: Write> Page<'_, W> {
         stops: &[(f32, C, u8)],
         spread: GradientSpread,
         bounds: Rect,
-        sample: impl Fn(C) -> Color,
+        sample: impl Fn(C) -> Color + Copy,
         space: Option<super::Override>,
     ) -> Result<Group> {
         let settings = PageSettings::new(PageBox::new(
@@ -82,13 +105,13 @@ impl<W: Write> Page<'_, W> {
         ));
         settings.validate()?;
         let &(_, _, alpha) = stops.first().ok_or_else(|| invalid("empty gradient"))?;
-        let mut ramp: Vec<_> = stops
-            .iter()
-            .map(|&(pos, color, _)| (pos, sample(color)))
-            .collect();
+        let ramp = Layer {
+            stops,
+            sample: |color, _| sample(color),
+        };
         let color = self
             .doc
-            .register_spread(geometry, &ramp, spread, bounds, space)?;
+            .register_spread(geometry, ramp, spread, bounds, space)?;
         let path = PathBuilder::from_rect(bounds);
         let shading_group = |doc: &mut crate::Document<W>, id, options| {
             let mut layer = Page::new(doc, settings);
@@ -99,10 +122,14 @@ impl<W: Write> Page<'_, W> {
         let style = if stops.iter().all(|s| s.2 == alpha) {
             (alpha != 255).then(|| Transparency::opacity(f32::from(alpha) / 255.))
         } else {
-            for (entry, stop) in ramp.iter_mut().zip(stops) {
-                entry.1 = self.doc.colors.mask_sample(stop.2);
-            }
-            let opacity = self.register_gradient_with_spread(geometry, &ramp, spread, bounds)?;
+            let colors = self.doc.colors;
+            let coverage = Layer {
+                stops,
+                sample: |_, a| colors.mask_sample(a),
+            };
+            let opacity = self
+                .doc
+                .register_spread(geometry, coverage, spread, bounds, None)?;
             let mask = shading_group(self.doc, opacity, GroupOptions::default())?;
             Some(Transparency {
                 mask: Some((mask, MaskType::Luminosity)),

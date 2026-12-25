@@ -42,6 +42,45 @@ impl<W: Write> Writer<W> {
         })
     }
 
+    /// Generate successive blocks in one reusable buffer. The producer
+    /// returns true if more input remains, even when this block is empty.
+    pub(crate) fn write_blocks(
+        &mut self,
+        id: pdf_writer::Ref,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>, bool),
+        mut next: impl FnMut(&mut Vec<u8>) -> bool,
+    ) -> Result<()> {
+        let mut block = Vec::new();
+        let mut more = next(&mut block);
+        if !more {
+            return self.write_payload(id, &block, false, dict);
+        }
+        let ascii = self.ascii;
+        self.stream_at(
+            id,
+            |d| dict(d, ascii),
+            |out| {
+                let mut encoder = ascii.then(Ascii85::new);
+                loop {
+                    if let Some(e) = &mut encoder {
+                        e.push(out, &block)?;
+                    } else {
+                        out.write_all(&block)?;
+                    }
+                    if !more {
+                        break;
+                    }
+                    block.clear();
+                    more = next(&mut block);
+                }
+                if let Some(e) = encoder {
+                    e.finish(out)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     pub(crate) fn stream_data<'a>(&self, bytes: &'a [u8]) -> Result<StreamData<'a>> {
         i32::try_from(bytes.len()).map_err(|_| invalid("stream too long"))?;
         if self.ascii && !bytes.is_ascii() {
@@ -149,7 +188,6 @@ impl Ascii85 {
         }
     }
 
-    #[cfg(feature = "flpdf")]
     pub(crate) fn push(&mut self, out: &mut dyn Write, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
             let n = bytes.len().min(BLOCK - self.used);
@@ -192,7 +230,6 @@ fn copy_ascii85(mut input: impl std::io::Read, out: &mut dyn Write) -> Result<()
     }
 }
 
-#[cfg(feature = "flpdf")]
 #[test]
 fn push_ascii85_handles_partial_groups_across_callbacks() -> Result<()> {
     let mut bytes = vec![0; BLOCK + 3];

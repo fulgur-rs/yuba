@@ -324,23 +324,24 @@ impl<W: Write> Document<W> {
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
             Gradient::Sweep([_, _, start]) => {
-                let mesh_bytes = sweep_mesh(start, stops);
-                let data = self.writer.stream_data(&mesh_bytes)?;
                 let id = self.reserve()?;
-                self.object(id, |chunk| {
-                    let mut mesh = chunk.stream_shading(id, data.bytes());
-                    data.filters(&mut mesh, None);
-                    mesh.shading_type(pdf_writer::writers::StreamShadingType::CoonsPatch)
-                        .bits_per_coordinate(16)
-                        .bits_per_component(8)
-                        .bits_per_flag(8)
-                        .decode(
-                            [-1., 1., -1., 1.]
+                let header = |mesh: &mut pdf_writer::Dict<'_>, ascii| {
+                    crate::stream_data::filters(mesh, ascii, None);
+                    mesh.pair(Name(b"ShadingType"), 6)
+                        .pair(Name(b"BitsPerCoordinate"), 16)
+                        .pair(Name(b"BitsPerComponent"), 8)
+                        .pair(Name(b"BitsPerFlag"), 8)
+                        .insert(Name(b"Decode"))
+                        .array()
+                        .items(
+                            [-1_f32, 1., -1., 1.]
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    write_space(&mut mesh);
-                })?;
+                    write_space(mesh);
+                };
+                self.writer
+                    .write_blocks(id, header, sweep_blocks(start, stops))?;
                 self.gradients.insert(key, id);
                 self.colors_locked = true;
                 return Ok(handle(id));
@@ -586,46 +587,53 @@ impl<W: Write> Page<'_, W> {
 // A unit fan of degenerate Coons patches. Only the angular coordinate
 // changes color. Each chord covers at most 1/32 turn, so the mesh is
 // independent of the page size and can be shared between different clips.
-fn sweep_mesh(start: f32, stops: &[(f32, impl StopColor)]) -> Vec<u8> {
-    let mut data = Vec::new();
+// Fill the caller's buffer and return whether another block follows.
+// At most 32 extra subdivisions per turn and 65 bytes per CMYK patch
+// keep each block below 36 KiB. Carry the shared edge across blocks.
+fn sweep_blocks(start: f32, stops: &[(f32, impl StopColor)]) -> impl FnMut(&mut Vec<u8>) -> bool {
     let angle = f64::from(start).rem_euclid(360.).to_radians();
-    let point = |t: f64| {
+    let point = move |t: f64| {
         let (y, x) = (angle + t * std::f64::consts::TAU).sin_cos();
         [x, y]
     };
     let mut a = point(0.);
-    for pair in stops.windows(2) {
-        let (from, n) = pair[0].1.samples();
-        let (to, _) = pair[1].1.samples();
-        let base = f64::from(pair[0].0);
-        let span = f64::from(pair[1].0) - base;
-        let steps = (span * 32.).ceil() as u32;
-        for i in 0..steps {
-            let u = f64::from(i) / f64::from(steps);
-            let v = f64::from(i + 1) / f64::from(steps);
-            let b = point(base + span * v);
-            data.push(0);
-            // Twelve control points around center -> a -> b -> center.
-            let center = [0., 0.];
-            for (p, q) in [(center, a), (a, b), (b, center), (center, center)] {
-                for j in 0..3 {
-                    for k in 0..2 {
-                        let c = p[k] + (q[k] - p[k]) * f64::from(j) / 3.;
-                        data.extend_from_slice(
-                            &(((c + 1.) * 32767.5).round() as u16).to_be_bytes(),
+    let mut pairs = stops.windows(2);
+    move |data| {
+        for pair in pairs.by_ref().take(512) {
+            let (from, n) = pair[0].1.samples();
+            let (to, _) = pair[1].1.samples();
+            let base = f64::from(pair[0].0);
+            let span = f64::from(pair[1].0) - base;
+            let steps = (span * 32.).ceil() as u32;
+            for i in 0..steps {
+                let u = f64::from(i) / f64::from(steps);
+                let v = f64::from(i + 1) / f64::from(steps);
+                let b = point(base + span * v);
+                data.push(0);
+                // Twelve control points around center -> a -> b -> center.
+                let center = [0., 0.];
+                for (p, q) in [(center, a), (a, b), (b, center), (center, center)] {
+                    for j in 0..3 {
+                        for k in 0..2 {
+                            let c = p[k] + (q[k] - p[k]) * f64::from(j) / 3.;
+                            data.extend_from_slice(
+                                &(((c + 1.) * 32767.5).round() as u16).to_be_bytes(),
+                            );
+                        }
+                    }
+                }
+                for t in [u, u, v, v] {
+                    for k in 0..n {
+                        data.push(
+                            (f64::from(from[k]) * (1. - t) + f64::from(to[k]) * t).round() as u8,
                         );
                     }
                 }
+                a = b;
             }
-            for t in [u, u, v, v] {
-                for k in 0..n {
-                    data.push((f64::from(from[k]) * (1. - t) + f64::from(to[k]) * t).round() as u8);
-                }
-            }
-            a = b;
         }
+        pairs.len() != 0
     }
-    data
 }
 
 fn shading_key<'a>(

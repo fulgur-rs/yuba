@@ -99,22 +99,64 @@ impl Parents {
     }
 }
 
+// Logical order may only be available at EOF. A fully deferred page
+// needs no owner slots until the first assignment. MCIDs fit in i32,
+// so the number of marks (including MCID zero) fits in u32.
 pub(super) struct PendingPage {
     pub array: Ref,
-    pub parents: Parents,
+    count: u32,
+    partial: Option<Box<Parents>>,
 }
 
 impl PendingPage {
-    pub fn write(self, w: &mut Writer<impl Write>) -> Result<()> {
-        debug_assert!(self.parents.complete());
-        match self.parents.slots {
-            Slots::Empty => w.references(self.array, std::iter::empty::<Ref>()),
+    pub fn new(array: Ref, parents: Parents) -> Self {
+        Self {
+            array,
+            count: parents.len() as u32,
+            partial: (!matches!(parents.slots, Slots::Empty)).then(|| Box::new(parents)),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.partial.as_deref().map_or(0, Parents::bytes)
+    }
+
+    pub fn assign(&mut self, index: usize, id: Ref) -> Result<Option<Parents>> {
+        if index >= self.count as usize {
+            return Err(invalid("MCID outside pending parent array"));
+        }
+        // A single deferred mark can go straight to the writer.
+        if self.count == 1 {
+            let mut parents = Parents::default();
+            parents.push(id);
+            return Ok(Some(parents));
+        }
+        let parents = self.partial.get_or_insert_with(|| {
+            Box::new(Parents {
+                slots: Slots::Empty,
+                remaining: self.count as usize,
+            })
+        });
+        parents.assign(index, id)?;
+        Ok(if parents.complete() {
+            self.partial.take().map(|parents| *parents)
+        } else {
+            None
+        })
+    }
+}
+
+impl Parents {
+    pub fn write(self, array: Ref, w: &mut Writer<impl Write>) -> Result<()> {
+        debug_assert!(self.complete());
+        match self.slots {
+            Slots::Empty => w.references(array, std::iter::empty::<Ref>()),
             Slots::Run { start, end, owner } => {
                 debug_assert_eq!(start, 0);
-                w.references(self.array, std::iter::repeat_n(owner, end as usize))
+                w.references(array, std::iter::repeat_n(owner, end as usize))
             }
             Slots::Dense(slots) => w.references(
-                self.array,
+                array,
                 slots
                     .into_iter()
                     .map(|id| id.expect("all parents assigned")),
@@ -130,7 +172,30 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn inline_range_does_not_grow_the_pending_index() {
+        assert!(size_of::<PendingPage>() <= 16);
         assert!(size_of::<Parents>() <= size_of::<(Vec<Option<Ref>>, usize)>());
+    }
+
+    #[test]
+    fn fully_deferred_pages_store_only_a_count_until_partially_assigned() {
+        let owner = Ref::new(2);
+        for count in [1, 2, 100] {
+            let mut parents = Parents::default();
+            for _ in 0..count {
+                parents.defer();
+            }
+            let mut pending = PendingPage::new(Ref::new(1), parents);
+            assert!(pending.partial.is_none());
+            assert!(pending.assign(count, owner).is_err());
+            for index in (1..count).rev() {
+                assert!(pending.assign(index, owner).unwrap().is_none());
+                assert!(pending.partial.is_some());
+            }
+            let complete = pending.assign(0, owner).unwrap().unwrap();
+            assert_eq!(complete.len(), count);
+            assert!(complete.complete());
+            assert!(pending.partial.is_none());
+        }
     }
 
     #[test]

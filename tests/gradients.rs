@@ -791,3 +791,363 @@ fn full_pattern_index_updates_one_transform_without_evicting_others() -> std::io
     );
     Ok(())
 }
+
+struct BoundedSink(Vec<u8>);
+impl std::io::Write for BoundedSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        assert!(bytes.len() <= 65536, "write of {} bytes", bytes.len());
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn std::error::Error>> {
+    let stops: Vec<_> = (0..=4097)
+        .map(|i| (i as f32 / 4097., Color::Rgb(i as u8, 20, 40)))
+        .collect();
+    let shape = Gradient::Sweep([50., 50., 30.]);
+    let mut expected = None;
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?
+        } else {
+            Document::new(BoundedSink(Vec::new()))?
+        };
+        let id = doc.register_gradient(shape, &stops)?;
+        assert_eq!(id, doc.register_gradient(shape, &stops)?);
+        let mut page = doc.start_page(100., 100.)?;
+        let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 100.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+        page.finish()?;
+        let pdf = doc.finish()?.0;
+        assert!(!ascii || pdf.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(pdf),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut meshes = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream"
+                || obj
+                    .try_get_stream_dict()?
+                    .try_get_key(b"/ShadingType")?
+                    .as_integer()
+                    != Some(6)
+            {
+                continue;
+            }
+            meshes += 1;
+            let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+            assert_eq!(data.len(), 4097 * 61);
+            for (i, patch) in data.as_chunks::<61>().0.iter().enumerate() {
+                assert_eq!(patch[0], 0);
+                if i > 0 {
+                    // The end of the previous arc is the start of the next one.
+                    let end = (i - 1) * 61 + 25;
+                    assert_eq!(&patch[13..17], &data[end..end + 4]);
+                }
+                assert_eq!(&patch[49..52], &[i as u8, 20, 40]);
+                assert_eq!(&patch[58..], &[(i + 1) as u8, 20, 40]);
+            }
+            let hash = blake3::hash(&data);
+            assert_eq!(*expected.get_or_insert(hash), hash);
+        }
+        assert_eq!(meshes, 1);
+    }
+    let mut short = vec![0; 80000];
+    let mut doc = Document::new(short.as_mut_slice())?;
+    assert_eq!(
+        doc.register_gradient(shape, &stops).unwrap_err().kind(),
+        std::io::ErrorKind::WriteZero
+    );
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn periodic_gradient_streams_the_calculator_with_hard_stops() -> std::io::Result<()> {
+    let mut stops = Vec::new();
+    for i in 0..=2048 {
+        let pos = i as f32 / 2048.;
+        stops.push((pos, Color::Gray(0)));
+        if i > 0 && i < 2048 {
+            stops.extend([(pos, Color::Gray(100)), (pos, Color::Gray(255))]);
+        }
+    }
+    let shape = Gradient::Linear([0., 0., 100., 0.]);
+    let mut doc = Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?;
+    let id = doc.register_repeating_gradient(shape, 0.0..0.5, &stops)?;
+    assert_eq!(
+        id,
+        doc.register_repeating_gradient(shape, 0.0..0.5, &stops)?
+    );
+    doc.start_page(100., 100.)?.finish()?;
+    let bytes = doc.finish()?.0;
+    let pdf = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(pdf.matches("/FunctionType 4").count(), 1);
+    assert!(pdf.matches('{').count() <= 1025);
+    assert_eq!(pdf.matches("255 -255 ").count(), 2047);
+    assert!(!pdf.contains(" 0 div "));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn large_periodic_gradient_renders_both_sides_of_a_hard_edge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let mut stops = Vec::new();
+    for i in 0..=8192 {
+        let pos = i as f32 / 8192.;
+        if i == 4096 {
+            stops.push((pos, red));
+            // An entire block of coincident stops contains no paintable intervals.
+            stops.extend(std::iter::repeat_n((pos, Color::Rgb(0, 255, 0)), 512));
+        }
+        stops.push((pos, if i < 4096 { red } else { blue }));
+    }
+    let mut doc = Document::new(Vec::new())?;
+    let id =
+        doc.register_repeating_gradient(Gradient::Linear([0., 0., 100., 0.]), 0.0..0.5, &stops)?;
+    let mut page = doc.start_page(100., 20.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 20.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        20,
+        &[
+            (10, 10, [255, 0, 0]),
+            (35, 10, [0, 0, 255]),
+            (60, 10, [255, 0, 0]),
+            (85, 10, [0, 0, 255]),
+        ],
+        0,
+    )
+}
+
+#[test]
+fn failed_calculator_write_is_not_retried() -> std::io::Result<()> {
+    struct Broken(bool);
+    impl std::io::Write for Broken {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            assert!(!self.0, "retry after sink failure");
+            if data.len() > 32 * 1024 {
+                self.0 = true;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut doc = Document::new(Broken(false))?;
+    let stops: Vec<_> = (0..=2048)
+        .map(|i| (i as f32 / 2048., Color::Gray(i as u8)))
+        .collect();
+    let shape = Gradient::Linear([0., 0., 100., 0.]);
+    let err = doc
+        .register_repeating_gradient(shape, 0.0..0.5, &stops)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn large_periodic_gradient_interpolates_all_channels() -> Result<(), Box<dyn std::error::Error>> {
+    let stops: Vec<_> = (0..=1024)
+        .map(|i| {
+            let t = i as f32 / 1024.;
+            let v = (t * 255.).round() as u8;
+            (t, Color::Rgb(v, 255 - v, v / 2))
+        })
+        .collect();
+    let mut doc = Document::new(Vec::new())?;
+    let id =
+        doc.register_repeating_gradient(Gradient::Linear([0., 0., 400., 0.]), 0.0..0.5, &stops)?;
+    let mut page = doc.start_page(400., 10.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 400., 10.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        400,
+        10,
+        &[
+            (25, 5, [32, 223, 16]),
+            (100, 5, [128, 127, 64]),
+            (375, 5, [223, 32, 111]),
+        ],
+        2,
+    )
+}
+
+fn dense_pad_pdf(ascii: bool) -> std::io::Result<Vec<u8>> {
+    let mut doc = if ascii {
+        Document::new_ascii(BoundedSink(Vec::new()), (1, 4))?
+    } else {
+        Document::with_header(BoundedSink(Vec::new()), (1, 4), false)?
+    };
+    let stops: Vec<_> = (0..=4096)
+        .map(|i| {
+            let t = i as f32 / 4096.;
+            let v = (255. * t).round() as u8;
+            (t, Color::Rgb(255 - v, 0, v))
+        })
+        .collect();
+    let axis = Gradient::Linear([50., 0., 150., 0.]);
+    let linear = doc.register_gradient(axis, &stops)?;
+    assert_eq!(doc.register_gradient(axis, &stops)?, linear);
+    let radial =
+        doc.register_gradient(Gradient::Radial([100., 50., 10., 100., 50., 90.]), &stops)?;
+    let mut page = doc.start_page(200., 120.)?;
+    let rect = |y, h| PathBuilder::from_rect(Rect::from_xywh(0., y, 200., h).unwrap());
+    page.fill_gradient(linear, &rect(100., 20.), FillRule::NonZero)?;
+    page.fill_gradient(radial, &rect(0., 100.), FillRule::NonZero)?;
+    page.finish()?;
+    Ok(doc.finish()?.0)
+}
+
+#[test]
+fn dense_pad_avoids_oversized_pdf14_arrays() -> std::io::Result<()> {
+    for ascii in [false, true] {
+        let bytes = dense_pad_pdf(ascii)?;
+        assert!(!ascii || bytes.is_ascii());
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(pdf.matches("/FunctionType 4").count(), 1);
+        assert_eq!(pdf.matches("/Extend [true true]").count(), 2);
+        assert!(!pdf.contains("/Encode ["));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn dense_pad_preserves_extended_endpoint_colors() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        dense_pad_pdf(true)?,
+        200,
+        120,
+        &[
+            (10, 10, [255, 0, 0]),
+            (100, 10, [128, 0, 128]),
+            (190, 10, [0, 0, 255]),
+            (100, 70, [255, 0, 0]),
+            (150, 70, [128, 0, 128]),
+            (195, 70, [0, 0, 255]),
+        ],
+        3,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn narrow_final_interval_reaches_the_exact_pad_color() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut stops: Vec<_> = (0..1024)
+        .map(|i| (i as f32 / 1024., Color::Rgb(255, 0, 0)))
+        .collect();
+    stops.push((1. - 1. / 131072., Color::Rgb(255, 0, 0)));
+    stops.push((1., Color::Rgb(0, 0, 255)));
+    let id = doc.register_gradient(Gradient::Linear([10., 0., 40., 0.]), &stops)?;
+    let mut p = doc.start_page(50., 10.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 50., 10.).unwrap());
+    p.fill_gradient(id, &path, FillRule::NonZero)?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        50,
+        10,
+        &[(5, 5, [255, 0, 0]), (45, 5, [0, 0, 255])],
+        0,
+    )
+}
+
+#[test]
+fn compressed_gradients_round_trip_in_both_encodings() -> Result<(), Box<dyn std::error::Error>> {
+    let mut reference = None;
+    for (ascii, compress) in [(false, false), (false, true), (true, true)] {
+        let mut doc = if ascii {
+            Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?
+        } else {
+            Document::new(BoundedSink(Vec::new()))?
+        };
+        doc.compress_content(compress);
+        for n in [2, 4097] {
+            let stops: Vec<_> = (0..=n)
+                .map(|i| (i as f32 / n as f32, Color::Rgb(i as u8, 20, 40)))
+                .collect();
+            doc.register_gradient(Gradient::Sweep([50., 50., 20.]), &stops)?;
+            doc.register_repeating_gradient(
+                Gradient::Linear([0., 0., 100., 0.]),
+                0.0..0.5,
+                &stops,
+            )?;
+        }
+        doc.start_page(100., 100.)?.finish()?;
+        let bytes = doc.finish()?.0;
+        assert!(!ascii || bytes.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut streams = Vec::new();
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream" {
+                continue;
+            }
+            let dict = obj.try_get_stream_dict()?;
+            if dict.try_get_key(b"/FunctionType")?.as_integer() != Some(4)
+                && dict.try_get_key(b"/ShadingType")?.as_integer() != Some(6)
+            {
+                continue;
+            }
+            let filter = dict.try_get_key(b"/Filter")?;
+            if compress {
+                if ascii {
+                    assert_eq!(
+                        filter.try_get_array_item(0)?.try_get_name()?,
+                        b"/ASCII85Decode"
+                    );
+                    assert_eq!(
+                        filter.try_get_array_item(1)?.try_get_name()?,
+                        b"/FlateDecode"
+                    );
+                } else {
+                    assert_eq!(filter.try_get_name()?, b"/FlateDecode");
+                }
+            }
+            streams.push(blake3::hash(
+                &obj.get_stream_data(flpdf::DecodeLevel::Generalized)?,
+            ));
+        }
+        assert_eq!(streams.len(), 4);
+        streams.sort_by_key(|v| *v.as_bytes());
+        assert_eq!(&streams, reference.get_or_insert_with(|| streams.clone()));
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

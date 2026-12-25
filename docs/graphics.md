@@ -43,13 +43,15 @@ When one generated form references another, Yuba keeps only unresolved dependenc
 
 ## Gradients
 
-Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.
+Call `doc.compress_content(true)` before registering gradients to compress new sweep meshes and calculator functions with Flate. This trades generation time for smaller files. Changing the setting leaves previously registered resources and cache entries intact.
+
+Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. Dense linear and radial ramps stream as a single calculator function, keeping the number of PDF objects independent of the interval count and avoiding oversized PDF 1.4 arrays. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.
 
 Use `Document::register_gradient_with_spread(shape, stops, spread, bounds)` for repeating linear or radial gradients. `GradientSpread::Repeat` repeats in the same direction and `Reflect` reverses each cycle. Give `bounds` in gradient coordinates, including stroke width. Radial radii must be nonnegative. Equal radii require distinct centers and a positive radius. The last circle passing through a point determines its color. The focus may lie inside, on or outside the end circle. Internally tangent circles paint only the swept half-plane. PDF calculator functions compute colors without storing definitions per cycle.
 
-Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle.
+Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle. Large ramps stream during registration. Yuba groups intervals to bound conditional nesting and the number of procedures in the PDF calculator. Very dense ramps still cost more work per pixel in the reader.
 
-Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path.
+Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path. Large meshes stream in blocks during registration, including in ASCII mode. You can release the stops after registration.
 
 ### Gradients with opacity
 
@@ -66,6 +68,8 @@ let fade = page.create_gradient_group(
 )?;
 page.draw_group(&fade)?;
 ```
+
+For a specific ICC color space, pass its registered profile before the same arguments to `page.create_icc_gradient_group`. For a single printing ink, call `page.create_spot_gradient_group(&ink, shape, &stops, spread, bounds)` with `(position, tint, opacity)` stops. Tint and opacity are independent bytes. A zero tint paints the paper color and a zero opacity reveals the background.
 
 A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
 

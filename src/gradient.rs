@@ -158,7 +158,7 @@ impl<W: Write> Document<W> {
         shape: Gradient,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_shading(shape, stops, None, space)
     }
 
@@ -171,7 +171,7 @@ impl<W: Write> Document<W> {
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_spread(shape, stops, spread, bounds, space)
     }
 
@@ -183,19 +183,19 @@ impl<W: Write> Document<W> {
         interval: std::ops::Range<f32>,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        let space = self.gradient_profile(profile, stops)?;
+        let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
         self.register_shading(shape, stops, Some(periods(shape, interval, false)?), space)
     }
 
     fn gradient_profile(
         &self,
         profile: IccProfileId,
-        stops: &[(f32, Color)],
+        first: Option<Color>,
     ) -> Result<Option<Override>> {
         let id = self.icc_profile_ref(profile)?;
         let channels = usize::from(profile.channels());
         // shading_key checks the remaining stops against the first one.
-        if stops.first().is_none_or(|s| samples(s.1).1 != channels) {
+        if first.is_none_or(|color| samples(color).1 != channels) {
             return Err(invalid("ICC profile does not match gradient stops"));
         }
         Ok((self.colors.profile(channels) != Some(id)).then_some(Override::Profile(id)))
@@ -317,6 +317,8 @@ impl<W: Write> Document<W> {
                 None => colors.write(entry.start(), count),
             }
         };
+        let compress = self.compress;
+        let filter = compress.then_some(Name(b"FlateDecode"));
         let local = periods.as_ref().and_then(|p| p.local);
         let kind = match shape {
             Gradient::Radial(_) if local.is_some() => FunctionShadingType::Function,
@@ -324,23 +326,24 @@ impl<W: Write> Document<W> {
             Gradient::Radial(_) => FunctionShadingType::Radial,
             Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
             Gradient::Sweep([_, _, start]) => {
-                let mesh_bytes = sweep_mesh(start, stops);
-                let data = self.writer.stream_data(&mesh_bytes)?;
                 let id = self.reserve()?;
-                self.object(id, |chunk| {
-                    let mut mesh = chunk.stream_shading(id, data.bytes());
-                    data.filters(&mut mesh, None);
-                    mesh.shading_type(pdf_writer::writers::StreamShadingType::CoonsPatch)
-                        .bits_per_coordinate(16)
-                        .bits_per_component(8)
-                        .bits_per_flag(8)
-                        .decode(
-                            [-1., 1., -1., 1.]
+                let header = |mesh: &mut pdf_writer::Dict<'_>, ascii| {
+                    crate::stream_data::filters(mesh, ascii, filter);
+                    mesh.pair(Name(b"ShadingType"), 6)
+                        .pair(Name(b"BitsPerCoordinate"), 16)
+                        .pair(Name(b"BitsPerComponent"), 8)
+                        .pair(Name(b"BitsPerFlag"), 8)
+                        .insert(Name(b"Decode"))
+                        .array()
+                        .items(
+                            [-1_f32, 1., -1., 1.]
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    write_space(&mut mesh);
-                })?;
+                    write_space(mesh);
+                };
+                self.writer
+                    .write_blocks(id, compress, header, sweep_blocks(start, stops))?;
                 self.gradients.insert(key, id);
                 self.colors_locked = true;
                 return Ok(handle(id));
@@ -357,18 +360,48 @@ impl<W: Write> Document<W> {
             .filter(|(key, _)| *key == function_key)
         {
             id
-        } else if let Some(p) = periods {
-            let code = p.function(stops)?;
+        } else if periods.is_some() || stops.len() > 513 {
+            // Dense padded ramps would require a separate object per
+            // interval and two Encode entries per interval in one array.
             let id = self.reserve()?;
-            self.object(id, |chunk| {
-                let mut f = chunk.post_script_function(id, &code);
+            let header = |dict: &mut pdf_writer::Dict<'_>, ascii| {
+                crate::stream_data::filters(dict, ascii, filter);
+                dict.pair(Name(b"FunctionType"), 4);
+                let mut input = dict.insert(Name(b"Domain")).array();
                 if let Some(domain) = domain {
-                    f.domain(domain);
+                    input.items(domain);
                 } else {
-                    f.domain([0., 1.]);
+                    input.items([0_f32, 1.]);
                 }
-                f.range((0..count).flat_map(|_| [0., 1.]));
-            })?;
+                drop(input);
+                dict.insert(Name(b"Range"))
+                    .array()
+                    .items((0..count).flat_map(|_| [0_f32, 1.]));
+            };
+            // Keep common ramps in the object batch. Calculator operators
+            // and operands are ASCII, including in binary documents.
+            if stops.len() <= 128 {
+                let mut code = Vec::new();
+                spread::function(&mut code, stops, periods.as_ref())?;
+                self.writer.write_payload(id, &code, compress, header)?;
+            } else {
+                let ascii = self.writer.ascii && compress;
+                self.writer.stream_at(
+                    id,
+                    |dict| header(dict, ascii),
+                    |out| {
+                        crate::stream_data::encode(out, ascii, compress, |out| {
+                            let mut code =
+                                std::io::BufWriter::with_capacity(crate::writer::BATCH_BYTES, out);
+                            let result = spread::function(&mut code, stops, periods.as_ref());
+                            // Never retry a failed write during BufWriter::drop.
+                            let (out, tail) = code.into_parts();
+                            result?;
+                            out.write_all(&tail.map_err(std::io::Error::other)?)
+                        })
+                    },
+                )?;
+            }
             id
         } else {
             let mut segments = Vec::with_capacity(stops.len() - 1);
@@ -587,46 +620,53 @@ impl<W: Write> Page<'_, W> {
 // A unit fan of degenerate Coons patches. Only the angular coordinate
 // changes color. Each chord covers at most 1/32 turn, so the mesh is
 // independent of the page size and can be shared between different clips.
-fn sweep_mesh(start: f32, stops: &[(f32, impl StopColor)]) -> Vec<u8> {
-    let mut data = Vec::new();
+// Fill the caller's buffer and return whether another block follows.
+// At most 32 extra subdivisions per turn and 65 bytes per CMYK patch
+// keep each block below 36 KiB. Carry the shared edge across blocks.
+fn sweep_blocks(start: f32, stops: &[(f32, impl StopColor)]) -> impl FnMut(&mut Vec<u8>) -> bool {
     let angle = f64::from(start).rem_euclid(360.).to_radians();
-    let point = |t: f64| {
+    let point = move |t: f64| {
         let (y, x) = (angle + t * std::f64::consts::TAU).sin_cos();
         [x, y]
     };
     let mut a = point(0.);
-    for pair in stops.windows(2) {
-        let (from, n) = pair[0].1.samples();
-        let (to, _) = pair[1].1.samples();
-        let base = f64::from(pair[0].0);
-        let span = f64::from(pair[1].0) - base;
-        let steps = (span * 32.).ceil() as u32;
-        for i in 0..steps {
-            let u = f64::from(i) / f64::from(steps);
-            let v = f64::from(i + 1) / f64::from(steps);
-            let b = point(base + span * v);
-            data.push(0);
-            // Twelve control points around center -> a -> b -> center.
-            let center = [0., 0.];
-            for (p, q) in [(center, a), (a, b), (b, center), (center, center)] {
-                for j in 0..3 {
-                    for k in 0..2 {
-                        let c = p[k] + (q[k] - p[k]) * f64::from(j) / 3.;
-                        data.extend_from_slice(
-                            &(((c + 1.) * 32767.5).round() as u16).to_be_bytes(),
+    let mut pairs = stops.windows(2);
+    move |data| {
+        for pair in pairs.by_ref().take(512) {
+            let (from, n) = pair[0].1.samples();
+            let (to, _) = pair[1].1.samples();
+            let base = f64::from(pair[0].0);
+            let span = f64::from(pair[1].0) - base;
+            let steps = (span * 32.).ceil() as u32;
+            for i in 0..steps {
+                let u = f64::from(i) / f64::from(steps);
+                let v = f64::from(i + 1) / f64::from(steps);
+                let b = point(base + span * v);
+                data.push(0);
+                // Twelve control points around center -> a -> b -> center.
+                let center = [0., 0.];
+                for (p, q) in [(center, a), (a, b), (b, center), (center, center)] {
+                    for j in 0..3 {
+                        for k in 0..2 {
+                            let c = p[k] + (q[k] - p[k]) * f64::from(j) / 3.;
+                            data.extend_from_slice(
+                                &(((c + 1.) * 32767.5).round() as u16).to_be_bytes(),
+                            );
+                        }
+                    }
+                }
+                for t in [u, u, v, v] {
+                    for k in 0..n {
+                        data.push(
+                            (f64::from(from[k]) * (1. - t) + f64::from(to[k]) * t).round() as u8,
                         );
                     }
                 }
+                a = b;
             }
-            for t in [u, u, v, v] {
-                for k in 0..n {
-                    data.push((f64::from(from[k]) * (1. - t) + f64::from(to[k]) * t).round() as u8);
-                }
-            }
-            a = b;
         }
+        pairs.len() != 0
     }
-    data
 }
 
 fn shading_key<'a>(

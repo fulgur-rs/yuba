@@ -2,6 +2,7 @@ mod arrays;
 use pdf_writer::{Chunk, Ref};
 use std::io::{self, Result, Write};
 
+pub(crate) const MAX_REAL_14: f32 = 32767.;
 pub(crate) const MAX_ARRAY_14: usize = 8191;
 const BATCH: usize = 128;
 pub(crate) const BATCH_BYTES: usize = 64 * 1024;
@@ -41,7 +42,7 @@ fn check_limits(version: (u8, u8), limits: &pdf_writer::Limits) -> Result<()> {
     if version != (1, 4) {
         return Ok(());
     }
-    let violation = if limits.real() > 32767. {
+    let violation = if limits.real() > MAX_REAL_14 {
         LimitError::Real
     } else if limits.array_len() > MAX_ARRAY_14 {
         LimitError::Array

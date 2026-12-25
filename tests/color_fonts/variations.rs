@@ -399,3 +399,25 @@ fn nested_inside_uses_instance_opacity_once() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn default_variable_preflight_matches_explicit_default() -> Test {
+    let data = variable(false);
+    let limits = yuba::ColrLimits::default();
+    assert_eq!(
+        limits.check_v1(&data, 0, 0, [1], [0; 3])?,
+        limits.check_instance(&data, 0, 0, &[(*b"wght", 400.)], [1], [0; 3])?
+    );
+    Ok(())
+}
+
+#[test]
+fn default_variable_glyph_needs_no_explicit_axes() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(variable(true), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(font, 100., &[GLYPH])?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}

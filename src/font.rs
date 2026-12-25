@@ -38,12 +38,12 @@ fn face_instance<'a>(bytes: &'a [u8], index: u32, axes: &[([u8; 4], f32)]) -> Re
     if axes.iter().any(|(_, v)| !v.is_finite()) {
         return Err(invalid("invalid variation coordinate"));
     }
-    if !axes.is_empty() {
-        face.location = face
-            .font
-            .axes()
-            .location(axes.iter().map(|(tag, v)| (skrifa::Tag::new(tag), *v)));
-    }
+    // A COLR variation store needs one coordinate per axis even when
+    // the caller selects the default instance.
+    face.location = face
+        .font
+        .axes()
+        .location(axes.iter().map(|(tag, v)| (skrifa::Tag::new(tag), *v)));
     Ok(face)
 }
 

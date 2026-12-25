@@ -1430,7 +1430,7 @@ impl Font {
         let face = Face::parse(subset, 0).map_err(|_| invalid("invalid subset"))?;
         // The page bytes have already been streamed. Fail if a future
         // subsetter changes the widths used for relative positioning.
-        if let Some(Advances {
+        let location = if let Some(Advances {
             source: WidthSource::Instance(instance),
             ..
         }) = self.advances
@@ -1440,7 +1440,10 @@ impl Font {
                     return Err(invalid("subset changed variable glyph advance"));
                 }
             }
-        }
+            Some(instance.location)
+        } else {
+            None
+        };
         let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
         let bytes = cff.unwrap_or(subset);
         let len = i32::try_from(bytes.len()).map_err(|_| invalid("font too large"))?;
@@ -1454,35 +1457,12 @@ impl Font {
         );
         // The subset can omit the name and OS/2 tables. Recover typographic
         // heights from the source so selection boxes do not include line gaps.
-        let mut original =
-            Face::parse(source, self.index).map_err(|_| invalid("invalid font face"))?;
+        let original = Face::parse(source, self.index).map_err(|_| invalid("invalid font face"))?;
         let (cid, label) = match self.aliases.and_then(|a| a.descendant) {
             Some(pair) => pair,
             None => (w.reserve()?, subset_name(&original, &self.key, root)),
         };
-        // If the parser cannot select this instance, use the static subset
-        // rather than measurements from a different location.
-        let metrics = if original.is_variable()
-            && self.axes.iter().any(|(tag, value)| {
-                original
-                    .set_variation(Tag::from_bytes(tag), *value)
-                    .is_none()
-            }) {
-            &face
-        } else {
-            &original
-        };
-        let (ascent, descent) = match (
-            metrics.typographic_ascender(),
-            metrics.typographic_descender(),
-        ) {
-            (Some(a), Some(d)) if a > 0 && d <= 0 => (a, d),
-            _ => (face.ascender(), face.descender()),
-        };
-        let cap = metrics
-            .capital_height()
-            .filter(|h| *h > 0)
-            .unwrap_or(ascent);
+        let [ascent, descent, cap] = descriptor_heights(&original, &face, location.as_ref());
         let descriptor = w.reserve()?;
         let data = w.reserve()?;
         let unicode = w.reserve()?;
@@ -1558,9 +1538,9 @@ impl Font {
                 .flags(FontFlags::SYMBOLIC)
                 .bbox(bbox)
                 .italic_angle(face.italic_angle())
-                .ascent(ascent as f32 * scale)
-                .descent(descent as f32 * scale)
-                .cap_height(cap as f32 * scale)
+                .ascent(ascent * scale)
+                .descent(descent * scale)
+                .cap_height(cap * scale)
                 .stem_v(80.);
             if cff.is_some() {
                 d.font_file3(data);
@@ -1590,6 +1570,44 @@ impl Font {
             }
         })
     }
+}
+
+fn descriptor_heights(
+    original: &Face<'_>,
+    subset: &Face<'_>,
+    location: Option<&skrifa::instance::Location>,
+) -> [f32; 3] {
+    use read_fonts::{
+        FontRead,
+        tables::mvar::{Mvar, tags},
+    };
+    // Reuse the subsetter's normalized coordinates, including avar v2.
+    let variation = location.and_then(|loc| {
+        let bytes = original.raw_face().table(Tag::from_bytes(b"MVAR"))?;
+        Some((Mvar::read(bytes.into()).ok()?, loc.coords()))
+    });
+    let delta = |tag| {
+        variation
+            .as_ref()
+            .and_then(|(table, coords)| table.metric_delta(tag, coords).ok())
+            .map_or(0., |d| d.to_f64() as f32)
+    };
+    let os2 = original.tables().os2;
+    let (ascent, descent) = os2
+        .map(|table| {
+            (
+                f32::from(table.typographic_ascender()) + delta(tags::HASC),
+                f32::from(table.typographic_descender()) + delta(tags::HDSC),
+            )
+        })
+        .filter(|&(a, d)| a > 0. && d <= 0.)
+        .unwrap_or_else(|| (f32::from(subset.ascender()), f32::from(subset.descender())));
+    let cap = os2
+        .and_then(|table| table.capital_height())
+        .map(|v| f32::from(v) + delta(tags::CPHT))
+        .filter(|&v| v > 0.)
+        .unwrap_or(ascent);
+    [ascent, descent, cap]
 }
 
 fn subset_name(original: &Face<'_>, key: &str, root: Ref) -> String {

@@ -1330,3 +1330,57 @@ fn descriptor_preserves_typographic_metrics_after_subsetting() -> std::io::Resul
     }
     Ok(())
 }
+
+#[test]
+fn descriptor_uses_same_avar2_location_as_subset() -> std::io::Result<()> {
+    use test_font::words;
+    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend(b"wght");
+    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
+    let mut os2 = vec![0; 78];
+    os2[68..72].copy_from_slice(&words(&[800, (-120i16) as u16]));
+    // A single positive region. The avar v2 store maps 0.5 to 1.0,
+    // where MVAR adds 100 units to the typographic ascent.
+    let store = |delta| {
+        words(&[
+            1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000, 1, 1, 1, 0, delta,
+        ])
+    };
+    let mut avar = words(&[
+        2, 0, 0, 1, 3, 0xc000, 0xc000, 0, 0, 0x4000, 0x4000, 0, 0, 0, 30,
+    ]);
+    avar.extend(store(0x4000));
+    let mut mvar = words(&[1, 0, 0, 8, 1, 20]);
+    mvar.extend(b"hasc");
+    mvar.extend(words(&[0, 0]));
+    mvar.extend(store(100));
+    let data = test_font::fixture(vec![
+        (b"OS/2", os2),
+        (b"fvar", fvar),
+        (b"avar", avar),
+        (b"MVAR", mvar),
+    ]);
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data, 0, &[(*b"wght", 650.)])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(
+        font,
+        12.,
+        &[Glyph {
+            id: 1,
+            x: 10.,
+            y: 50.,
+            text: "A",
+        }],
+    )?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(
+        text.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("/Ascent ")),
+        Some("/Ascent 900")
+    );
+    Ok(())
+}

@@ -54,7 +54,9 @@ For static non-interlaced gray-alpha and RGBA PNGs with at least 64 KiB of decod
 
 For static, non-interlaced palette PNGs, Yuba validates the palette and pixel indices, ignoring row padding. It embeds the original compressed indices and uses the RGB palette with the selected color profile. With interpolation enabled, Yuba expands the indices to RGB one row at a time so viewers interpolate colors correctly. A transparency table (`tRNS`) supplies the optional mask. Entries beyond the table are opaque.
 
-The image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers.
+For static Adam7 palette PNGs, the seven passes fill a packed canvas using `ceil(width × bits / 8) × height` bytes at 1, 2, 4 or 8 bits per index. Yuba validates the indices before writing the image. With interpolation off, it recompresses the packed rows directly. With interpolation on, it expands RGB in blocks of up to 8,192 pixels. A separate pass over the same canvas supplies opacity when needed.
+
+For both types of palette PNG, the image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers.
 
 Yuba streams the first GIF frame when it fits within the canvas, uses non-interlaced storage and the decoded RGBA canvas is at least 64 KiB. It checks all palette indices before emitting image objects. With interpolation off, it compresses the indices into an Indexed RGB image and uses a color key for full frames if the transparent index occurs. With interpolation on, it expands colors and opacity in separate passes so viewers interpolate RGB samples. Embedded profiles apply to the palette or expanded RGB.
 

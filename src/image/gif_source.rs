@@ -248,6 +248,7 @@ impl<W: Write> Document<W> {
                 space,
                 mask,
                 PlaneData::Indexed {
+                    bits: 8,
                     samples: &mut canvas.pad(open()?, 1, blank),
                     palette: &palette,
                     transparent: if separate { None } else { used_key },

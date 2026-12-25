@@ -420,6 +420,7 @@ enum PlaneData<'a> {
         rgb: bool,
     },
     Indexed {
+        bits: u8,
         samples: &'a mut dyn Read,
         palette: &'a [u8],
         transparent: Option<u8>,
@@ -663,10 +664,11 @@ impl ImagePlane {
                 (i32::from(bits), Some(channels), palette, None)
             }
             PlaneData::Indexed {
+                bits,
                 palette,
                 transparent,
                 ..
-            } => (8, None, Some(palette), transparent),
+            } => (i32::from(bits), None, Some(palette), transparent),
             _ => (self.depth as i32, None, None, None),
         };
         let (id, ()) = writer.stream(
@@ -1162,8 +1164,9 @@ impl<W: Write> Document<W> {
     /// channels. Supported JPEGs retain their compressed payloads. Static,
     /// non-interlaced PNGs without transparency retain their compression for
     /// RGB and grayscale at all supported depths, including packed grayscale.
-    /// Palette PNGs also retain their compressed indices when interpolation
-    /// is off. The decoded budget counts three bytes per indexed pixel.
+    /// With interpolation off, static palette PNGs keep their packed indices.
+    /// Adam7 images require a packed canvas and recompression. The decoded
+    /// budget counts three bytes per indexed pixel or four with transparency.
     /// Adobe CMYK and YCCK JPEGs retain four channels with an embedded CMYK
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.

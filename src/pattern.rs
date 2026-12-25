@@ -142,11 +142,12 @@ impl<W: Write> Page<'_, W> {
         stroke: &paint::Stroke,
     ) -> Result<()> {
         stroke.validate()?;
+        let path = paint::CheckedPath::new(path)?;
         self.use_pattern(pattern)?;
         let c = &mut self.drawing.content;
         pattern.apply_stroke(c.save_state());
         stroke.apply_style(c);
-        paint::append(c, path);
+        path.append(c);
         c.stroke().restore_state();
         Ok(())
     }
@@ -169,12 +170,7 @@ impl<W: Write> Page<'_, W> {
     /// Fill a rectangle with a tiling or shading pattern without building
     /// a path buffer. The current nonstroking paint is restored afterwards.
     pub fn fill_pattern_rect(&mut self, pattern: &Pattern, rect: crate::geom::Rect) -> Result<()> {
-        if ![rect.x(), rect.y(), rect.width(), rect.height()]
-            .into_iter()
-            .all(crate::writer::encodable_coordinate)
-        {
-            return Err(invalid("invalid pattern rectangle"));
-        }
+        paint::validate_rects(&[rect])?;
         self.use_pattern(pattern)?;
         let c = &mut self.drawing.content;
         pattern.apply_fill(c.save_state());
@@ -186,9 +182,10 @@ impl<W: Write> Page<'_, W> {
 
     /// Fill a path with a pattern defined earlier in this document.
     pub fn fill_pattern(&mut self, pattern: &Pattern, path: &Path, rule: FillRule) -> Result<()> {
+        let path = paint::CheckedPath::new(path)?;
         self.use_pattern(pattern)?;
         pattern.apply_fill(self.drawing.content.save_state());
-        paint::append(&mut self.drawing.content, path);
+        path.append(&mut self.drawing.content);
         match rule {
             FillRule::EvenOdd => self.drawing.content.fill_even_odd(),
             FillRule::NonZero => self.drawing.content.fill_nonzero(),

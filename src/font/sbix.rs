@@ -148,7 +148,7 @@ impl<W: Write> Page<'_, W> {
         self.begin_group(bounds)?;
         self.draw_image(id, rect)?;
         if overlay && let Some(path) = outline.0.finish() {
-            crate::paint::append(self.content(), &path);
+            crate::paint::CheckedPath::new(&path)?.append(self.content());
             self.content().fill_nonzero();
         }
         self.end_group(Default::default()).map(Some)

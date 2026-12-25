@@ -553,6 +553,7 @@ impl<W: Write> Page<'_, W> {
         path: &Path,
         rule: FillRule,
     ) -> Result<()> {
+        let clip = paint::CheckedPath::new(path)?;
         let (id, center) = gradient.resolve(self.doc)?;
         let mut matrix = None;
         if let Some([x, y]) = center {
@@ -571,7 +572,7 @@ impl<W: Write> Page<'_, W> {
         }
         self.drawing.shadings.insert(id);
         self.drawing.content.save_state();
-        paint::clip_path(&mut self.drawing.content, path, rule);
+        clip.clip(&mut self.drawing.content, rule);
         if let Some(matrix) = matrix {
             self.drawing.content.transform(matrix);
         }

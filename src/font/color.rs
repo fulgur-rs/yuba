@@ -313,7 +313,7 @@ impl<W: Write> Page<'_, W> {
                 .finish()
                 .ok_or_else(|| invalid("invalid COLR path"))?;
             self.begin_group(bounds)?;
-            crate::paint::append(self.content(), &path);
+            crate::paint::CheckedPath::new(&path)?.append(self.content());
             self.content().fill_nonzero();
             Some(self.end_group(Default::default())?)
         } else {
@@ -365,7 +365,7 @@ impl<W: Write> Page<'_, W> {
                 )
                 .clip_nonzero()
                 .end_path();
-            crate::paint::append(content, &path);
+            crate::paint::CheckedPath::new(&path)?.append(content);
             content.fill_nonzero().restore_state();
             return Ok(());
         }

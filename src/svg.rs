@@ -236,7 +236,7 @@ impl<W: Write> Page<'_, W> {
                         }
                         usvg::Node::Path(p) if p.is_visible() => {
                             if clip {
-                                path::clip(self, p);
+                                path::clip(self, p)?;
                             } else {
                                 tasks.push(Task::Path(p));
                                 for ink in p

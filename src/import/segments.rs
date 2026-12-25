@@ -127,7 +127,10 @@ impl Segments<'_> {
     fn payload<'a>(&mut self, _id: ObjectId, stream: &'a Stream) -> Result<Cow<'a, Stream>> {
         #[cfg(feature = "flpdf")]
         if let Some(reader) = self.input.reader {
-            let payload = reader.borrow_mut().segment(_id, self.input.stream_limits)?;
+            let payload =
+                reader
+                    .borrow_mut()
+                    .segment(_id, self.input.stream_limits, self.remaining)?;
             // A seekable file can change between validation and replay.
             let hash = blake3::hash(&payload.content);
             if *self.fingerprints.entry(_id).or_insert(hash) != hash {

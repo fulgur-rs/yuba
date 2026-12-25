@@ -16,7 +16,7 @@ pub(super) trait ReadSource {
     fn pipe(&mut self, id: ObjectId, sink: &mut dyn flpdf::Pipeline) -> Result<()>;
     fn page(&mut self, id: ObjectId, mode: Load, limits: StreamLimits) -> Result<lopdf::Document>;
     fn resource(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Object>;
-    fn segment(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Stream>;
+    fn segment(&mut self, id: ObjectId, limits: StreamLimits, remaining: usize) -> Result<Stream>;
 }
 
 // Some flpdf stream operations turn I/O failures into generic PDF errors.
@@ -67,8 +67,8 @@ impl<R: Read + Seek + 'static> ReadSource for Checked<R> {
         checked(&self.1, self.0.resource(id, limits))
     }
 
-    fn segment(&mut self, id: ObjectId, limits: StreamLimits) -> Result<Stream> {
-        checked(&self.1, self.0.segment(id, limits))
+    fn segment(&mut self, id: ObjectId, limits: StreamLimits, remaining: usize) -> Result<Stream> {
+        checked(&self.1, self.0.segment(id, limits, remaining))
     }
 }
 
@@ -286,7 +286,7 @@ fn dict(h: &Handle, depth: usize, stream: bool) -> Result<Dictionary> {
 enum Fetch {
     Reference,
     Copy,
-    Decode,
+    Decode { remaining: usize },
 }
 
 fn stream(h: &Handle, fetch: Fetch, limits: StreamLimits) -> Result<Stream> {
@@ -306,7 +306,16 @@ fn stream(h: &Handle, fetch: Fetch, limits: StreamLimits) -> Result<Stream> {
         return Err(invalid("invalid PDF stream length"));
     }
     let length = length.try_get_int_value().map_err(malformed)?;
-    limits.check_bytes(usize::try_from(length).map_err(malformed)?)?;
+    let encoded = usize::try_from(length).map_err(malformed)?;
+    limits.check_bytes(encoded)?;
+    // Only unfiltered segments have a known decoded length. Reject those
+    // before flpdf allocates the payload, including on a large form replay.
+    if let Fetch::Decode { remaining } = fetch
+        && encoded > remaining
+        && !header.try_has_key(b"/Filter").map_err(malformed)?
+    {
+        return Err(invalid("page contents exceed decode budget"));
+    }
     if limits.max_filters.is_some() {
         let filter = header.try_get_key(b"/Filter").map_err(malformed)?;
         let count = if filter.try_is_array().map_err(malformed)? {
@@ -384,9 +393,9 @@ impl<R: Read + Seek + 'static> ReadSource for Pdf<R> {
         Ok(obj)
     }
 
-    fn segment(&mut self, key: ObjectId, limits: StreamLimits) -> Result<Stream> {
+    fn segment(&mut self, key: ObjectId, limits: StreamLimits, remaining: usize) -> Result<Stream> {
         let h = self.get_object_handle(ObjectRef::new(key.0, key.1));
-        let mut content = stream(&h, Fetch::Decode, limits)?;
+        let mut content = stream(&h, Fetch::Decode { remaining }, limits)?;
         resolve_parameters(self, &mut content)?;
         check(self)?;
         Ok(content)

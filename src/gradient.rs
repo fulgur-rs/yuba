@@ -81,6 +81,13 @@ fn components(color: impl StopColor) -> impl Iterator<Item = f32> {
     values.into_iter().take(n).map(|v| f32::from(v) / 255.)
 }
 impl<W: Write> Document<W> {
+    /// Request antialiasing for subsequently registered gradient shadings.
+    /// Returns the previous setting (initially false). PDF viewers may
+    /// ignore this hint. Existing handles keep their original setting.
+    pub fn set_gradient_anti_alias(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.gradient_anti_alias, enabled)
+    }
+
     /// Limit each deduplication index for gradients, gradient placements
     /// and transparency states. When full, the next distinct entry starts a
     /// fresh batch. Use None for document-wide reuse (default) or Some(0)
@@ -293,8 +300,9 @@ impl<W: Write> Document<W> {
         periods: Option<spread::Periods>,
         space: Option<Override>,
     ) -> Result<GradientId> {
+        let anti_alias = self.gradient_anti_alias;
         let (key, function_key, coords, count) =
-            shading_key(&shape, stops, periods.as_ref(), space)?;
+            shading_key(&shape, stops, periods.as_ref(), space, anti_alias)?;
         let center = match shape {
             Gradient::Sweep([x, y, _]) => Some([x.to_bits(), y.to_bits()]),
             _ => None,
@@ -305,7 +313,10 @@ impl<W: Write> Document<W> {
             return Ok(handle(id));
         }
         let colors = self.colors;
-        let write_space = |dict: &mut pdf_writer::Dict<'_>| {
+        let write_attributes = |dict: &mut pdf_writer::Dict<'_>| {
+            if anti_alias {
+                dict.pair(Name(b"AntiAlias"), true);
+            }
             let entry = dict.insert(Name(b"ColorSpace"));
             match space {
                 Some(Override::Ink(id)) => entry.primitive(id),
@@ -340,7 +351,7 @@ impl<W: Write> Document<W> {
                                 .into_iter()
                                 .chain((0..count).flat_map(|_| [0., 1.])),
                         );
-                    write_space(mesh);
+                    write_attributes(mesh);
                 };
                 self.writer
                     .write_blocks(id, compress, header, sweep_blocks(start, stops))?;
@@ -446,7 +457,7 @@ impl<W: Write> Document<W> {
             } else {
                 shading.coords(coords.iter().copied()).extend([true, true]);
             }
-            write_space(&mut shading);
+            write_attributes(&mut shading);
         })?;
         self.gradients.insert(key, id);
         self.colors_locked = true;
@@ -475,6 +486,12 @@ fn periods(
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Set the document-wide hint, including for later pages.
+    /// See [Document::set_gradient_anti_alias].
+    pub fn set_gradient_anti_alias(&mut self, enabled: bool) -> bool {
+        self.doc.set_gradient_anti_alias(enabled)
+    }
+
     /// Register while drawing. See [Document::register_icc_gradient].
     pub fn register_icc_gradient(
         &mut self,
@@ -674,6 +691,7 @@ fn shading_key<'a>(
     stops: &[(f32, impl StopColor)],
     periods: Option<&spread::Periods>,
     space: Option<Override>,
+    anti_alias: bool,
 ) -> Result<(blake3::Hash, blake3::Hash, &'a [f32], usize)> {
     let coords: &[f32] = match shape {
         Gradient::Linear(v) if v[..2] != v[2..] => v,
@@ -737,7 +755,7 @@ fn shading_key<'a>(
         None => 0,
     };
     hash.update(&resource.to_le_bytes());
-    hash.update(&[coords.len() as u8]);
+    hash.update(&[coords.len() as u8, u8::from(anti_alias)]);
     for v in coords {
         hash.update(&v.to_le_bytes());
     }
@@ -759,5 +777,5 @@ pub(crate) fn check_gradient(
     } else {
         shape
     };
-    shading_key(&adjusted, stops, None, None).map(|_| ())
+    shading_key(&adjusted, stops, None, None, false).map(|_| ())
 }

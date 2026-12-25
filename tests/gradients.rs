@@ -1151,3 +1151,35 @@ fn compressed_gradients_round_trip_in_both_encodings() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+#[test]
+fn antialias_distinguishes_shadings_but_shares_functions() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let axis = Gradient::Linear([0., 0., 100., 0.]);
+    let plain = doc.register_gradient(axis, &stops)?;
+    assert!(!doc.set_gradient_anti_alias(true));
+    let mut page = doc.start_page(100., 100.)?;
+    let smooth = page.register_gradient(axis, &stops)?;
+    assert_ne!(smooth, plain);
+    assert_eq!(smooth, page.register_gradient(axis, &stops)?);
+    let sweep = Gradient::Sweep([50., 50., 0.]);
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 100.).unwrap());
+    for id in [
+        smooth,
+        page.register_gradient(Gradient::Radial([50., 50., 0., 50., 50., 50.]), &stops)?,
+        page.register_gradient(sweep, &stops)?,
+        page.register_repeating_gradient(sweep, 0.0..0.5, &stops)?,
+    ] {
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    assert!(page.set_gradient_anti_alias(false));
+    page.finish()?;
+    assert_eq!(plain, doc.register_gradient(axis, &stops)?);
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/AntiAlias true").count(), 4);
+    assert_eq!(pdf.matches("/AntiAlias").count(), 4);
+    assert_eq!(pdf.matches("/FunctionType 2").count(), 1);
+    Ok(())
+}

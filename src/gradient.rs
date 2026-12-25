@@ -28,6 +28,36 @@ pub enum Gradient {
     Sweep([f32; 3]),
 }
 
+/// A gradient with an optional explicit interval for its stops.
+/// Use [Gradient::interval] to specify the interval or pass a plain
+/// [Gradient] to use the full geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct GradientGeometry {
+    shape: Gradient,
+    interval: Option<[f32; 2]>,
+}
+
+impl From<Gradient> for GradientGeometry {
+    fn from(shape: Gradient) -> Self {
+        Self {
+            shape,
+            interval: None,
+        }
+    }
+}
+
+impl Gradient {
+    /// Specify where the ramp starts and ends on the fixed geometry.
+    /// See [Document::register_gradient_interval] for units and spread rules.
+    /// Registration checks that the interval is finite and increasing.
+    pub fn interval(self, range: std::ops::Range<f32>) -> GradientGeometry {
+        GradientGeometry {
+            shape: self,
+            interval: Some([range.start, range.end]),
+        }
+    }
+}
+
 /// Document-local shading reference. Remains usable after cache eviction.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct GradientId {
@@ -117,18 +147,20 @@ impl<W: Write> Document<W> {
         self.register_shading(shape, stops, None, None)
     }
 
-    /// Register an axial or radial shading covering `bounds` in gradient space.
+    /// Register a shading covering `bounds` in gradient space.
+    /// Use [Gradient::interval] for a partial sweep or a fixed subinterval
+    /// of an axis or radius change. The geometry then stays fixed.
     /// Repeating radial gradients allow increasing, equal or decreasing radii.
     /// The circles can also be internally tangent.
     /// Repetition outside the requested bounds is unspecified.
     pub fn register_gradient_with_spread(
         &mut self,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
-        self.register_spread(shape, stops, spread, bounds, None)
+        self.register_spread(shape.into(), stops, spread, bounds, None)
     }
 
     /// Repeat the stops over a subinterval of the gradient's parameter space.
@@ -177,13 +209,13 @@ impl<W: Write> Document<W> {
     pub fn register_icc_gradient_with_spread(
         &mut self,
         profile: IccProfileId,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
         let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
-        self.register_spread(shape, stops, spread, bounds, space)
+        self.register_spread(shape.into(), stops, spread, bounds, space)
     }
 
     /// Apply [Self::register_repeating_gradient] with an explicit ICC profile.
@@ -251,18 +283,18 @@ impl<W: Write> Document<W> {
         )
     }
 
-    /// Repeat or reflect a single ink over the supplied linear or radial bounds.
+    /// Apply [Self::register_gradient_with_spread] to a single ink.
     /// See [Self::register_spot_gradient] for tint values.
     pub fn register_spot_gradient_with_spread(
         &mut self,
         ink: &SpotColor,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, u8)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
     ) -> Result<GradientId> {
         self.register_spread(
-            shape,
+            shape.into(),
             stops,
             spread,
             bounds,
@@ -289,12 +321,16 @@ impl<W: Write> Document<W> {
 
     fn register_spread(
         &mut self,
-        shape: Gradient,
+        geometry: GradientGeometry,
         stops: &[(f32, impl StopColor)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
         space: Option<Override>,
     ) -> Result<GradientId> {
+        let GradientGeometry { shape, interval } = geometry;
+        if let Some([a, b]) = interval {
+            return self.register_shading(shape, stops, Some(periods(shape, a..b, spread)?), space);
+        }
         if spread == GradientSpread::Pad {
             return self.register_shading(shape, stops, None, space);
         }
@@ -529,7 +565,7 @@ impl<W: Write> Page<'_, W> {
     pub fn register_icc_gradient_with_spread(
         &mut self,
         profile: IccProfileId,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
@@ -564,7 +600,7 @@ impl<W: Write> Page<'_, W> {
     pub fn register_spot_gradient_with_spread(
         &mut self,
         ink: &SpotColor,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, u8)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,
@@ -599,7 +635,7 @@ impl<W: Write> Page<'_, W> {
     /// See [Document::register_gradient_with_spread].
     pub fn register_gradient_with_spread(
         &mut self,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color)],
         spread: GradientSpread,
         bounds: crate::geom::Rect,

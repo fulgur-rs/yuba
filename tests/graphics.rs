@@ -520,3 +520,48 @@ fn page_units_are_validated_before_opening_and_preserve_coordinates() -> std::io
     }
     Ok(())
 }
+
+#[test]
+fn operand_boundary_in_page_boxes_and_transforms() -> std::io::Result<()> {
+    use yuba::{Document, PageBox, PageSettings, geom::Transform, paint::Stroke};
+    let mut doc = Document::new(Vec::new())?;
+    let edge = 2_147_483_648_f32;
+    let settings = PageSettings::from_wh(100., 100.).unwrap();
+    assert!(doc.start_page_with(settings.with_user_unit(edge)).is_err());
+    for bad in [
+        PageBox::new(-edge, 0., 0., 1.),
+        PageBox::new(0., 0., edge, 1.),
+    ] {
+        assert!(doc.start_page_with(PageSettings::new(bad)).is_err());
+        assert!(
+            doc.start_page_with(settings.with_trim_box(Some(bad)))
+                .is_err()
+        );
+    }
+    let mut page = doc.start_page(100., 100.)?;
+    for x in [-edge, edge] {
+        let t = Transform::from_translate(x, 0.);
+        assert!(
+            page.with_transform::<()>(t, |_| panic!("invalid transform applied"))
+                .is_err()
+        );
+        let mut surface = page.surface();
+        assert!(surface.push_transform(t).is_err());
+        assert!(
+            surface
+                .set_stroke(Some(Stroke {
+                    width: edge,
+                    ..Default::default()
+                }))
+                .is_err()
+        );
+        surface.finish()?;
+    }
+    // No general magnitude cap. Both neighbors still serialize.
+    for x in [edge.next_down(), edge.next_up()] {
+        page.with_transform(Transform::from_translate(x, 0.), |_| Ok(()))?;
+    }
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}

@@ -4,6 +4,21 @@ use std::io::{self, Result, Write};
 
 pub(crate) const MAX_REAL_14: f32 = 32767.;
 pub(crate) const MAX_ARRAY_14: usize = 8191;
+
+// pdf-writer 0.14 converts both signs of 2^31 to i32 before writing.
+// The positive value saturates and the negative value overflows abs().
+pub(crate) const I32_BOUNDARY: f32 = 2_147_483_648.;
+
+pub(crate) fn encodable_coordinate(value: f32) -> bool {
+    value.is_finite() && value.abs() != I32_BOUNDARY
+}
+
+pub(crate) fn encodable_rect(r: pdf_writer::Rect) -> bool {
+    [r.x1, r.y1, r.x2, r.y2]
+        .into_iter()
+        .all(encodable_coordinate)
+}
+
 const BATCH: usize = 128;
 pub(crate) const BATCH_BYTES: usize = 64 * 1024;
 const CLASSIC_MAX: u64 = 9_999_999_999;

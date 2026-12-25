@@ -1,7 +1,7 @@
 //! Solid vector paint. Coordinates are in points unless a transform is active.
 use crate::{
     geom::{Path, PathSegment, Point, Transform},
-    writer::invalid,
+    writer::{encodable_coordinate, invalid},
 };
 use pdf_writer::{
     Content, Rect,
@@ -96,13 +96,16 @@ impl Default for Stroke {
 }
 impl Stroke {
     pub(crate) fn validate(&self) -> Result<()> {
-        if !self.width.is_finite()
+        if !encodable_coordinate(self.width)
             || self.width < 0.
-            || !self.miter_limit.is_finite()
+            || !encodable_coordinate(self.miter_limit)
             || self.miter_limit < 1.
-            || !self.dash_offset.is_finite()
+            || !encodable_coordinate(self.dash_offset)
             || self.dash_offset < 0.
-            || self.dash.iter().any(|d| !d.is_finite() || *d < 0.)
+            || self
+                .dash
+                .iter()
+                .any(|d| !encodable_coordinate(*d) || *d < 0.)
             || (!self.dash.is_empty() && self.dash.iter().all(|d| *d == 0.))
         {
             return Err(invalid("invalid stroke parameters"));
@@ -132,6 +135,10 @@ impl Stroke {
 
 pub(crate) fn matrix(t: Transform) -> [f32; 6] {
     [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
+}
+
+pub(crate) fn encodable_matrix(t: Transform) -> bool {
+    matrix(t).into_iter().all(encodable_coordinate)
 }
 
 /// Intersect the current PDF clip with this path. Save and restore the
@@ -328,8 +335,8 @@ impl<'a> Surface<'a> {
     }
     pub fn push_transform(&mut self, t: Transform) -> Result<()> {
         let next = self.ctm.pre_concat(t);
-        if !t.is_finite() || !next.is_finite() {
-            return Err(invalid("non-finite transform"));
+        if !encodable_matrix(t) || !next.is_finite() {
+            return Err(invalid("invalid transform"));
         }
         self.stack.push(self.ctm);
         self.content.save_state().transform(matrix(t));

@@ -1976,3 +1976,28 @@ fn repeated_images_skip_decoding_with_matching_policy() -> Result<(), Box<dyn st
     }
     Ok(())
 }
+
+#[test]
+fn operand_boundary_in_derived_image_matrix() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_pixels(1, 1, PixelFormat::Rgb, &[1, 2, 3])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let half = 1_073_741_824_f32;
+    assert!(
+        page.draw_image(id, PageBox::new(-half, 0., half, 1.))
+            .is_err()
+    );
+    assert!(
+        page.draw_image(id, PageBox::new(-2. * half, 0., -half, 1.))
+            .is_err()
+    );
+    page.draw_image(id, PageBox::new(0., 0., 1., 1.))?;
+    page.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&doc.finish()?)
+            .matches(" Do")
+            .count(),
+        1
+    );
+    Ok(())
+}

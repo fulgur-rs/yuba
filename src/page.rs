@@ -250,7 +250,7 @@ impl PageSettings {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if !self.unit.is_finite() || self.unit <= 0. {
+        if !crate::writer::encodable_coordinate(self.unit) || self.unit <= 0. {
             return Err(invalid("invalid PDF UserUnit"));
         }
         if self.rotation() % 90 != 0 {
@@ -262,7 +262,9 @@ impl PageSettings {
         {
             let w = (r.x2 - r.x1) * self.unit;
             let h = (r.y2 - r.y1) * self.unit;
-            if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
+            if !crate::writer::encodable_rect(r)
+                || !(w.is_finite() && h.is_finite() && w > 0. && h > 0.)
+            {
                 return Err(invalid("invalid page box"));
             }
         }
@@ -451,8 +453,8 @@ impl<'a, W: Write> Page<'a, W> {
         draw: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let next = self.scope_transform().pre_concat(transform);
-        if !transform.is_finite() || !next.is_finite() {
-            return Err(invalid("non-finite transform"));
+        if !crate::paint::encodable_matrix(transform) || !next.is_finite() {
+            return Err(invalid("invalid transform"));
         }
         self.graphics_scope(
             next,

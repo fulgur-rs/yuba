@@ -109,7 +109,10 @@ impl Layout<'_> {
         if colors.flatten().any(|v| !(0.0..=1.0).contains(&v)) {
             return Err(invalid("invalid layout RGB component"));
         }
-        let distance = |v: f32| v.is_finite() && (version != (1, 4) || v.abs() <= 32767.);
+        let distance = |v: f32| {
+            crate::writer::encodable_coordinate(v)
+                && (version != (1, 4) || v.abs() <= crate::writer::MAX_REAL_14)
+        };
         if let Some(b) = self.bbox
             && (!(b.x1 < b.x2 && b.y1 < b.y2)
                 || ![b.x1, b.y1, b.x2, b.y2].into_iter().all(distance))

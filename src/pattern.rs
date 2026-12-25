@@ -169,6 +169,12 @@ impl<W: Write> Page<'_, W> {
     /// Fill a rectangle with a tiling or shading pattern without building
     /// a path buffer. The current nonstroking paint is restored afterwards.
     pub fn fill_pattern_rect(&mut self, pattern: &Pattern, rect: crate::geom::Rect) -> Result<()> {
+        if ![rect.x(), rect.y(), rect.width(), rect.height()]
+            .into_iter()
+            .all(crate::writer::encodable_coordinate)
+        {
+            return Err(invalid("invalid pattern rectangle"));
+        }
         self.use_pattern(pattern)?;
         let c = &mut self.drawing.content;
         pattern.apply_fill(c.save_state());
@@ -193,13 +199,16 @@ impl<W: Write> Page<'_, W> {
 }
 
 fn validate([x_step, y_step]: [f32; 2], transform: Transform) -> Result<()> {
-    if [x_step, y_step].iter().any(|v| !v.is_finite() || *v == 0.) {
+    if [x_step, y_step]
+        .iter()
+        .any(|v| !crate::writer::encodable_coordinate(*v) || *v == 0.)
+    {
         return Err(invalid("invalid pattern spacing"));
     }
     validate_matrix(transform)
 }
 fn validate_matrix(transform: Transform) -> Result<()> {
-    if !transform.is_finite() || !transform.invert().is_some_and(|t| t.is_finite()) {
+    if !paint::encodable_matrix(transform) || !transform.invert().is_some_and(|t| t.is_finite()) {
         return Err(invalid("invalid pattern transform"));
     }
     Ok(())

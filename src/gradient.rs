@@ -561,7 +561,7 @@ impl<W: Write> Page<'_, W> {
             let dy = (bounds.top() - y).abs().max((bounds.bottom() - y).abs());
             // Circumscribe the clip even at the midpoint of a mesh chord.
             let scale = dx.hypot(dy) * 1.01;
-            if !scale.is_finite() {
+            if !crate::writer::encodable_coordinate(scale) {
                 return Err(invalid("sweep extent overflow"));
             }
             if scale == 0. {
@@ -644,7 +644,10 @@ fn shading_key<'a>(
         Gradient::Sweep(v) => v,
         _ => return Err(invalid("degenerate gradient")),
     };
-    if !coords.iter().all(|v| v.is_finite())
+    if !coords
+        .iter()
+        .copied()
+        .all(crate::writer::encodable_coordinate)
         || stops.len() < 2
         || stops[0].0 != 0.
         || stops.last().unwrap().0 != 1.

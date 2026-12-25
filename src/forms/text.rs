@@ -139,7 +139,7 @@ impl<W: Write> Document<W> {
     ) -> Result<TextField> {
         let value = options.value;
         if label.trim().is_empty()
-            || !size.is_finite()
+            || !crate::writer::encodable_coordinate(size)
             || size <= 0.
             || options
                 .max_len

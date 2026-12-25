@@ -63,5 +63,6 @@ With the low-level API, assign the return value of `doc.write_content_stream(con
 - The default is PDF 1.7. `with_header` supports 1.4 through 1.7 and 2.0. Verify feature compatibility and standards compliance in your application.
 - For PDF 1.4, exceeding real number, array or dictionary limits tracked by pdf-writer produces an I/O error containing `LimitError`. Encoded stream contents are outside these checks.
 - The page tree has a branching factor of 32 and retains only unfinished branches. Cross-reference offsets use 8 bytes per object. Yuba stores 56 bits of file position per offset. Object numbers and individual stream lengths, including the encoded cross-reference stream, must fit in a signed 32-bit integer.
+- Page boxes, placement matrices, link areas and widget rectangles reject non-finite operands and the exact floating-point values ±2,147,483,648. At those two values pdf-writer 0.14 can overflow or serialize a different integer. Keep path points, derived control points and operands supplied directly to `Content` clear of those values too.
 - Drawing and low-level object creation expose pdf-writer 0.14 types. Validate any dictionary entries and references you add yourself.
 - Yuba creates new documents. Editing existing documents and incremental updates are unsupported.

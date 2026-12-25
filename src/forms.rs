@@ -222,9 +222,10 @@ impl<W: Write> Document<W> {
 }
 
 fn widget_bounds(area: Rect) -> Result<()> {
-    if ![area.x2 - area.x1, area.y2 - area.y1]
-        .into_iter()
-        .all(f32::is_finite)
+    if !crate::writer::encodable_rect(area)
+        || ![area.x2 - area.x1, area.y2 - area.y1]
+            .into_iter()
+            .all(crate::writer::encodable_coordinate)
         || area.x1 >= area.x2
         || area.y1 >= area.y2
     {

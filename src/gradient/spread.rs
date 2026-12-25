@@ -161,9 +161,8 @@ impl Periods {
         })
     }
 
-    pub fn function(&self, stops: &[(f32, impl StopColor)]) -> Result<Vec<u8>> {
-        let mut code = Vec::new();
-        code.extend_from_slice(b"{ ");
+    pub fn function(&self, code: &mut impl Write, stops: &[(f32, impl StopColor)]) -> Result<()> {
+        code.write_all(b"{ ")?;
         if let Some((_, k)) = self.local
             && k > 0.
         {
@@ -177,7 +176,7 @@ impl Periods {
         } else if self.local.is_some() {
             // (x-t)^2 + y^2 = t^2. At the boundary choose the apex
             // instead of dividing by zero. Inputs stay within [-1,1].
-            code.extend_from_slice(b"exch dup 0 le { pop pop 0 } { dup 3 1 roll dup mul exch dup mul add exch 2 mul div } ifelse ");
+            code.write_all(b"exch dup 0 le { pop pop 0 } { dup 3 1 roll dup mul exch dup mul add exch 2 mul div } ifelse ")?;
         } else if let Gradient::Sweep([_, _, angle]) = self.shape {
             // Convert (x, y) to turns. atan consumes y before x and is
             // undefined at the origin, where we choose the starting ray.
@@ -191,36 +190,75 @@ impl Periods {
         if self.reflect {
             // Triangle wave, including negative coordinates. No conversion
             // to an integer or modulo operation with a signed remainder.
-            code.extend_from_slice(b"dup 2 div floor 2 mul sub 1 sub abs 1 exch sub ");
+            code.write_all(b"dup 2 div floor 2 mul sub 1 sub abs 1 exch sub ")?;
         } else {
-            code.extend_from_slice(b"dup floor sub ");
+            code.write_all(b"dup floor sub ")?;
         }
-        let spans: Vec<_> = stops.windows(2).filter(|w| w[0].0 < w[1].0).collect();
-        interpolate(&mut code, &spans)?;
-        code.push(b'}');
-        Ok(code)
+        // Limit the total number of procedures as well as the largest
+        // jump across an ifelse arm. Readers impose limits on both.
+        if stops.len() <= 513 {
+            interpolate(code, stops, 9)?;
+        } else {
+            // Divide a budget of 512 leaves between power-of-two groups.
+            // Each group adds one guard and two procedures per internal
+            // node, so all groups together use at most 1022 procedures.
+            let spans = stops.len() - 1;
+            let groups = spans.div_ceil(512).next_power_of_two().min(512);
+            let depth = 9 - groups.ilog2() as u8;
+            let chunk = spans.div_ceil(groups);
+            for start in (0..stops.len() - 1).step_by(chunk) {
+                let end = (start + chunk).min(stops.len() - 1);
+                let limit = stops[end].0;
+                if limit == stops[start].0 {
+                    continue;
+                }
+                if end == stops.len() - 1 {
+                    code.write_all(b"dup 1 le { ")?;
+                } else {
+                    write!(code, "dup {limit} lt {{ ")?;
+                }
+                interpolate(code, &stops[start..=end], depth)?;
+                // The coordinate is in [0, 1]. Leave a sentinel above the
+                // result so every subsequent guard skips its clause.
+                code.write_all(b"2 } if ")?;
+            }
+            code.write_all(b"pop ")?;
+        }
+        code.write_all(b"}")
     }
 }
 
 // Each branch consumes one coordinate and returns the color components.
-// A balanced tree keeps calculator nesting logarithmic in the stop count.
-fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, impl StopColor)]]) -> Result<()> {
-    if spans.len() > 1 {
-        let (l, r) = spans.split_at(spans.len() / 2);
-        write!(code, "dup {} lt {{ ", r[0][0].0)?;
-        interpolate(code, l)?;
-        code.extend_from_slice(b"} { ");
-        interpolate(code, r)?;
-        code.extend_from_slice(b"} ifelse ");
-        return Ok(());
+// Split overlapping slices at a shared stop. An all-equal half contains
+// no intervals, but its shared endpoint preserves the hard edge.
+fn interpolate(code: &mut impl Write, stops: &[(f32, impl StopColor)], depth: u8) -> Result<()> {
+    if depth == 0 && stops.len() > 2 {
+        return select_interval(code, stops);
     }
-    let pair = spans[0];
+    if stops.len() > 2 {
+        let mid = (stops.len() - 1) / 2;
+        let left = &stops[..=mid];
+        let right = &stops[mid..];
+        let split = stops[mid].0;
+        if split == stops[0].0 {
+            return interpolate(code, right, depth);
+        }
+        if split == stops[stops.len() - 1].0 {
+            return interpolate(code, left, depth);
+        }
+        write!(code, "dup {split} lt {{ ")?;
+        interpolate(code, left, depth - 1)?;
+        code.write_all(b"} { ")?;
+        interpolate(code, right, depth - 1)?;
+        return code.write_all(b"} ifelse ");
+    }
+    let pair = stops;
     let (a, n) = pair[0].1.samples();
     let (b, _) = pair[1].1.samples();
     write!(code, "{} sub {} div ", pair[0].0, pair[1].0 - pair[0].0)?;
     for i in 0..n {
         if i + 1 < n {
-            code.extend_from_slice(b"dup ");
+            code.write_all(b"dup ")?;
         }
         write!(
             code,
@@ -229,8 +267,49 @@ fn interpolate(code: &mut Vec<u8>, spans: &[&[(f32, impl StopColor)]]) -> Result
             a[i]
         )?;
         if i + 1 < n {
-            code.extend_from_slice(b"exch ");
+            code.write_all(b"exch ")?;
         }
     }
     Ok(())
+}
+
+// At a leaf, choose the last interval starting at or before x. Keep
+// the coordinate and one tuple of interpolation operands on the stack.
+// A zero-width interval never contributes, even at a hard edge.
+fn select_interval(code: &mut impl Write, stops: &[(f32, impl StopColor)]) -> Result<()> {
+    let n = stops[0].1.samples().1;
+    let tuple = 2 * n + 2;
+    let both = 2 * tuple;
+    for (i, pair) in stops.windows(2).filter(|p| p[0].0 < p[1].0).enumerate() {
+        let (a, _) = pair[0].1.samples();
+        let (b, _) = pair[1].1.samples();
+        for j in (0..n).rev() {
+            write!(code, "{} {} ", a[j], i32::from(b[j]) - i32::from(a[j]))?;
+        }
+        let start = pair[0].0;
+        write!(code, "{} {start} ", pair[1].0 - start)?;
+        if i != 0 {
+            // floor((x-start)/2) + 1 is zero below the boundary and
+            // one at or above it. Swap tuples only in the latter case.
+            write!(
+                code,
+                "{both} index {start} sub 2 div floor cvi 1 add {tuple} mul {both} exch roll "
+            )?;
+            for _ in 0..tuple {
+                code.write_all(b"pop ")?;
+            }
+        }
+    }
+    // x, (base, delta) in reverse channel order, width, start.
+    write!(code, "{tuple} index exch sub exch div ")?;
+    // Keep t for the next channel. Move each finished component below
+    // all remaining operands, then remove x from under the result.
+    for j in 0..n {
+        if j + 1 < n {
+            write!(code, "dup 4 1 roll mul add 255 div {} 1 roll ", 2 * (n - j))?;
+        } else {
+            code.write_all(b"mul add 255 div ")?;
+        }
+    }
+    write!(code, "{} -1 roll pop ", n + 1)
 }

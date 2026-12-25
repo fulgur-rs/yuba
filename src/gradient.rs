@@ -359,17 +359,37 @@ impl<W: Write> Document<W> {
         {
             id
         } else if let Some(p) = periods {
-            let code = p.function(stops)?;
             let id = self.reserve()?;
-            self.object(id, |chunk| {
-                let mut f = chunk.post_script_function(id, &code);
+            let header = |dict: &mut pdf_writer::Dict<'_>| {
+                dict.pair(Name(b"FunctionType"), 4);
+                let mut input = dict.insert(Name(b"Domain")).array();
                 if let Some(domain) = domain {
-                    f.domain(domain);
+                    input.items(domain);
                 } else {
-                    f.domain([0., 1.]);
+                    input.items([0_f32, 1.]);
                 }
-                f.range((0..count).flat_map(|_| [0., 1.]));
-            })?;
+                drop(input);
+                dict.insert(Name(b"Range"))
+                    .array()
+                    .items((0..count).flat_map(|_| [0_f32, 1.]));
+            };
+            // Keep common ramps in the object batch. Calculator operators
+            // and operands are ASCII, including in binary documents.
+            if stops.len() <= 128 {
+                let mut code = Vec::new();
+                p.function(&mut code, stops)?;
+                self.object(id, |chunk| header(&mut chunk.stream(id, &code)))?;
+            } else {
+                self.writer.stream_at(id, header, |out| {
+                    let mut code =
+                        std::io::BufWriter::with_capacity(crate::writer::BATCH_BYTES, out);
+                    let result = p.function(&mut code, stops);
+                    // Never retry a failed write during BufWriter::drop.
+                    let (out, tail) = code.into_parts();
+                    result?;
+                    out.write_all(&tail.map_err(std::io::Error::other)?)
+                })?;
+            }
             id
         } else {
             let mut segments = Vec::with_capacity(stops.len() - 1);

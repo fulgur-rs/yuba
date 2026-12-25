@@ -1,3 +1,4 @@
+use skrifa::MetadataProvider;
 #[path = "common/test_font.rs"]
 mod test_font;
 use std::{
@@ -46,9 +47,9 @@ fn same_cid_with_different_text_uses_one_subset() -> io::Result<()> {
 }
 
 fn draw<W: Write>(doc: &mut Document<W>, bytes: Arc<Vec<u8>>) -> io::Result<()> {
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-    let a = face.glyph_index('日').unwrap().0;
-    let b = face.glyph_index('本').unwrap().0;
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let a = face.charmap().map('日').unwrap().to_u32() as u16;
+    let b = face.charmap().map('本').unwrap().to_u32() as u16;
     let font = doc.register_font(bytes.clone(), 0, &[])?;
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let p = doc.tag(Some(&root), Tag::new(Role::P))?;

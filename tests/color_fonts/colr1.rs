@@ -476,11 +476,11 @@ fn transparent_middle_stop_keeps_the_two_sides_separate() -> Test {
 #[ignore = "requires Poppler and Ghostscript"]
 fn colr_alpha_multiplies_palette_alpha() -> Test {
     let mut data = fade(&[[0, 0, 0x2000], [0x4000, 1, 0x4000]], 0);
-    let first = ttf_parser::Face::parse(&data, 0)
+    let first = skrifa::FontRef::from_index(&data, 0)
         .unwrap()
-        .raw_face()
-        .table(ttf_parser::Tag::from_bytes(b"CPAL"))
+        .table_data(skrifa::Tag::new(b"CPAL"))
         .unwrap()
+        .as_bytes()
         .as_ptr() as usize
         - data.as_ptr() as usize;
     Arc::make_mut(&mut data)[first + 19] = 128;

@@ -196,12 +196,16 @@ impl<W: Write> Page<'_, W> {
             id
         };
         self.drawing.states.insert(id);
-        self.graphics_scope(
+        let previous = self.drawing.composite_sweeps;
+        self.drawing.composite_sweeps |= mask.is_some() || style.fill.is_some_and(|v| v != 1.);
+        let result = self.graphics_scope(
             self.scope_transform(),
             |content| {
                 content.set_parameters(Name(format!("GS{}", id.get()).as_bytes()));
             },
             draw,
-        )
+        );
+        self.drawing.composite_sweeps = previous;
+        result
     }
 }

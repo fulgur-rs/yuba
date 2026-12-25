@@ -1254,3 +1254,112 @@ fn partial_sweep_pads_and_reflects() -> Result<(), Box<dyn std::error::Error>> {
         9,
     )
 }
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn alternating_sweep_keeps_both_horizontal_sectors() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let id = doc.register_repeating_gradient(
+        Gradient::Sweep([160., 40., 0.]),
+        -0.125..0.375,
+        &[(0., red), (0.5, red), (0.5, blue), (1., blue)],
+    )?;
+    let mut page = doc.start_page(240., 240.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(100., 0., 120., 80.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.with_transparency(yuba::Transparency::opacity(0.5), |page| {
+        page.with_transform(yuba::geom::Transform::from_translate(0., 100.), |p| {
+            p.fill_gradient(id, &path, FillRule::NonZero)
+        })
+    })?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    common::check_pixels(
+        pdf,
+        240,
+        240,
+        &[
+            (115, 200, [255, 0, 0]),
+            (205, 200, [255, 0, 0]),
+            (160, 170, [0, 0, 255]),
+            (160, 230, [0, 0, 255]),
+            (160, 130, [127, 127, 255]),
+            (160, 70, [127, 127, 255]),
+            (115, 100, [255, 127, 127]),
+            (205, 100, [255, 127, 127]),
+        ],
+        5,
+    )
+}
+
+#[test]
+fn repeated_sectors_share_the_translucent_fan_across_pages() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = |t| {
+        [
+            (0., Color::Gray(0)),
+            (t, Color::Gray(0)),
+            (t, Color::Gray(255)),
+            (1., Color::Gray(255)),
+        ]
+    };
+    let shape = Gradient::Sweep([40., 40., 90.]);
+    let fan = doc.register_repeating_gradient(shape, -0.125..0.375, &stops(0.5))?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 80., 80.).unwrap());
+    for _ in 0..3 {
+        assert_eq!(
+            doc.register_repeating_gradient(shape, -0.125..0.375, &stops(0.5))?,
+            fan
+        );
+        let mut page = doc.start_page(80., 80.)?;
+        page.with_transparency(yuba::Transparency::opacity(0.5), |p| {
+            p.fill_gradient(fan, &path, FillRule::NonZero)
+        })?;
+        page.finish()?;
+    }
+    for (span, edge) in [(0.000001, 0.5), (0.05, 0.5), (0.5, 0.000001)] {
+        doc.register_repeating_gradient(shape, 0.0..span, &stops(edge))?;
+    }
+    let bytes = doc.finish()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches("/ShadingType 6").count(), 1);
+    assert_eq!(raw.matches("/Subtype /Form").count(), 1);
+    assert_eq!(raw.matches("/ShadingType 1").count(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn repeated_sectors_apply_the_luminosity_mask_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(120., 80.)?;
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let group = page.create_gradient_group(
+        Gradient::Sweep([60., 40., 0.]).interval(-0.125..0.375),
+        &[
+            (0., red, 255),
+            (0.5, red, 255),
+            (0.5, blue, 128),
+            (1., blue, 128),
+        ],
+        yuba::GradientSpread::Repeat,
+        Rect::from_xywh(0., 0., 120., 80.).unwrap(),
+    )?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        80,
+        &[
+            (15, 40, [255, 0, 0]),
+            (105, 40, [255, 0, 0]),
+            (60, 10, [127, 127, 255]),
+            (60, 70, [127, 127, 255]),
+        ],
+        5,
+    )
+}

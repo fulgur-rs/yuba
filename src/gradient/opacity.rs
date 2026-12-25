@@ -1,6 +1,4 @@
-use super::{
-    Color, Document, FillRule, Gradient, GradientGeometry, GradientId, GradientSpread, Page,
-};
+use super::{Color, Document, FillRule, GradientGeometry, GradientId, GradientSpread, Page};
 use crate::{
     Group, GroupOptions, IccProfileId, MaskType, PageBox, PageSettings, SpotColor, Transparency,
     geom::{PathBuilder, Rect},
@@ -53,7 +51,7 @@ impl<F: Fn(usize) -> (f32, Color) + Copy> super::Stops for Layer<F> {
 impl<W: Write> Document<W> {
     /// Register separate color and coverage shadings for custom patterns and clips.
     /// Stops follow [Self::register_gradient]. Supply local bounds for Repeat or
-    /// Reflect unless the shape has an explicit [Gradient::interval].
+    /// Reflect unless the shape has an explicit [crate::Gradient::interval].
     ///
     /// The second handle is absent for fully opaque stops. Otherwise paint
     /// it as a luminosity mask, even for uniform non-opaque alpha. Both
@@ -110,7 +108,7 @@ impl<W: Write> Page<'_, W> {
 
     /// Create a reusable vector gradient clipped to a rectangle in local PDF coordinates.
     /// Each stop contains a position, color and opacity (0 transparent, 255 opaque).
-    /// [Gradient::interval] applies to both the colors and their opacity.
+    /// [crate::Gradient::interval] applies to both the colors and their opacity.
     /// Stop and spread rules follow [Self::register_gradient_with_spread].
     ///
     /// Paint with [Self::draw_group], optionally inside a transform or clip.
@@ -210,8 +208,6 @@ impl<W: Write> Page<'_, W> {
                 ..Default::default()
             })
         };
-        // Some renderers paint neighboring sweep patches over the same pixel.
-        // Composite the assembled mesh once so opacity cannot accumulate there.
         let options = GroupOptions {
             isolated: false,
             knockout: false,
@@ -219,17 +215,9 @@ impl<W: Write> Page<'_, W> {
         let Some(style) = style else {
             return shading_group(self.doc, color, options);
         };
-        let mesh = if geometry.interval.is_none() && matches!(geometry.shape, Gradient::Sweep(_)) {
-            Some(shading_group(self.doc, color, options)?)
-        } else {
-            None
-        };
         let mut layer = Page::new(self.doc, settings);
         layer.nested = true;
-        layer.with_transparency(style, |p| match &mesh {
-            Some(group) => p.draw_group(group),
-            None => p.fill_gradient(color, &path, FillRule::NonZero),
-        })?;
+        layer.with_transparency(style, |p| p.fill_gradient(color, &path, FillRule::NonZero))?;
         layer.finish_as_group(options)
     }
 }

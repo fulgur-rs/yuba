@@ -332,6 +332,7 @@ pub(crate) struct Drawing {
     pub(crate) color_spaces: crate::color::ColorSpaces,
     pub(crate) patterns: std::collections::BTreeSet<Ref>,
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
+    pub(crate) composite_sweeps: bool,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, XObject>,
     pub(crate) auxiliary_fonts: std::collections::BTreeSet<Ref>,
@@ -369,6 +370,7 @@ impl Drawing {
             color_spaces: Default::default(),
             patterns: Default::default(),
             shadings: Default::default(),
+            composite_sweeps: false,
             states: Default::default(),
             xobjects: Default::default(),
         }

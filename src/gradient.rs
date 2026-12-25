@@ -64,14 +64,20 @@ impl Gradient {
 pub struct GradientId {
     owner: u64,
     id: Ref,
-    center: Option<[u32; 2]>,
+    sweep: Option<Sweep>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct Sweep {
+    center: [u32; 2],
+    mesh: bool,
 }
 impl GradientId {
     pub(crate) fn resolve(self, doc: &Document<impl Write>) -> Result<(Ref, Option<[f32; 2]>)> {
         if self.owner != doc.serial {
             return Err(invalid("unregistered gradient"));
         }
-        Ok((self.id, self.center.map(|p| p.map(f32::from_bits))))
+        Ok((self.id, self.sweep.map(|s| s.center.map(f32::from_bits))))
     }
 }
 
@@ -147,7 +153,7 @@ impl<W: Write> Document<W> {
     /// Limit each deduplication index for gradients, gradient placements
     /// and transparency states. When full, the next distinct entry starts a
     /// fresh batch. Use None for document-wide reuse (default) or Some(0)
-    /// for no indexing. A fixed last color function per color space remains.
+    /// for no indexing. The latest sweep group and one function per color space remain.
     pub fn set_paint_cache_limit(&mut self, limit: Option<usize>) {
         self.gradients.set_limit(limit);
         self.gradient_patterns.set_limit(limit);
@@ -160,6 +166,7 @@ impl<W: Write> Document<W> {
         self.gradient_patterns.clear();
         self.states.clear();
         self.gradient_functions = Default::default();
+        self.last_sweep_group = None;
     }
     /// Register a gradient with nondecreasing stops from 0 to 1.
     /// Repeated interior offsets make a hard edge between the first
@@ -194,7 +201,8 @@ impl<W: Write> Document<W> {
     /// The full axis, radius change or sweep turn spans `0..1`. For example,
     /// `-0.125..0.375` starts one eighth before the origin and repeats twice.
     /// The geometry stays fixed, with endpoint colors extended beyond its
-    /// bounds. The PDF calculator function stores only one period.
+    /// bounds. Dense repeats use a calculator storing only one period.
+    /// Small sweeps of solid sectors use explicit mesh edges.
     pub fn register_repeating_gradient(
         &mut self,
         shape: Gradient,
@@ -382,9 +390,13 @@ impl<W: Write> Document<W> {
             _ => None,
         };
         let owner = self.serial;
-        let handle = |id| GradientId { owner, id, center };
-        if let Some(&id) = self.gradients.get(&key) {
-            return Ok(handle(id));
+        let handle = |id, mesh| GradientId {
+            owner,
+            id,
+            sweep: center.map(|center| Sweep { center, mesh }),
+        };
+        if let Some(&(id, mesh)) = self.gradients.get(&key) {
+            return Ok(handle(id, mesh));
         }
         let colors = self.colors;
         let write_attributes = |dict: &mut pdf_writer::Dict<'_>| {
@@ -405,11 +417,17 @@ impl<W: Write> Document<W> {
         let compress = self.compress;
         let filter = compress.then_some(Name(b"FlateDecode"));
         let local = periods.as_ref().and_then(|p| p.local);
+        let sectors = match (shape, &periods) {
+            (Gradient::Sweep(_), Some(p)) => solid_sectors(stops, p),
+            _ => None,
+        };
         let kind = match shape {
             Gradient::Radial(_) if local.is_some() => FunctionShadingType::Function,
             Gradient::Linear(_) => FunctionShadingType::Axial,
             Gradient::Radial(_) => FunctionShadingType::Radial,
-            Gradient::Sweep(_) if periods.is_some() => FunctionShadingType::Function,
+            Gradient::Sweep(_) if periods.is_some() && sectors.is_none() => {
+                FunctionShadingType::Function
+            }
             Gradient::Sweep([_, _, start]) => {
                 let id = self.reserve()?;
                 let header = |mesh: &mut pdf_writer::Dict<'_>, ascii| {
@@ -427,11 +445,20 @@ impl<W: Write> Document<W> {
                         );
                     write_attributes(mesh);
                 };
-                self.writer
-                    .write_blocks(id, compress, header, sweep_blocks(start, stops))?;
-                self.gradients.insert(key, id);
+                if let Some(sectors) = sectors {
+                    self.writer.write_blocks(
+                        id,
+                        compress,
+                        header,
+                        sweep_blocks(start, sectors.as_slice()),
+                    )?;
+                } else {
+                    self.writer
+                        .write_blocks(id, compress, header, sweep_blocks(start, stops))?;
+                }
+                self.gradients.insert(key, (id, true));
                 self.colors_locked = true;
-                return Ok(handle(id));
+                return Ok(handle(id, true));
             }
         };
         let domain = if let Some((_, k)) = local {
@@ -533,9 +560,9 @@ impl<W: Write> Document<W> {
             }
             write_attributes(&mut shading);
         })?;
-        self.gradients.insert(key, id);
+        self.gradients.insert(key, (id, false));
         self.colors_locked = true;
-        Ok(handle(id))
+        Ok(handle(id, false))
     }
 }
 
@@ -720,18 +747,89 @@ impl<W: Write> Page<'_, W> {
             }
             matrix = Some([scale, 0., 0., scale, x, y]);
         }
-        self.drawing.shadings.insert(id);
+        // Paint the entire unit fan once under a soft mask or opacity.
+        // Adjacent mesh patches can otherwise darken their shared edges.
+        let unit = crate::PageBox::new(-1., -1., 1., 1.);
+        let group = if self.drawing.composite_sweeps && gradient.sweep.is_some_and(|s| s.mesh) {
+            if let Some((_, group)) = self.doc.last_sweep_group.filter(|&(key, _)| key == id) {
+                Some(group)
+            } else {
+                self.begin_group(unit)?;
+                self.draw_shading(id);
+                let group = self.end_group(crate::GroupOptions {
+                    isolated: false,
+                    knockout: false,
+                })?;
+                self.doc.last_sweep_group = Some((id, group.id));
+                Some(group.id)
+            }
+        } else {
+            None
+        };
         self.drawing.content.save_state();
         clip.clip(&mut self.drawing.content, rule);
         if let Some(matrix) = matrix {
             self.drawing.content.transform(matrix);
         }
+        let result = if let Some(group) = group {
+            self.place_form(&format!("G{}", group.get()), group, Some(unit))
+        } else {
+            self.draw_shading(id);
+            Ok(())
+        };
+        self.drawing.content.restore_state();
+        result
+    }
+
+    fn draw_shading(&mut self, id: Ref) {
+        self.drawing.shadings.insert(id);
         self.drawing
             .content
-            .shading(Name(format!("Sh{}", id.get()).as_bytes()))
-            .restore_state();
-        Ok(())
+            .shading(Name(format!("Sh{}", id.get()).as_bytes()));
     }
+}
+
+// Adaptive sampling of a Type 1 shading can miss whole sectors when
+// several probes land on the same flat color. Give those edges to the
+// renderer explicitly, within the subdivision budget of a single fan.
+fn solid_sectors<S: Stops>(stops: S, p: &spread::Periods) -> Option<Vec<(f32, S::Sample)>> {
+    let spread::Mapping::Periodic {
+        start,
+        span,
+        reflect: false,
+    } = p.mapping
+    else {
+        return None;
+    };
+    const LIMIT: usize = 32;
+    if span > LIMIT as f32 || !(4..=LIMIT * 2).contains(&stops.len()) {
+        return None;
+    }
+    if stops
+        .pairs()
+        .any(|w| w[0].0 < w[1].0 && w[0].1.samples() != w[1].1.samples())
+    {
+        return None;
+    }
+    let mut edges = Vec::new();
+    let start = f64::from(start);
+    let span = f64::from(span);
+    for cycle in 0..=span.ceil() as usize {
+        let position = |t: f32| ((cycle as f64 - start + f64::from(t)) / span).clamp(0., 1.) as f32;
+        for pair in stops.pairs() {
+            let a = position(pair[0].0);
+            let b = position(pair[1].0);
+            if a < b {
+                // Keep very narrow sectors in the calculator rather than
+                // collapsing both rays onto a single 16-bit mesh coordinate.
+                if edges.len() == LIMIT * 2 || b - a < 1. / 65535. {
+                    return None;
+                }
+                edges.extend([(a, pair[0].1), (b, pair[1].1)]);
+            }
+        }
+    }
+    (!edges.is_empty()).then_some(edges)
 }
 
 // A unit fan of degenerate Coons patches. Only the angular coordinate

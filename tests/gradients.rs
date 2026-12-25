@@ -792,19 +792,20 @@ fn full_pattern_index_updates_one_transform_without_evicting_others() -> std::io
     Ok(())
 }
 
+struct BoundedSink(Vec<u8>);
+impl std::io::Write for BoundedSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        assert!(bytes.len() <= 65536, "write of {} bytes", bytes.len());
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn std::error::Error>> {
-    struct Sink(Vec<u8>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            assert!(bytes.len() <= 65536, "write of {} bytes", bytes.len());
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let stops: Vec<_> = (0..=4097)
         .map(|i| (i as f32 / 4097., Color::Rgb(i as u8, 20, 40)))
         .collect();
@@ -812,9 +813,9 @@ fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn s
     let mut expected = None;
     for ascii in [false, true] {
         let mut doc = if ascii {
-            Document::new_ascii(Sink(Vec::new()), (1, 7))?
+            Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?
         } else {
-            Document::new(Sink(Vec::new()))?
+            Document::new(BoundedSink(Vec::new()))?
         };
         let id = doc.register_gradient(shape, &stops)?;
         assert_eq!(id, doc.register_gradient(shape, &stops)?);
@@ -872,4 +873,127 @@ fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn s
     );
     assert!(doc.finish().is_err());
     Ok(())
+}
+
+#[test]
+fn periodic_gradient_streams_the_calculator_with_hard_stops() -> std::io::Result<()> {
+    let mut stops = Vec::new();
+    for i in 0..=2048 {
+        let pos = i as f32 / 2048.;
+        stops.push((pos, Color::Gray(0)));
+        if i > 0 && i < 2048 {
+            stops.extend([(pos, Color::Gray(100)), (pos, Color::Gray(255))]);
+        }
+    }
+    let shape = Gradient::Linear([0., 0., 100., 0.]);
+    let mut doc = Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?;
+    let id = doc.register_repeating_gradient(shape, 0.0..0.5, &stops)?;
+    assert_eq!(
+        id,
+        doc.register_repeating_gradient(shape, 0.0..0.5, &stops)?
+    );
+    doc.start_page(100., 100.)?.finish()?;
+    let bytes = doc.finish()?.0;
+    let pdf = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(pdf.matches("/FunctionType 4").count(), 1);
+    assert!(pdf.matches('{').count() <= 1025);
+    assert_eq!(pdf.matches("255 -255 0.00048828125 ").count(), 2047);
+    assert!(!pdf.contains(" 0 div "));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn large_periodic_gradient_renders_both_sides_of_a_hard_edge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let mut stops = Vec::new();
+    for i in 0..=8192 {
+        let pos = i as f32 / 8192.;
+        if i == 4096 {
+            stops.push((pos, red));
+            // An entire block of coincident stops contains no paintable intervals.
+            stops.extend(std::iter::repeat_n((pos, Color::Rgb(0, 255, 0)), 512));
+        }
+        stops.push((pos, if i < 4096 { red } else { blue }));
+    }
+    let mut doc = Document::new(Vec::new())?;
+    let id =
+        doc.register_repeating_gradient(Gradient::Linear([0., 0., 100., 0.]), 0.0..0.5, &stops)?;
+    let mut page = doc.start_page(100., 20.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 20.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        20,
+        &[
+            (10, 10, [255, 0, 0]),
+            (35, 10, [0, 0, 255]),
+            (60, 10, [255, 0, 0]),
+            (85, 10, [0, 0, 255]),
+        ],
+        0,
+    )
+}
+
+#[test]
+fn failed_calculator_write_is_not_retried() -> std::io::Result<()> {
+    struct Broken(bool);
+    impl std::io::Write for Broken {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            assert!(!self.0, "retry after sink failure");
+            if data.len() > 32 * 1024 {
+                self.0 = true;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut doc = Document::new(Broken(false))?;
+    let stops: Vec<_> = (0..=2048)
+        .map(|i| (i as f32 / 2048., Color::Gray(i as u8)))
+        .collect();
+    let shape = Gradient::Linear([0., 0., 100., 0.]);
+    let err = doc
+        .register_repeating_gradient(shape, 0.0..0.5, &stops)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn large_periodic_gradient_interpolates_all_channels() -> Result<(), Box<dyn std::error::Error>> {
+    let stops: Vec<_> = (0..=1024)
+        .map(|i| {
+            let t = i as f32 / 1024.;
+            let v = (t * 255.).round() as u8;
+            (t, Color::Rgb(v, 255 - v, v / 2))
+        })
+        .collect();
+    let mut doc = Document::new(Vec::new())?;
+    let id =
+        doc.register_repeating_gradient(Gradient::Linear([0., 0., 400., 0.]), 0.0..0.5, &stops)?;
+    let mut page = doc.start_page(400., 10.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 400., 10.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        400,
+        10,
+        &[
+            (25, 5, [32, 223, 16]),
+            (100, 5, [128, 127, 64]),
+            (375, 5, [223, 32, 111]),
+        ],
+        2,
+    )
 }

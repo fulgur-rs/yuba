@@ -77,6 +77,7 @@ fn reader_attachments_roundtrip_with_short_reads() -> Result<(), Box<dyn std::er
         doc.enable_content_ids()?;
         doc.start_page(60., 60.)?.finish()?;
         let bytes: Vec<u8> = (0..130_003).map(|i| (i % 251) as u8).collect();
+        doc.set_attachment_byte_limit(Some(6 + 2 * bytes.len() as u64));
         for (name, compress, len) in [
             ("empty", false, 0),
             ("one", false, 1),
@@ -187,6 +188,73 @@ fn streamed_attachment_stops_on_output_error() -> std::io::Result<()> {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     assert!(source.limit() > 900_000);
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn attachment_limit_counts_source_bytes_across_methods() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.start_page(50., 50.)?.finish()?;
+    doc.attach(Attachment::new("first"), b"123")?;
+    doc.set_attachment_byte_limit(Some(5));
+    let file = Attachment::new("second");
+    assert!(doc.attach(file, &[0; 256_000]).is_err());
+    assert!(doc.attach(file, b"456").is_err());
+    doc.attach_reader(file, &b"45"[..])?;
+    doc.attach_reader(Attachment::new("empty"), std::io::empty())?;
+    assert!(doc.attach(Attachment::new("third"), b"6").is_err());
+    doc.set_attachment_byte_limit(None);
+    doc.attach(Attachment::new("third"), b"6")?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn attachment_reader_probes_one_extra_byte_and_invalidates_output() -> std::io::Result<()> {
+    use std::io::Read;
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let mut doc = if ascii {
+                Document::new_ascii(Vec::new(), (1, 7))?
+            } else {
+                Document::new(Vec::new())?
+            };
+            doc.start_page(50., 50.)?.finish()?;
+            doc.set_attachment_byte_limit(Some(8195));
+            doc.attach(Attachment::new("first"), b"123")?;
+            let mut file = Attachment::new("second");
+            file.compress = compress;
+            let mut input = std::io::repeat(42).take(100_000);
+            let err = doc.attach_reader(file, &mut input).unwrap_err();
+            assert_eq!(err.to_string(), "attachment byte limit exceeded");
+            assert_eq!(input.limit(), 100_000 - 8193);
+            assert!(doc.finish().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn attachment_limit_retries_interrupted_probe_and_reports_read_failure() -> std::io::Result<()> {
+    use std::io::{self, Read};
+    struct Probe(bool);
+    impl Read for Probe {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert_eq!(bytes.len(), 1);
+            if std::mem::take(&mut self.0) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Err(io::Error::other("probe failed"))
+        }
+    }
+    let mut doc = Document::new(Vec::new())?;
+    doc.start_page(50., 50.)?.finish()?;
+    doc.set_attachment_byte_limit(Some(0));
+    let error = doc
+        .attach_reader(Attachment::new("file"), Probe(true))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "probe failed");
     assert!(doc.finish().is_err());
     Ok(())
 }

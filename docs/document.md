@@ -50,6 +50,8 @@ Add a bookmark before writing its target with `doc.bookmark_named(1, "Chapter 2"
 
 For large attachments, call `doc.attach_reader(yuba::Attachment::new("input.bin"), reader)?`. The `reader` can be a file or pipe implementing `std::io::Read`. Yuba embeds data as it reads and finalizes the original size and encoded length at EOF. Compression and ASCII85 operate in chunks. Each length is limited to 2,147,483,647 bytes. Discard output on read or write failure.
 
+Use `doc.set_attachment_byte_limit(Some(16 * 1024 * 1024))` to allow a total of 16 MiB of attachment input across `attach` and `attach_reader`. This counts source bytes before compression or ASCII85 encoding, including files already embedded. A slice that exceeds the remaining budget is rejected before writing. A reader at the limit must reach EOF. Yuba probes one more byte and fails the document if more data arrives. Discard partial output on failure. Pass `None` to remove the budget.
+
 ```sh
 cargo run --release --example attach -- --compress < input.bin > report.pdf
 ```

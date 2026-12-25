@@ -1,8 +1,9 @@
 mod canvas;
 mod gif_source;
 mod png_source;
-mod stencil;
 mod webp_source;
+
+mod stencil;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};

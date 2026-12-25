@@ -313,3 +313,65 @@ fn profiled_groups_in_tagged_archive() -> Result<(), Box<dyn std::error::Error>>
     assert!(errors.is_empty());
     Ok(())
 }
+
+#[test]
+fn explicit_interval_shares_profiled_color_and_masks() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let profile = doc.register_icc_profile(yuba::SRGB)?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), RED)?;
+    let shape = Gradient::Sweep([60., 20., 0.]);
+    let arc = shape.interval(0.125..0.375);
+    let spread = GradientSpread::Reflect;
+    let bounds = row(0.);
+    doc.register_icc_gradient_with_spread(profile, arc, &[(0., RED), (1., RED)], spread, bounds)?;
+    doc.register_spot_gradient_with_spread(&ink, arc, &[(0., 255), (1., 255)], spread, bounds)?;
+    let mut page = doc.start_page(120., 40.)?;
+    let a = page.create_icc_gradient_group(profile, arc, &FADE, spread, bounds)?;
+    page.draw_group(&a)?;
+    page.flush_content()?;
+    let b = page.create_spot_gradient_group(
+        &ink,
+        arc,
+        &[(0., 255, 0), (1., 255, 255)],
+        spread,
+        bounds,
+    )?;
+    page.draw_group(&b)?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/ShadingType 1").count(), 3);
+    assert_eq!(pdf.matches("/ColorSpace /DeviceGray").count(), 1);
+    assert_eq!(pdf.matches("/Subtype /Form").count(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sweep_interval_controls_color_and_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(200., 200.)?;
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 200., 200.)
+        .fill_nonzero();
+    let group = page.create_gradient_group(
+        Gradient::Sweep([100., 100., 0.]).interval(0.125..0.375),
+        &[(0., RED, 0), (1., Color::Rgb(0, 255, 0), 255)],
+        GradientSpread::Pad,
+        Rect::from_xywh(0., 0., 200., 200.).unwrap(),
+    )?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        200,
+        &[
+            (180, 80, [0, 0, 255]),
+            (100, 20, [64, 64, 128]),
+            (20, 100, [0, 255, 0]),
+        ],
+        9,
+    )
+}

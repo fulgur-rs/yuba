@@ -1,4 +1,4 @@
-use super::{Color, FillRule, Gradient, GradientSpread, Page};
+use super::{Color, FillRule, Gradient, GradientGeometry, GradientSpread, Page};
 use crate::{
     Group, GroupOptions, IccProfileId, MaskType, PageBox, PageSettings, SpotColor, Transparency,
     geom::{PathBuilder, Rect},
@@ -9,6 +9,7 @@ use std::io::{Result, Write};
 impl<W: Write> Page<'_, W> {
     /// Create a reusable vector gradient clipped to a rectangle in local PDF coordinates.
     /// Each stop contains a position, color and opacity (0 transparent, 255 opaque).
+    /// [Gradient::interval] applies to both the colors and their opacity.
     /// Stop and spread rules follow [Self::register_gradient_with_spread].
     ///
     /// Paint with [Self::draw_group], optionally inside a transform or clip.
@@ -16,12 +17,12 @@ impl<W: Write> Page<'_, W> {
     /// transparency groups, so use [Self::fill_gradient] for PDF/A-1.
     pub fn create_gradient_group(
         &mut self,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color, u8)],
         spread: GradientSpread,
         bounds: Rect,
     ) -> Result<Group> {
-        self.gradient_group(shape, stops, spread, bounds, |color| color, None)
+        self.gradient_group(shape.into(), stops, spread, bounds, |color| color, None)
     }
 
     /// Create a [gradient group](Self::create_gradient_group) whose color
@@ -30,7 +31,7 @@ impl<W: Write> Page<'_, W> {
     pub fn create_icc_gradient_group(
         &mut self,
         profile: IccProfileId,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, Color, u8)],
         spread: GradientSpread,
         bounds: Rect,
@@ -38,7 +39,7 @@ impl<W: Write> Page<'_, W> {
         let space = self
             .doc
             .gradient_profile(profile, stops.first().map(|s| s.1))?;
-        self.gradient_group(shape, stops, spread, bounds, |color| color, space)
+        self.gradient_group(shape.into(), stops, spread, bounds, |color| color, space)
     }
 
     /// Create a [gradient group](Self::create_gradient_group) in a single
@@ -47,19 +48,26 @@ impl<W: Write> Page<'_, W> {
     pub fn create_spot_gradient_group(
         &mut self,
         ink: &SpotColor,
-        shape: Gradient,
+        shape: impl Into<GradientGeometry>,
         stops: &[(f32, u8, u8)],
         spread: GradientSpread,
         bounds: Rect,
     ) -> Result<Group> {
         let space = super::Override::Ink(ink.reference(self.doc)?);
         // A tint uses a single sample. The override supplies the separation.
-        self.gradient_group(shape, stops, spread, bounds, Color::Gray, Some(space))
+        self.gradient_group(
+            shape.into(),
+            stops,
+            spread,
+            bounds,
+            Color::Gray,
+            Some(space),
+        )
     }
 
     fn gradient_group<C: Copy>(
         &mut self,
-        shape: Gradient,
+        geometry: GradientGeometry,
         stops: &[(f32, C, u8)],
         spread: GradientSpread,
         bounds: Rect,
@@ -80,7 +88,7 @@ impl<W: Write> Page<'_, W> {
             .collect();
         let color = self
             .doc
-            .register_spread(shape, &ramp, spread, bounds, space)?;
+            .register_spread(geometry, &ramp, spread, bounds, space)?;
         let path = PathBuilder::from_rect(bounds);
         let shading_group = |doc: &mut crate::Document<W>, id, options| {
             let mut layer = Page::new(doc, settings);
@@ -94,7 +102,7 @@ impl<W: Write> Page<'_, W> {
             for (entry, stop) in ramp.iter_mut().zip(stops) {
                 entry.1 = self.doc.colors.mask_sample(stop.2);
             }
-            let opacity = self.register_gradient_with_spread(shape, &ramp, spread, bounds)?;
+            let opacity = self.register_gradient_with_spread(geometry, &ramp, spread, bounds)?;
             let mask = shading_group(self.doc, opacity, GroupOptions::default())?;
             Some(Transparency {
                 mask: Some((mask, MaskType::Luminosity)),
@@ -110,7 +118,7 @@ impl<W: Write> Page<'_, W> {
         let Some(style) = style else {
             return shading_group(self.doc, color, options);
         };
-        let mesh = if matches!(shape, Gradient::Sweep(_)) {
+        let mesh = if geometry.interval.is_none() && matches!(geometry.shape, Gradient::Sweep(_)) {
             Some(shading_group(self.doc, color, options)?)
         } else {
             None

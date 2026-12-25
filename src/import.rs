@@ -178,16 +178,30 @@ impl StreamLimits {
         // The caller may have edited the parsed document without updating Length.
         self.check_bytes(stream.content.len())?;
         if self.max_filters.is_some()
-            && let Ok(value) = stream.dict.get(b"Filter")
+            && let Some((_, value)) = filter_entry(pdf, stream, b"Filter")?
         {
-            self.check_filters(match page::resolve(pdf, value)? {
+            self.check_filters(match value {
                 Object::Array(filters) => filters.len(),
-                Object::Null => 0,
                 _ => 1,
             })?;
         }
         Ok(())
     }
+}
+
+// A null dictionary value means the entry is absent. Keep the original
+// reference for copying and the resolved value for inspection. Null slots
+// *inside* DecodeParms arrays still correspond to individual filters.
+fn filter_entry<'a>(
+    pdf: &'a lopdf::Document,
+    stream: &'a Stream,
+    key: &[u8],
+) -> Result<Option<(&'a Object, &'a Object)>> {
+    let Ok(value) = stream.dict.get(key) else {
+        return Ok(None);
+    };
+    let resolved = page::resolve(pdf, value)?;
+    Ok((!resolved.is_null()).then_some((value, resolved)))
 }
 
 /// Input plus a per-destination object map. Drop after the final import.

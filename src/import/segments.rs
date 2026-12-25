@@ -184,7 +184,7 @@ impl Segments<'_> {
             };
             #[cfg(not(feature = "flpdf"))]
             let source = stream;
-            if !source.dict.has(b"Filter") {
+            if filter_entry(&self.input.page, source, b"Filter")?.is_none() {
                 push(&source.content)?;
                 continue;
             }

@@ -680,6 +680,10 @@ impl<W: Write> Document<W> {
         }
         if start == 0 {
             self.glyph_adjustments = Vec::new();
+            #[cfg(feature = "text")]
+            {
+                self.text_buffer = None;
+            }
         }
         if start == self.fonts.len() {
             return Ok(());

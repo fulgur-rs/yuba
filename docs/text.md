@@ -14,6 +14,8 @@ Yuba uses HarfRust for single-run shaping. Import `Direction`, `Language`, `Scri
 
 The first nonempty shaping request parses the face using the shared font bytes. The document reuses that face until the font is released. It also reuses the two most recent shaping plans for runs with up to four whole-run OpenType feature overrides. Each plan matches the font registration, direction, script, language and ordered feature settings. Plans hold no text or positioned glyphs. Longer feature lists and byte-range overrides work without using or displacing the cached plans.
 
+Direct calls to `draw_text` and `draw_text_with` reuse one empty shaping buffer across lines and pages. The document clears glyphs and positions after drawing, discards the buffer after large runs, and releases it on `finish_fonts()`. The reuse threshold affects caching only. Applications can still pass longer strings.
+
 For a repeating heading, shape it once with `let run = doc.shape_text(font, 18., "日本語", Default::default())?;`. Use `run.advance()` for the pen displacement in points and `run.draw(&mut page, [40., 530.], yuba::GlyphPaint::Fill)?` on each page. `page.shape_text` also works while a page is open. The run borrows the string and owns its glyph positions. Drop it when you no longer need it. It keeps no font bytes alive, and drawing requires the original document and an active font handle. Use `doc.font_units_per_em(font)` for the face's design scale.
 
 `run.draw_outlines(&mut page, origin)?` paints a copy with no extractable text. For a stroked outline followed by a selectable fill, use `run.stroke_outlines(&mut page, origin, &stroke, false)?` before `run.draw`. Pass `true` for a stroke-only copy to paint color glyphs.

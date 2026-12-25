@@ -1292,3 +1292,95 @@ fn workers_share_subsets_without_sharing_text_or_holding_the_source_after_drop()
     drop(cache);
     assert!(source.upgrade().is_none());
 }
+
+#[test]
+fn descriptor_preserves_typographic_metrics_after_subsetting() -> std::io::Result<()> {
+    for (asc, desc, cap, expected) in [
+        (880i16, -120i16, 733i16, [880, -120, 733]),
+        (0, 0, 0, [1000, 0, 1000]),
+    ] {
+        let mut os2 = vec![0; 96];
+        os2[..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&asc.to_be_bytes());
+        os2[70..72].copy_from_slice(&desc.to_be_bytes());
+        os2[88..90].copy_from_slice(&cap.to_be_bytes());
+        let data = test_font::fixture(vec![(b"OS/2", os2)]);
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(
+            font,
+            12.,
+            &[Glyph {
+                id: 1,
+                x: 10.,
+                y: 50.,
+                text: "A",
+            }],
+        )?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let text = String::from_utf8_lossy(&pdf);
+        for (key, value) in ["Ascent", "Descent", "CapHeight"].into_iter().zip(expected) {
+            assert!(
+                text.contains(&format!("/{key} {value}\n")),
+                "expected {key} = {value}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn descriptor_uses_same_avar2_location_as_subset() -> std::io::Result<()> {
+    use test_font::words;
+    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend(b"wght");
+    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
+    let mut os2 = vec![0; 78];
+    os2[68..72].copy_from_slice(&words(&[800, (-120i16) as u16]));
+    // A single positive region. The avar v2 store maps 0.5 to 1.0,
+    // where MVAR adds 100 units to the typographic ascent.
+    let store = |delta| {
+        words(&[
+            1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000, 1, 1, 1, 0, delta,
+        ])
+    };
+    let mut avar = words(&[
+        2, 0, 0, 1, 3, 0xc000, 0xc000, 0, 0, 0x4000, 0x4000, 0, 0, 0, 30,
+    ]);
+    avar.extend(store(0x4000));
+    let mut mvar = words(&[1, 0, 0, 8, 1, 20]);
+    mvar.extend(b"hasc");
+    mvar.extend(words(&[0, 0]));
+    mvar.extend(store(100));
+    let data = test_font::fixture(vec![
+        (b"OS/2", os2),
+        (b"fvar", fvar),
+        (b"avar", avar),
+        (b"MVAR", mvar),
+    ]);
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data, 0, &[(*b"wght", 650.)])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(
+        font,
+        12.,
+        &[Glyph {
+            id: 1,
+            x: 10.,
+            y: 50.,
+            text: "A",
+        }],
+    )?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(
+        text.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("/Ascent ")),
+        Some("/Ascent 900")
+    );
+    Ok(())
+}

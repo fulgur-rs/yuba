@@ -58,10 +58,10 @@ impl Font {
                     } else {
                         self.reference.unwrap()
                     };
-                    aliases.descendant = Some((
-                        w.reserve()?,
-                        subset_name(&self.data, self.index, &self.key, root)?,
-                    ));
+                    let original = Face::parse(self.data.as_ref().as_ref(), self.index)
+                        .map_err(|_| invalid("invalid font face"))?;
+                    aliases.descendant =
+                        Some((w.reserve()?, subset_name(&original, &self.key, root)));
                 }
                 let (descendant, label) = aliases.descendant.as_ref().unwrap();
                 w.object(id, |c| {

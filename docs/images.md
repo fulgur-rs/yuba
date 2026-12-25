@@ -28,6 +28,8 @@ Yuba reads embedded ICC profiles from JPEG, PNG and WebP and profiles preceding 
 
 Yuba embeds 8-bit gray, RGB and YCbCr JPEGs directly after checking headers and the end marker. It skips full compressed data validation. For RGB samples, Yuba specifies `/ColorTransform 0`. When only the R, G and B component IDs identify RGB, Yuba adds an Adobe APP14 marker while streaming the original compressed samples. This keeps readers from interpreting them as YCbCr. Conflicting JFIF and Adobe transforms or repeated APP14 markers in three-component JPEGs cause `register_direct_jpeg` to return `None`. The general image API then decodes the pixels.
 
+For a JPEG whose frame header declares a zero height, Yuba reads the Define Number of Lines (DNL) marker after the first scan. Missing or malformed line counts return an error before image or profile registration. The height limit applies to the resolved value. Direct embedding streams the JPEG with the height in the frame header and the DNL marker removed. Compressed samples stay intact. If conversion to RGB requires decoding, the normalized copy also counts against the image allocation budget.
+
 Adobe APP14 8-bit CMYK or YCCK JPEGs with a CMYK profile can coexist with an RGB document default. Yuba decodes to RGB if the image explicitly requests an RGB profile or lacks a profile and the document sets only RGB. This decoding performs no ICC conversion.
 
 `draw_image` uses stored orientation. To honor JPEG, PNG or WebP Exif, pass the result of `yuba::image_orientation(&bytes)?` to `page.draw_image_oriented`. Specify the rectangle after rotation and reflection. The [JPEG example](../examples/jpeg.rs) releases each source after registration and writes pages to stdout one at a time.

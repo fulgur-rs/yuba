@@ -378,10 +378,12 @@ pub(super) fn embed(
         let mut names = Vec::with_capacity(entries.len());
         for i in 1..=entries.len() {
             names.push(format!("G{i}"));
-            if let Some(t) = text.get((slot * CAPACITY + i - 1) as u16)
-                && !t.value.is_empty()
+            if let Some(value) = text
+                .get((slot * CAPACITY + i - 1) as u16)
+                .map(|t| t.value())
+                && !value.is_empty()
             {
-                cmap.pair_with_multiple(i as u8, t.value.chars());
+                cmap.pair_with_multiple(i as u8, value.chars());
             }
         }
         w.object(unicode, |c| {

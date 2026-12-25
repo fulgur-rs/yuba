@@ -1133,3 +1133,39 @@ fn unresolved_clusters_share_one_face_without_sharing_mappings() -> std::io::Res
     }
     Ok(())
 }
+
+#[test]
+fn short_and_long_unicode_sequences_survive_page_flushes() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let variation = "𠮷\u{e0100}";
+    let longer = "日本語の合字";
+    for (id, text) in [(1, variation), (2, longer), (1, longer), (2, variation)] {
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(
+            font,
+            12.,
+            &[Glyph {
+                id,
+                text,
+                x: 10.,
+                y: 40.,
+            }],
+        )?;
+        page.finish()?;
+        doc.flush()?;
+    }
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    // Each CID keeps its first explicit value. Later alternatives are local
+    // to their marked sequences and cannot replace a previous page's text.
+    assert_eq!(pdf.matches("/ActualText").count(), 2);
+    for (cid, text) in [(1, variation), (2, longer)] {
+        let hex = text
+            .encode_utf16()
+            .map(|unit| format!("{unit:04X}"))
+            .collect::<String>();
+        assert!(pdf.contains(&format!("<{cid:04X}> <{hex}>")));
+    }
+    Ok(())
+}

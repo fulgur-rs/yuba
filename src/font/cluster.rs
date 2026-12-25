@@ -80,22 +80,66 @@ impl Mappings {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Mapping {
-    pub value: Box<str>,
-    pub source: Option<SourceId>,
-    // A shared CID can be shown by either Type 0 resource. Remember the
-    // writing mode alongside the source of the current mapping.
-    pub vertical: bool,
-    inferred: bool,
+// One scalar and a variation selector fit in eight UTF-8 bytes.
+// Keep the length explicit because even NUL must survive validation.
+const INLINE: usize = 8;
+
+pub(crate) enum Mapping {
+    Inline {
+        bytes: [u8; INLINE],
+        len: u8,
+        source: Option<SourceId>,
+        vertical: bool,
+        inferred: bool,
+    },
+    Long {
+        text: Box<str>,
+        source: Option<SourceId>,
+        vertical: bool,
+    },
+}
+
+impl Default for Mapping {
+    fn default() -> Self {
+        Self::empty(None, false)
+    }
 }
 
 impl Mapping {
     pub fn empty(source: Option<SourceId>, vertical: bool) -> Self {
-        Self {
+        Self::inline("", source, vertical, false)
+    }
+
+    fn inline(text: &str, source: Option<SourceId>, vertical: bool, inferred: bool) -> Self {
+        let mut bytes = [0; INLINE];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Self::Inline {
+            bytes,
+            len: text.len() as u8,
             source,
             vertical,
-            ..Self::default()
+            inferred,
+        }
+    }
+
+    // A shared CID can be shown by either Type 0 resource.
+    pub(crate) fn origin(&self) -> (Option<SourceId>, bool) {
+        match self {
+            Self::Inline {
+                source, vertical, ..
+            }
+            | Self::Long {
+                source, vertical, ..
+            } => (*source, *vertical),
+        }
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len, .. } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).expect("copied from str")
+            }
+            Self::Long { text, .. } => text,
         }
     }
 
@@ -104,15 +148,23 @@ impl Mapping {
     // first explicit mapping stable and mark later alternatives instead.
     #[inline]
     pub fn set_explicit(&mut self, text: &str, source: Option<SourceId>, vertical: bool) -> bool {
-        if self.value.is_empty() || self.inferred {
-            self.value = text.into();
-            self.source = source;
-            self.vertical = vertical;
-            self.inferred = false;
-            false
-        } else {
-            self.value.as_ref() != text
+        match self {
+            Self::Inline { len: 0, .. } | Self::Inline { inferred: true, .. } => {}
+            Self::Inline { bytes, len, .. } => {
+                return &bytes[..usize::from(*len)] != text.as_bytes();
+            }
+            Self::Long { text: previous, .. } => return previous.as_ref() != text,
         }
+        *self = if text.len() <= INLINE {
+            Self::inline(text, source, vertical, false)
+        } else {
+            Self::Long {
+                text: text.into(),
+                source,
+                vertical,
+            }
+        };
+        false
     }
 }
 
@@ -154,13 +206,11 @@ impl<'a, 'font> Cluster<'a, 'font> {
             .text
             .entry(cid)
             .get_or_insert_with(|| Mapping::empty(source, vertical));
-        if mapping.value.is_empty()
+        if matches!(mapping, Mapping::Inline { len: 0, .. })
             && let Some(value) = self.lookup(&font.data, font.index, gid)
         {
-            mapping.value = value.into();
-            mapping.inferred = true;
-            mapping.source = source;
-            mapping.vertical = vertical;
+            // lookup yields one scalar and at most one variation selector.
+            *mapping = Mapping::inline(value, source, vertical, true);
         }
     }
 
@@ -210,6 +260,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_mappings_stay_in_the_cid_slot() {
+        assert!(size_of::<Option<Mapping>>() <= size_of::<Box<str>>() + 8);
+        for text in ["a", "語", "ffi", "日\u{e0100}", "𠮷\u{e0100}", "\0x\0"] {
+            let mut mapping = Mapping::default();
+            assert!(!mapping.set_explicit(text, None, false));
+            assert!(matches!(mapping, Mapping::Inline { .. }));
+            assert_eq!(mapping.value(), text);
+        }
+    }
+
+    #[test]
+    fn explicit_mapping_survives_alternates_of_any_length() {
+        for text in ["字", "abcdefgh", "abcdefghi", "長い文字列と異体字\u{e0100}"] {
+            let mut mapping = Mapping::inline("元", SourceId::new(3), false, true);
+            assert!(!mapping.set_explicit(text, SourceId::new(7), true));
+            assert!(!mapping.set_explicit(text, None, false));
+            assert!(mapping.set_explicit("other", None, false));
+            assert_eq!(mapping.value(), text);
+            assert_eq!(mapping.origin(), (SourceId::new(7), true));
+        }
+    }
+
+    #[test]
     fn sparse_cids_keep_unseen_gaps_out_of_the_unicode_map() {
         let mut map = Mappings::default();
         map.entry(65534)
@@ -223,7 +296,7 @@ mod tests {
             assert!(!entry.set_explicit("語", None, false));
         }
         assert!(map.get(65).is_none());
-        assert_eq!(map.get(65534).unwrap().value.as_ref(), "語");
+        assert_eq!(map.get(65534).unwrap().value(), "語");
         let expected = [0, 1, 63, 64, 127, 128, 65534];
         assert!(map.iter().map(|(cid, _)| cid).eq(expected));
         assert!(map.blocks.iter().map(Vec::capacity).sum::<usize>() < 1024);

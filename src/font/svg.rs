@@ -92,8 +92,11 @@ impl<W: Write> Page<'_, W> {
             // so no PDF objects or page resources may escape before acceptance.
             let mut content = pdf_writer::Content::new();
             let units = f32::from(em);
-            let mut surface =
-                crate::paint::Surface::new(&mut content, Rect::new(0., -units, units, 0.));
+            let mut surface = crate::paint::Surface::new(
+                &mut content,
+                Rect::new(0., -units, units, 0.),
+                crate::geom::Transform::identity(),
+            );
             let bounds = renderer(glyph, &mut surface)?;
             surface.finish()?;
             if let Some(b) = bounds {

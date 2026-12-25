@@ -504,7 +504,12 @@ impl<'a, W: Write> Page<'a, W> {
 
     /// A scoped drawing surface with the origin at the media box top left.
     pub fn surface(&mut self) -> crate::paint::Surface<'_> {
-        crate::paint::Surface::new(&mut self.drawing.content, self.drawing.settings.media)
+        let parent = self.scope_transform();
+        crate::paint::Surface::new(
+            &mut self.drawing.content,
+            self.drawing.settings.media,
+            parent,
+        )
     }
     pub fn content(&mut self) -> &mut Content {
         &mut self.drawing.content

@@ -8,6 +8,8 @@ For PDF 1.6 and later, `PageSettings::with_user_unit(2.0)` makes each user unit 
 
 Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Propagate errors with `surface.draw_path(&path)?`, `surface.draw_rects(&rects)?` and `surface.push_clip_path(&path, rule)?`. Invalid path operands leave the current graphics state unchanged. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
 
+For shapes drawn on a surface, use `surface.ctm()` to map points into the current page or group. It includes the enclosing `page.with_transform` calls, the top-left origin and the active surface transforms. A child group has its own coordinate system. Placement on the parent, page rotation and raw content operators are excluded.
+
 Use `page.with_transform` and `page.with_clip_path` to apply the same graphics state to text, images, paths and forms. Both use PDF coordinates. You can flush complete operators inside a page callback. Returning an error restores the previous graphics state while keeping marks already drawn. Close any groups you open before leaving the callback.
 
 ```rust

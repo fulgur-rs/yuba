@@ -51,6 +51,8 @@ fn validate_pattern_and_owner() -> std::io::Result<()> {
     for (step, t) in [
         (0., Transform::identity()),
         (f32::NAN, Transform::identity()),
+        (2_147_483_648., Transform::identity()),
+        (1., Transform::from_translate(-2_147_483_648., 0.)),
         (1., Transform::from_scale(1., 0.)),
     ] {
         let mut doc = Document::new(Vec::new())?;
@@ -289,6 +291,173 @@ fn repeated_tiles_reject_structural_content_at_any_depth() -> std::io::Result<()
     let outer = page.end_group(Default::default())?;
     page.draw_group(&outer)?;
     page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[path = "common/test_font.rs"]
+mod test_font;
+
+fn selectable_pattern_text() -> std::io::Result<Vec<u8>> {
+    use yuba::{
+        Glyph, GlyphStroke, Gradient, WritingMode,
+        paint::{Color, Stroke},
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let gradient = doc.register_gradient(
+        Gradient::Linear([20., 0., 60., 0.]),
+        &[(0., Color::Rgb(255, 0, 0)), (1., Color::Rgb(0, 0, 255))],
+    )?;
+    let mut tile = doc.start_page(4., 4.)?;
+    tile.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 4., 4.)
+        .fill_nonzero();
+    let tile = tile.finish_as_pattern(4., 4., Transform::identity())?;
+    let mut page = doc.start_page(160., 80.)?;
+    let pattern = page.gradient_pattern(gradient, Transform::identity())?;
+    let stroke = Stroke {
+        width: 8.,
+        ..Default::default()
+    };
+    let g = Glyph {
+        id: 1,
+        x: 20.,
+        y: 20.,
+        text: "山",
+    };
+    page.content()
+        .set_fill_rgb(0., 1., 0.)
+        .set_stroke_rgb(1., 0., 0.)
+        .set_line_width(4.);
+    page.stroke_clustered_glyphs_with(
+        font,
+        40.,
+        [(0, g)].into_iter(),
+        WritingMode::Horizontal,
+        GlyphStroke::Pattern(&stroke, &pattern),
+        false,
+    )?;
+    page.flush_content()?;
+    page.stroke_clustered_glyphs_with(
+        font,
+        40.,
+        [(
+            1,
+            Glyph {
+                x: 90.,
+                text: "川",
+                ..g
+            },
+        )]
+        .into_iter(),
+        WritingMode::Vertical,
+        GlyphStroke::Pattern(&stroke, &tile),
+        true,
+    )?;
+    assert_eq!(page.content().state_nesting_depth(), 0);
+    page.content()
+        .move_to(150., 10.)
+        .line_to(150., 70.)
+        .stroke();
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn selectable_pattern_strokes_emit_text_once() -> std::io::Result<()> {
+    let bytes = selectable_pattern_text()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches(" SCN").count(), 2);
+    assert_eq!(raw.matches("3 Tr").count(), 1);
+    assert_eq!(raw.matches(" Tj").count(), 2);
+    assert!(raw.contains("/Identity-V"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn selectable_strokes_preserve_fill_and_restore_graphics_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        selectable_pattern_text()?,
+        160,
+        80,
+        &[
+            (18, 40, [255, 0, 0]),
+            (40, 40, [255; 3]),
+            (62, 40, [0, 0, 255]),
+            (90, 40, [0, 0, 255]),
+            (110, 40, [0, 255, 0]),
+            (150, 40, [255, 0, 0]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn selectable_pattern_rejects_foreign_resources_before_fill() -> std::io::Result<()> {
+    use yuba::{Glyph, GlyphStroke, WritingMode, paint::Stroke};
+    let mut other = Document::new(Vec::new())?;
+    let pattern = other
+        .start_page(1., 1.)?
+        .finish_as_pattern(1., 1., Transform::identity())?;
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let glyph = Glyph {
+        id: 1,
+        x: 0.,
+        y: 0.,
+        text: "山",
+    };
+    assert!(
+        page.stroke_clustered_glyphs_with(
+            font,
+            50.,
+            [(0, glyph)].into_iter(),
+            WritingMode::Horizontal,
+            GlyphStroke::Pattern(&Stroke::default(), &pattern),
+            true
+        )
+        .is_err()
+    );
+    page.finish()?;
+    assert_eq!(doc.stats().glyphs, 0);
+    assert!(!String::from_utf8_lossy(&doc.finish()?).contains("/Pattern"));
+    Ok(())
+}
+
+#[test]
+fn selectable_pattern_rejects_bitmap_before_fill() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{Glyph, GlyphStroke, WritingMode, paint::Stroke};
+    let mut doc = Document::new(Vec::new())?;
+    let pattern = doc
+        .start_page(1., 1.)?
+        .finish_as_pattern(1., 1., Transform::identity())?;
+    let font = doc.register_font(test_font::cbdt_fixture(1, false)?, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let glyph = Glyph {
+        id: 1,
+        x: 0.,
+        y: 0.,
+        text: "山",
+    };
+    assert!(
+        page.stroke_clustered_glyphs_with(
+            font,
+            50.,
+            [(0, glyph)].into_iter(),
+            WritingMode::Vertical,
+            GlyphStroke::Pattern(&Stroke::default(), &pattern),
+            true
+        )
+        .is_err()
+    );
+    page.finish()?;
+    assert_eq!(doc.stats().glyphs, 0);
+    assert_eq!(doc.stats().images, 0);
     doc.finish()?;
     Ok(())
 }

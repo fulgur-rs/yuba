@@ -14,13 +14,17 @@ By default, `Metadata::created` supplies both creation and modification times. U
 
 Use `"2026-12-24T09:30:00+09:00".parse::<yuba::Timestamp>()?` for a local time with a UTC offset. Both document metadata and attachment modification dates preserve the local time and signed offset. A missing offset or a zero offset is written as UTC. `timestamp.with_utc_offset_minutes(540)?` assigns an offset to the same clock reading without converting the time.
 
+When XMP is enabled, standard and custom text must use XML 1.0 characters. Yuba escapes markup and accepts tabs, line breaks and supplementary Unicode characters. A NUL or another forbidden character returns `InvalidData` before Yuba submits a candidate for verification or writes the final index. Discard any bytes already streamed. This check also applies in report mode. Info-only output does not require XML-compatible text.
+
 Yuba builds the XML packet in memory. Large packets are written in blocks, including ASCII85 output and output sent to a verifier. With automatic IDs, the temporary XML used to compute the ID is released before building the final packet. Use `doc.set_custom_xmp_limit(Some(bytes))` to bound application-defined properties. This budget excludes standard fields such as the title and description.
 
 Use `doc.set_version_id("revision 2")?` to label a revision in XMP independently of the PDF format version and generated identifiers. Set `doc.set_trapped(true)` if print trapping was applied, or pass `false` if it was skipped. Leave the status unset when unknown. PDF 1.x records trapping in Info and optionally in XMP. PDF 2.0 records it only in XMP.
 
+Use `doc.add_xmp_event(yuba::XmpEvent::new("saved", timestamp))?` to record an action in `xmpMM:History`. Optional fields identify the software, instance, parameters and changed parts. For checked PDF/A-1 through PDF/A-3, leave `changed` unset. Adding an event with this field returns `Unsupported` because veraPDF rejects it in the older ResourceEvent type. PDF/A-4 supports it. Events appear in insertion order. Supply only actions that occurred. Yuba infers no events from creation or modification dates. Event text stays in memory until finalization and falls outside the custom schema budget. The history is descriptive metadata and contains no earlier page data.
+
 Use `doc.set_info_field("CaseNumber", "42")?` for private Info strings. Reusing a key replaces its value. Standard keys are reserved and PDF/A-4 rejects private Info fields. Use a custom XMP schema for values that XMP readers need.
 
-These setters work after flushing pages. With any of them, `finish()` emits XMP automatically and `finish_with` rejects a caller-supplied Info reference. Disabling XMP in `finish_with_metadata` fails if the revision label or PDF 2.0 trapping status would be lost.
+These setters work after flushing pages. With any of them, `finish()` emits XMP automatically and `finish_with` rejects a caller-supplied Info reference. Disabling XMP in `finish_with_metadata` fails if the history, revision label or PDF 2.0 trapping status would be lost.
 
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 
@@ -96,7 +100,8 @@ For resources, appended page streams and single-stream forms of at least 64 KiB,
 When pages share indirect resource or transparency group dictionaries, the importer copies each dictionary once per source and destination. Adding an underlay also reads the original resource and XObject dictionaries for that page to check the new name and preserve existing entries.
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
-It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+It buffers small forms and replays larger ones through the output filters.
+For unfiltered segments, parsed inputs borrow the original bytes. With flpdf, Yuba checks each unfiltered segment's declared length against the remaining `Limits::max_decoded_bytes` budget before requesting its payload. Once the form contains data, each subsequent segment costs one additional byte for a newline separator. For filtered segments, set `StreamLimits::max_encoded_bytes` separately to bound the input payload.
 When the last filter is ASCIIHex, ASCII85 or RunLength, Yuba decodes up to 64 KiB at a time and resumes at a packet boundary.
 For a final Brotli filter, Yuba decodes up to 64 KiB per block and retains the decoder window between blocks. It accepts standard Brotli streams and rejects trailing bytes.
 When the last filter is Flate or LZW, Yuba decodes in blocks of up to 64 KiB, aligned to complete predictor rows. A wider row is processed on its own. PNG prediction retains one previous row across blocks. Large segments are decoded once for validation and again for output. Small decoded segments can be reused for repeated references.
@@ -115,4 +120,7 @@ These optional limits apply to content and resource streams, including streams c
 
 These limits exclude input parsing and decoder working memory. Directly nested arrays and dictionaries support up to 100 levels.
 When merging streams, Yuba resolves indirect filter names and parameters. Flate and LZW support TIFF and PNG predictors with 1, 2, 4, 8 or 16 bits per component, including after ASCII85 or ASCIIHex decoding. Each decoding stage must fit the remaining byte budget, including PNG row markers. Incomplete predictor rows and missing end markers in Flate, LZW, ASCIIHex, ASCII85, Brotli or RunLength data return errors. Single streams copied without decoding do not undergo these checks.
+
+When copying resource dictionaries, Yuba accepts integers from −2,147,483,647 to 2,147,483,647. It rejects nonfinite reals and values that round to ±2,147,483,648 as `f32`, including computed form matrix entries and placement scales. These checks reflect the numeric encoding limits of pdf-writer 0.14. They do not inspect drawing instructions inside imported streams.
+
 Import skips annotations, bookmarks and document tags. It does not sanitize unsafe content.

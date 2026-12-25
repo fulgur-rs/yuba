@@ -41,7 +41,7 @@ pub use forms::{
     FieldGroup, RadioGroup, RadioOptions, TextField, TextFieldOptions,
 };
 mod metadata;
-pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
+pub use metadata::{Metadata, Timestamp, XmpEvent, XmpProperty, XmpSchema};
 mod page;
 mod pattern;
 pub use pattern::Pattern;
@@ -247,6 +247,8 @@ pub struct Document<W: Write> {
     fonts: Vec<font::Font>,
     #[cfg(feature = "text")]
     plans: text::Plans,
+    #[cfg(feature = "text")]
+    text_buffer: Option<Box<harfrust::Buffer>>,
     retired_fonts: usize,
     font_issues: Option<Box<validation::FontIssues>>,
     font_index: Option<Box<font::Index>>,
@@ -324,6 +326,8 @@ impl<W: Write> Document<W> {
             fonts: Vec::new(),
             #[cfg(feature = "text")]
             plans: Default::default(),
+            #[cfg(feature = "text")]
+            text_buffer: None,
             retired_fonts: 0,
             font_issues: None,
             font_index: None,
@@ -407,7 +411,8 @@ impl<W: Write> Document<W> {
     pub fn pending_bytes(&self) -> usize {
         self.writer.pending_bytes()
     }
-    /// Index storage in bytes, excluding the bounded right edge of the page tree.
+    /// Allocated bytes for object offsets, including block metadata and spare capacity.
+    /// Excludes the bounded right edge of the page tree.
     pub fn index_bytes(&self) -> usize {
         self.writer.index_bytes()
     }

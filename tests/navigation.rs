@@ -305,3 +305,41 @@ fn legacy_link_colors_are_rgb() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn operand_boundary_leaves_destinations_and_links_reusable() -> std::io::Result<()> {
+    use yuba::{LinkArea, paint::Color};
+    let mut doc = Document::new(Vec::new())?;
+    let dest = doc.reserve_destination()?;
+    let mut page = doc.start_page(100., 100.)?;
+    let edge = 2_147_483_648_f32;
+    for (x, y, zoom) in [(-edge, 0., None), (0., edge, None), (0., 0., Some(edge))] {
+        assert!(
+            page.resolve_destination(&dest, Destination::Position { x, y, zoom })
+                .is_err()
+        );
+    }
+    page.resolve_destination(&dest, Destination::Fit)?;
+    let quad = [[[-edge, 0.], [0., 0.], [0., 1.], [-edge, 1.]]];
+    let valid = PageBox::new(0., 0., 1., 1.);
+    for bad in [
+        LinkArea::quads(&quad),
+        LinkArea::from(PageBox::new(0., 0., edge, 1.)),
+        LinkArea::from(valid).with_border(edge, Color::Gray(0)),
+    ] {
+        assert!(
+            page.link(bad, LinkTarget::Named("unused"), None, None)
+                .is_err()
+        );
+    }
+    page.link(valid, LinkTarget::Direct(&dest), None, None)?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .matches("/Subtype /Link")
+            .count(),
+        1
+    );
+    Ok(())
+}

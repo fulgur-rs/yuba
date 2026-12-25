@@ -325,3 +325,83 @@ fn bitmap_alias_keeps_invisible_and_visible_placements_separate()
     }
     Ok(())
 }
+
+fn positioned_pdf14(size: f32, positions: &[(f32, f32)], vertical: bool) -> io::Result<Vec<u8>> {
+    let mut doc = Document::with_header(Vec::new(), (1, 4), false)?;
+    let font = doc.register_font(test_font::fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(160., 100.)?;
+    let glyphs = positions.iter().map(|&(x, y)| Glyph {
+        id: 1,
+        x,
+        y,
+        text: "a",
+    });
+    if vertical {
+        page.draw_vertical_clustered_glyphs(font, size, glyphs.enumerate())?;
+    } else {
+        page.draw_glyphs_iter(font, size, glyphs)?;
+    }
+    page.finish()?;
+    doc.finish()
+}
+
+#[test]
+fn pdf14_column_can_jump_between_valid_distant_origins() -> io::Result<()> {
+    let bytes = positioned_pdf14(
+        10.,
+        &[(10., 20000.25), (10., -20000.25), (10., -20010.)],
+        false,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("10 -20000.25 Tm"));
+    assert!(text.contains("10 20000.25 Tm"));
+    Ok(())
+}
+
+#[test]
+fn pdf14_line_change_can_jump_between_valid_distant_origins() -> io::Result<()> {
+    let bytes = positioned_pdf14(
+        10.,
+        &[(10., 0.), (20., 0.), (10., -20000.25), (10., 20000.25)],
+        false,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("10 -20000.25 Tm"));
+    assert!(text.contains("10 20000.25 Tm"));
+    Ok(())
+}
+
+#[test]
+fn pdf14_large_vertical_glyphs_fit_without_double_size_spacing() -> io::Result<()> {
+    let bytes = positioned_pdf14(17000.25, &[(0., 0.), (0., -17000.25)], true)?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/Identity-V"));
+    assert_eq!(text.matches(" Tm").count(), 2);
+    assert_eq!(text.matches(" Tj").count(), 2);
+    Ok(())
+}
+
+#[test]
+fn pdf14_integer_origins_do_not_overflow_a_relative_move() -> io::Result<()> {
+    let limit = (1u32 << 30) as f32;
+    let pdf = positioned_pdf14(10., &[(10., limit), (10., -limit)], false)?;
+    assert_eq!(String::from_utf8_lossy(&pdf).matches(" Tm").count(), 2);
+    Ok(())
+}
+
+#[test]
+fn unencodable_text_operands_return_errors() {
+    for limit in [i32::MIN as f32, -(i32::MIN as f32)] {
+        for (x, y) in [(limit, 0.), (0., limit)] {
+            let err = positioned_pdf14(12., &[(x, y)], false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+}
+
+#[test]
+fn pdf14_whole_number_jumps_can_still_share_leading() -> io::Result<()> {
+    let bytes = positioned_pdf14(10., &[(10., 20000.), (10., -20000.)], false)?;
+    assert!(String::from_utf8_lossy(&bytes).contains("0 -40000 TD"));
+    Ok(())
+}

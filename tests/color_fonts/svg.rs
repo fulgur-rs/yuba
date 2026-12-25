@@ -347,7 +347,7 @@ fn custom_glyph(
     let bounds = Rect::from_xywh(-100., -900., 500., 400.).unwrap();
     let [r, g, b] = glyph.foreground;
     surface.set_fill(Some(Color::Rgb(r, g, b).into()));
-    surface.draw_path(&PathBuilder::from_rect(bounds));
+    surface.draw_path(&PathBuilder::from_rect(bounds))?;
     // A declined drawing must not leak into the default result.
     Ok((glyph.id == 1 && g > 0).then_some(bounds))
 }
@@ -458,5 +458,24 @@ fn custom_svg_renderer_cache_tracks_color_and_renderer_changes() -> Test {
     assert!(doc.stats().objects > objects + 2);
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn svg_operand_glyph_viewport_rejects_unencodable_scale() -> Test {
+    // The fixture uses 1000 units per em. A tiny viewport makes its
+    // vertical scale exactly -2^31 before applying the page font size.
+    let height = 1000_f32 / 2_147_483_648.;
+    let xml = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{height}">
+        <rect id="glyph1" width="100" height="0.0000001"/></svg>"#
+    );
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(svg_font(xml.as_bytes(), 1), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    let error = page.draw_glyphs(id, 100., &[GLYPH]).unwrap_err();
+    assert_eq!(error.to_string(), "invalid SVG scale");
+    drop(page);
+    assert!(doc.finish().is_err());
     Ok(())
 }

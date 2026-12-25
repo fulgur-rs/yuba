@@ -240,3 +240,19 @@ fn one_layout_can_outlive_its_first_element_without_a_global_cache() -> std::io:
     assert_eq!(pdf.matches("/A [").count(), 1001);
     Ok(())
 }
+
+#[test]
+fn operand_boundary_in_layout_does_not_consume_layout_slot() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let bad = Layout {
+        text_indent: Some(-2_147_483_648.),
+        ..Default::default()
+    };
+    assert!(doc.set_tag_layout(&root, &bad).is_err());
+    doc.set_tag_layout(&root, &Layout::default())?;
+    let page = doc.start_page(100., 100.)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}

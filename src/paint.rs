@@ -1,7 +1,7 @@
 //! Solid vector paint. Coordinates are in points unless a transform is active.
 use crate::{
     geom::{Path, PathSegment, Point, Transform},
-    writer::invalid,
+    writer::{encodable_coordinate, invalid},
 };
 use pdf_writer::{
     Content, Rect,
@@ -96,13 +96,16 @@ impl Default for Stroke {
 }
 impl Stroke {
     pub(crate) fn validate(&self) -> Result<()> {
-        if !self.width.is_finite()
+        if !encodable_coordinate(self.width)
             || self.width < 0.
-            || !self.miter_limit.is_finite()
+            || !encodable_coordinate(self.miter_limit)
             || self.miter_limit < 1.
-            || !self.dash_offset.is_finite()
+            || !encodable_coordinate(self.dash_offset)
             || self.dash_offset < 0.
-            || self.dash.iter().any(|d| !d.is_finite() || *d < 0.)
+            || self
+                .dash
+                .iter()
+                .any(|d| !encodable_coordinate(*d) || *d < 0.)
             || (!self.dash.is_empty() && self.dash.iter().all(|d| *d == 0.))
         {
             return Err(invalid("invalid stroke parameters"));
@@ -134,61 +137,107 @@ pub(crate) fn matrix(t: Transform) -> [f32; 6] {
     [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]
 }
 
-/// Intersect the current PDF clip with this path. Save and restore the
-/// graphics state around the affected marks to limit the clip's scope.
-pub fn clip_path(content: &mut Content, path: &Path, rule: FillRule) {
-    append(content, path);
-    match rule {
-        FillRule::NonZero => content.clip_nonzero(),
-        FillRule::EvenOdd => content.clip_even_odd(),
-    }
-    .end_path();
+pub(crate) fn encodable_matrix(t: Transform) -> bool {
+    matrix(t).into_iter().all(encodable_coordinate)
 }
-pub(crate) fn append(c: &mut Content, path: &Path) {
+
+// The cached bounds include control points. The elevated controls of a
+// quadratic are convex combinations, so only extreme paths need a second walk.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckedPath<'a>(&'a Path);
+
+impl<'a> CheckedPath<'a> {
+    pub(crate) fn new(path: &'a Path) -> Result<Self> {
+        use crate::writer::I32_BOUNDARY as EDGE;
+        let b = path.bounds();
+        if b.left() <= -EDGE || b.top() <= -EDGE || b.right() >= EDGE || b.bottom() >= EDGE {
+            check_extreme_path(path)?;
+        }
+        Ok(Self(path))
+    }
+
+    pub(crate) fn clip(self, content: &mut Content, rule: FillRule) {
+        self.append(content);
+        match rule {
+            FillRule::NonZero => content.clip_nonzero(),
+            FillRule::EvenOdd => content.clip_even_odd(),
+        }
+        .end_path();
+    }
+
+    pub(crate) fn append(self, c: &mut Content) {
+        for segment in segments(self.0) {
+            match segment {
+                Segment::Move(p) => c.move_to(p.x, p.y),
+                Segment::Line(p) => c.line_to(p.x, p.y),
+                Segment::Cubic(a, b, p) => c.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y),
+                Segment::Close => c.close_path(),
+            };
+        }
+    }
+}
+
+// Validate and emit the same cubic operands, including rounding after
+// elevating a quadratic and the return to the start after a close.
+enum Segment {
+    Move(Point),
+    Line(Point),
+    Cubic(Point, Point, Point),
+    Close,
+}
+
+fn segments(path: &Path) -> impl Iterator<Item = Segment> + '_ {
     let mut start = Point::zero();
     let mut prev = start;
-    for segment in path.segments() {
-        prev = match segment {
+    path.segments().map(move |segment| {
+        let (next, command) = match segment {
             PathSegment::MoveTo(p) => {
-                c.move_to(p.x, p.y);
                 start = p;
-                p
+                (p, Segment::Move(p))
             }
-            PathSegment::LineTo(p) => {
-                c.line_to(p.x, p.y);
-                p
-            }
+            PathSegment::LineTo(p) => (p, Segment::Line(p)),
             PathSegment::QuadTo(q, p) => {
-                // Degree elevation. Use f64 for the intermediate weighted sum.
                 let mix = |a: f32, b: f32| ((f64::from(a) + 2. * f64::from(b)) / 3.) as f32;
-                c.cubic_to(
-                    mix(prev.x, q.x),
-                    mix(prev.y, q.y),
-                    mix(p.x, q.x),
-                    mix(p.y, q.y),
-                    p.x,
-                    p.y,
-                );
-                p
+                let control = |a: Point| Point::from_xy(mix(a.x, q.x), mix(a.y, q.y));
+                (p, Segment::Cubic(control(prev), control(p), p))
             }
-            PathSegment::CubicTo(a, b, p) => {
-                c.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
-                p
-            }
-            PathSegment::Close => {
-                c.close_path();
-                start
-            }
+            PathSegment::CubicTo(a, b, p) => (p, Segment::Cubic(a, b, p)),
+            PathSegment::Close => (start, Segment::Close),
         };
+        prev = next;
+        command
+    })
+}
+
+#[cold]
+fn check_extreme_path(path: &Path) -> Result<()> {
+    let ok = |p: Point| encodable_coordinate(p.x) && encodable_coordinate(p.y);
+    if !segments(path).all(|segment| match segment {
+        Segment::Move(p) | Segment::Line(p) => ok(p),
+        Segment::Cubic(a, b, p) => ok(a) && ok(b) && ok(p),
+        Segment::Close => true,
+    }) {
+        return Err(invalid("invalid path coordinate"));
     }
+    Ok(())
+}
+
+/// Intersect the current PDF clip with this path. Save and restore the
+/// graphics state around the affected marks to limit the clip's scope.
+/// Invalid coordinates leave the stream untouched.
+pub fn clip_path(content: &mut Content, path: &Path, rule: FillRule) -> Result<()> {
+    CheckedPath::new(path)?.clip(content, rule);
+    Ok(())
 }
 
 /// Paint in the content stream's current coordinates. The surrounding
 /// graphics state is restored afterwards.
-pub fn fill_path(content: &mut Content, path: &Path, fill: Fill) {
+pub fn fill_path(content: &mut Content, path: &Path, fill: Fill) -> Result<()> {
+    let path = CheckedPath::new(path)?;
     content.save_state();
     draw(content, path, Some(fill), None);
     content.restore_state();
+    Ok(())
 }
 
 /// Stroke a path in the current coordinates without changing the caller's
@@ -216,6 +265,7 @@ fn draw_stroked(
     stroke: &Stroke,
 ) -> Result<()> {
     stroke.validate()?;
+    let path = CheckedPath::new(path)?;
     content.save_state();
     draw(content, path, fill, Some(stroke));
     content.restore_state();
@@ -225,13 +275,26 @@ fn draw_stroked(
 /// Fill one compound path of rectangles without allocating a path buffer.
 /// With [FillRule::EvenOdd], an inner rectangle cuts a hole in the outer one.
 /// Restores the graphics state and emits nothing for an empty slice.
-pub fn fill_rects(content: &mut Content, rects: &[crate::geom::Rect], fill: Fill) {
+pub fn fill_rects(content: &mut Content, rects: &[crate::geom::Rect], fill: Fill) -> Result<()> {
     if rects.is_empty() {
-        return;
+        return Ok(());
     }
+    validate_rects(rects)?;
     content.save_state();
     draw_rects(content, rects, Some(fill), None);
     content.restore_state();
+    Ok(())
+}
+
+pub(crate) fn validate_rects(rects: &[crate::geom::Rect]) -> Result<()> {
+    if rects.iter().any(|r| {
+        ![r.x(), r.y(), r.width(), r.height()]
+            .into_iter()
+            .all(encodable_coordinate)
+    }) {
+        return Err(invalid("invalid rectangle operand"));
+    }
+    Ok(())
 }
 
 fn draw_rects(
@@ -249,8 +312,8 @@ fn draw_rects(
     }
 }
 
-fn draw(c: &mut Content, path: &Path, fill: Option<Fill>, stroke: Option<&Stroke>) {
-    paint(c, fill, stroke, |c| append(c, path));
+fn draw(c: &mut Content, path: CheckedPath<'_>, fill: Option<Fill>, stroke: Option<&Stroke>) {
+    paint(c, fill, stroke, |c| path.append(c));
 }
 
 fn paint(
@@ -315,31 +378,41 @@ impl<'a> Surface<'a> {
     pub fn get_stroke(&self) -> Option<&Stroke> {
         self.stroke.as_ref()
     }
-    pub fn draw_path(&mut self, path: &Path) {
-        draw(self.content, path, self.fill, self.stroke.as_ref());
+    pub fn draw_path(&mut self, path: &Path) -> Result<()> {
+        draw(
+            self.content,
+            CheckedPath::new(path)?,
+            self.fill,
+            self.stroke.as_ref(),
+        );
+        Ok(())
     }
     /// Draw the rectangles together using the current fill and stroke.
     /// Overlaps follow the current fill rule.
-    pub fn draw_rects(&mut self, rects: &[crate::geom::Rect]) {
+    pub fn draw_rects(&mut self, rects: &[crate::geom::Rect]) -> Result<()> {
+        validate_rects(rects)?;
         draw_rects(self.content, rects, self.fill, self.stroke.as_ref());
+        Ok(())
     }
     pub fn ctm(&self) -> Transform {
         self.ctm
     }
     pub fn push_transform(&mut self, t: Transform) -> Result<()> {
         let next = self.ctm.pre_concat(t);
-        if !t.is_finite() || !next.is_finite() {
-            return Err(invalid("non-finite transform"));
+        if !encodable_matrix(t) || !next.is_finite() {
+            return Err(invalid("invalid transform"));
         }
         self.stack.push(self.ctm);
         self.content.save_state().transform(matrix(t));
         self.ctm = next;
         Ok(())
     }
-    pub fn push_clip_path(&mut self, path: &Path, rule: FillRule) {
+    pub fn push_clip_path(&mut self, path: &Path, rule: FillRule) -> Result<()> {
+        let path = CheckedPath::new(path)?;
         self.stack.push(self.ctm);
         self.content.save_state();
-        clip_path(self.content, path, rule);
+        path.clip(self.content, rule);
+        Ok(())
     }
     pub fn pop(&mut self) -> Result<()> {
         self.ctm = self

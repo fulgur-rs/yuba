@@ -6,7 +6,7 @@
 
 For PDF 1.6 and later, `PageSettings::with_user_unit(2.0)` makes each user unit two points wide and high. Set coordinates, page boxes and annotation rectangles in the same unscaled user space. Use `visible_size()?` to get the physical size in points after cropping and rotation. With automatic fitting, this reports the size before fitting. The user unit applies to pages only.
 
-Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
+Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Propagate errors with `surface.draw_path(&path)?`, `surface.draw_rects(&rects)?` and `surface.push_clip_path(&path, rule)?`. Invalid path operands leave the current graphics state unchanged. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
 
 Use `page.with_transform` and `page.with_clip_path` to apply the same graphics state to text, images, paths and forms. Both use PDF coordinates. You can flush complete operators inside a page callback. Returning an error restores the previous graphics state while keeping marks already drawn. Close any groups you open before leaving the callback.
 
@@ -50,6 +50,24 @@ Use `Document::register_gradient_with_spread(shape, stops, spread, bounds)` for 
 Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle.
 
 Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path.
+
+### Gradients with opacity
+
+Use a third component at each stop for opacity, from 0 (transparent) to 255 (opaque). Create the group once and draw it on any page of the document. The bounds clip the gradient in local PDF coordinates.
+
+```rust
+let bounds = yuba::geom::Rect::from_xywh(0., 0., 120., 40.).unwrap();
+let red = yuba::paint::Color::Rgb(255, 0, 0);
+let fade = page.create_gradient_group(
+    yuba::Gradient::Linear([0., 0., 120., 0.]),
+    &[(0., red, 0), (1., red, 255)],
+    yuba::GradientSpread::Pad,
+    bounds,
+)?;
+page.draw_group(&fade)?;
+```
+
+A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
 
 ### Paint caches
 
@@ -96,13 +114,14 @@ Call `Transparency::mask` with a group and either `MaskType::Alpha` or `MaskType
 
 Call `doc.use_srgb()?` before drawing or registering images to use built-in ICC profiles for RGB and gray. Pages, forms and patterns share profiles. Alpha stays outside color conversion.
 
-Register custom Gray, RGB or CMYK profiles with `let id = doc.register_icc_profile(&bytes)?;`. Yuba checks header and tag bounds and rejects duplicate signatures and partial overlaps. Tags may share identical data ranges. Verify color transform accuracy with the profile provider. Release the buffer after registration.
+Register custom Gray, RGB or CMYK profiles with `let id = doc.register_icc_profile(&bytes)?;`. Yuba checks header and tag bounds and rejects duplicate signatures and partial overlaps. Tags may share identical data ranges. Verify color transform accuracy with the profile provider. Large profiles stream to the output in blocks during registration, including in ASCII mode. You can release the buffer once registration returns.
 
 Assigning a profile leaves pixel values unchanged. Labeling Adobe RGB data as sRGB can change its appearance. For sRGB delivery, convert the pixels before registration and assign the destination profile. Output intents also leave pixel values unchanged.
 
 To mix profiles on a page, use `page.set_fill_icc(id, color)?` for fills and `page.set_stroke_icc(id, color)?` for strokes. For `color`, supply a matching `yuba::paint::Color`. Then draw with commands such as `page.content().rect(10., 10., 40., 20.).fill_nonzero();`. Settings persist until you change the color or restore a saved graphics state.
 
 - `doc.set_default_profile(id)?` sets the default for the corresponding color space.
+- To override the profile for one gradient, call `doc.register_icc_gradient(id, shape, &stops)?` or the same method on an open page. Each stop must match the profile’s Gray, RGB or CMYK channels. The PDF viewer interprets the interpolated components in that profile. For repetition, pass the profile first to `register_icc_gradient_with_spread` or `register_repeating_icc_gradient`.
 - For individual images, pass `ImageOptions { profile: Some(id), interpolate: true }` to `register_pixels_with_options` or `register_image_with_options`. Match the profile to the color components excluding alpha. Pixel values are preserved.
 - Set rendering intent with `page.set_rendering_intent(yuba::RenderingIntent::RelativeColorimetric)`. Alternatives include `AbsoluteColorimetric`, `Perceptual` and `Saturation`. The viewer or print system performs ICC conversion.
 - Specify the print or display target with `doc.set_output_intent(id, subtype, identifier, info)?`. Output intent alone does not declare PDF/A or PDF/X conformance.

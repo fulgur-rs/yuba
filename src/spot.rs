@@ -122,12 +122,13 @@ impl<W: Write> Page<'_, W> {
         path: &Path,
         rule: FillRule,
     ) -> Result<()> {
+        let path = paint::CheckedPath::new(path)?;
         let name = self.use_spot(ink, tint)?;
         let c = self.content();
         c.save_state()
             .set_fill_color_space(name)
             .set_fill_color([tint]);
-        paint::append(c, path);
+        path.append(c);
         match rule {
             FillRule::NonZero => c.fill_nonzero(),
             FillRule::EvenOdd => c.fill_even_odd(),
@@ -145,13 +146,14 @@ impl<W: Write> Page<'_, W> {
         stroke: &Stroke,
     ) -> Result<()> {
         stroke.validate()?;
+        let path = paint::CheckedPath::new(path)?;
         let name = self.use_spot(ink, tint)?;
         let c = self.content();
         c.save_state()
             .set_stroke_color_space(name)
             .set_stroke_color([tint]);
         stroke.apply_style(c);
-        paint::append(c, path);
+        path.append(c);
         c.stroke().restore_state();
         Ok(())
     }

@@ -7,7 +7,10 @@
 //! `flpdf` feature, `Document::open_pdf_source` accepts a seekable reader and
 //! loads stream data on demand. The parser's memory use is outside [Limits].
 //! With that feature enabled, [Source] is single-threaded for both input types.
-use crate::{Document, Page, PageBox, PageSettings, writer::invalid};
+use crate::{
+    Document, Page, PageBox, PageSettings,
+    writer::{encodable_coordinate, invalid},
+};
 pub use lopdf;
 use lopdf::{Dictionary, Object, ObjectId, Stream};
 use pdf_writer::{Name, Ref};
@@ -385,7 +388,7 @@ impl<W: Write> Page<'_, W> {
         PageSettings::new(bounds).validate()?;
         let sx = (bounds.x2 - bounds.x1) / form.size[0];
         let sy = (bounds.y2 - bounds.y1) / form.size[1];
-        if !(sx.is_finite() && sy.is_finite() && sx > 0. && sy > 0.) {
+        if !(encodable_coordinate(sx) && encodable_coordinate(sy) && sx > 0. && sy > 0.) {
             return Err(invalid("invalid PDF placement"));
         }
         let key = format!("Pdf{}", form.id.get());

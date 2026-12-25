@@ -233,13 +233,15 @@ fn sbix_image(alias: u16, tag: &[u8; 4], bytes: &[u8], flags: u16) -> Arc<Vec<u8
 
 #[test]
 fn circular_sbix_is_an_error() -> Test {
-    let mut doc = Document::new(Vec::new())?;
-    let id = doc.register_font(sbix(3), 0, &[])?;
-    let mut page = doc.start_page(100., 100.)?;
-    assert!(
-        page.draw_glyphs(id, 100., &[Glyph { id: 3, ..GLYPH }])
-            .is_err()
-    );
+    for data in [sbix(3), test_font::without_outlines(sbix(3))] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert!(
+            page.draw_glyphs(id, 100., &[Glyph { id: 3, ..GLYPH }])
+                .is_err()
+        );
+    }
     Ok(())
 }
 
@@ -295,15 +297,17 @@ fn sbix_positions_duplicates_and_missing_strikes() -> Test {
 
 #[test]
 fn sbix_checks_limits_before_embedding() -> Test {
-    let mut doc = Document::new(Vec::new())?;
-    let mut limits = yuba::ImageLimits::default();
-    limits.max_image_width = Some(3);
-    doc.set_glyph_image_limits(limits);
-    let id = doc.register_font(sbix(1), 0, &[])?;
-    let mut page = doc.start_page(100., 100.)?;
-    assert!(page.draw_glyphs(id, 100., &[GLYPH]).is_err());
-    drop(page);
-    assert_eq!(doc.stats().images, 0);
+    for data in [sbix(1), test_font::without_outlines(sbix(1))] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(3);
+        doc.set_glyph_image_limits(limits);
+        let id = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        assert!(page.draw_glyphs(id, 100., &[GLYPH]).is_err());
+        drop(page);
+        assert_eq!(doc.stats().images, 0);
+    }
     Ok(())
 }
 
@@ -320,10 +324,16 @@ fn sbix_jpeg_direct_and_outline_overlay() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let image = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 1), 0, &[])?;
     let overlay = doc.register_font(sbix_image(1, b"jpg ", &jpeg, 3), 0, &[])?;
-    let mut page = doc.start_page(200., 100.)?;
+    let bitmap = doc.register_font(
+        test_font::without_outlines(sbix_image(1, b"jpg ", &jpeg, 1)),
+        0,
+        &[],
+    )?;
+    let mut page = doc.start_page(300., 100.)?;
     page.content().set_fill_rgb(0., 0., 1.);
     page.draw_glyphs(image, 100., &[GLYPH])?;
     page.draw_glyphs(overlay, 100., &[Glyph { x: 100., ..GLYPH }])?;
+    page.draw_glyphs(bitmap, 100., &[Glyph { x: 200., ..GLYPH }])?;
     page.finish()?;
     let bytes = doc.finish()?;
     assert_eq!(
@@ -335,9 +345,13 @@ fn sbix_jpeg_direct_and_outline_overlay() -> Test {
     assert!(bytes.windows(jpeg.len()).any(|w| w == jpeg));
     common::check_pixels(
         bytes,
-        200,
+        300,
         100,
-        &[(30, 70, [0, 255, 0]), (130, 70, [0, 0, 255])],
+        &[
+            (30, 70, [0, 255, 0]),
+            (130, 70, [0, 0, 255]),
+            (230, 70, [0, 255, 0]),
+        ],
         4,
     )
 }
@@ -636,6 +650,13 @@ mod variations;
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn mixed_color_strokes_restore_text_mode() -> Test {
+    for patterned in [false, true] {
+        check_mixed_stroke(patterned)?;
+    }
+    Ok(())
+}
+
+fn check_mixed_stroke(patterned: bool) -> Test {
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(font(u16::MAX), 0, &[])?;
     let stroke = yuba::paint::Stroke {
@@ -643,27 +664,39 @@ fn mixed_color_strokes_restore_text_mode() -> Test {
         color: yuba::paint::Color::Rgb(0, 0, 255),
         ..Default::default()
     };
+    let mut tile = doc.start_page(4., 4.)?;
+    tile.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 4., 4.)
+        .fill_nonzero();
+    let pattern = tile.finish_as_pattern(4., 4., yuba::geom::Transform::identity())?;
     let mut p = doc.start_page(200., 200.)?;
     p.content().set_fill_rgb(0., 1., 0.);
     for (fill, y) in [(false, 100.), (true, 0.)] {
-        p.stroke_clustered_glyphs(
-            id,
-            100.,
-            [
-                (0, Glyph { y, ..GLYPH }),
-                (
-                    1,
-                    Glyph {
-                        id: 2,
-                        x: 110.,
-                        y,
-                        text: "川",
-                    },
-                ),
-            ],
-            &stroke,
-            fill,
-        )?;
+        let glyphs = [
+            (0, Glyph { y, ..GLYPH }),
+            (
+                1,
+                Glyph {
+                    id: 2,
+                    x: 110.,
+                    y,
+                    text: "川",
+                },
+            ),
+        ];
+        if patterned {
+            p.stroke_clustered_glyphs_with(
+                id,
+                100.,
+                glyphs.into_iter(),
+                yuba::WritingMode::Horizontal,
+                yuba::GlyphStroke::Pattern(&stroke, &pattern),
+                fill,
+            )?;
+        } else {
+            p.stroke_clustered_glyphs(id, 100., glyphs, &stroke, fill)?;
+        }
     }
     p.finish()?;
     common::check_pixels(
@@ -673,6 +706,9 @@ fn mixed_color_strokes_restore_text_mode() -> Test {
         &[
             (15, 50, [255, 0, 0]),
             (15, 150, [255, 0, 0]),
+            // A second paint of the translucent layer would darken these pixels.
+            (50, 50, [127, 127, 255]),
+            (50, 150, [127, 127, 255]),
             (35, 150, [255; 3]),
             (110, 50, [0, 0, 255]),
             (110, 150, [0, 0, 255]),
@@ -1265,6 +1301,147 @@ fn cbdt_resolution_tracks_each_glyph_in_sparse_and_dense_indices() -> Test {
                     (145, 70, [255; 3]),
                 ],
                 0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bitmap_only_sbix_reuses_aliases_after_invisible_text() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::without_outlines(sbix(1)), 0, &[])?;
+    let mut p = doc.start_page(100., 100.)?;
+    p.draw_invisible_clustered_glyphs(id, 100., [(0, GLYPH)])?;
+    p.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    for gid in [4, 3, 1] {
+        let mut p = doc.start_page(100., 100.)?;
+        p.draw_glyphs(id, 100., &[Glyph { id: gid, ..GLYPH }])?;
+        p.finish()?;
+        doc.clear_image_cache();
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_alloc = Some(0);
+        doc.set_glyph_image_limits(limits);
+    }
+    assert_eq!(doc.stats().images, 1);
+    let bytes = doc.finish()?;
+    assert!(String::from_utf8_lossy(&bytes).contains("/Subtype /Type3"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn bitmap_only_sbix_origins_and_extraction() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(test_font::without_outlines(sbix(1)), 0, &[])?;
+    let mut p = doc.start_page(300., 100.)?;
+    p.draw_glyphs(
+        id,
+        100.,
+        &[
+            GLYPH,
+            Glyph {
+                id: 3,
+                x: 100.,
+                text: "川",
+                ..GLYPH
+            },
+        ],
+    )?;
+    p.draw_glyph_outlines(
+        id,
+        100.,
+        [Glyph {
+            id: 4,
+            x: 200.,
+            ..GLYPH
+        }],
+    )?;
+    p.finish()?;
+    let pdf = doc.finish()?;
+    check_extraction(&pdf, "山川")?;
+    let red = [255, 0, 0];
+    common::check_pixels(
+        pdf,
+        300,
+        100,
+        &[
+            (15, 70, [255; 3]),
+            (25, 85, red),
+            (105, 75, red),
+            (105, 85, [255; 3]),
+            (205, 75, [255; 3]),
+            (215, 95, red),
+        ],
+        2,
+    )
+}
+
+fn set_first_strike_height(data: &mut Arc<Vec<u8>>, ppem: u8) {
+    let face = ttf_parser::Face::parse(data, 0).unwrap();
+    let record = face
+        .raw_face()
+        .table_records
+        .into_iter()
+        .find(|r| matches!(&r.tag.to_bytes(), b"CBLC" | b"EBLC"))
+        .unwrap();
+    // First size record starts at byte 8, with ppemY at byte 45.
+    Arc::make_mut(data)[record.offset as usize + 8 + 45] = ppem;
+}
+
+#[test]
+fn bitmap_strike_requires_vertical_resolution() -> Test {
+    for scalable in [false, true] {
+        let mut data = cbdt_fixture(1, scalable)?;
+        set_first_strike_height(&mut data, 0);
+        let mut doc = Document::new(Vec::new())?;
+        let font = doc.register_font(data, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        let result = page.draw_glyphs(font, 100., &[GLYPH]);
+        if scalable {
+            // Ignore the unusable strike and keep the outline.
+            result?;
+            page.finish()?;
+            assert_eq!(doc.stats().images, 0);
+            doc.finish()?;
+        } else {
+            assert!(result.is_err());
+            drop(page);
+            assert_eq!(doc.stats().images, 0);
+            assert!(doc.finish().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn rectangular_strike_pixels_scale_each_axis_independently() -> Test {
+    for scalable in [false, true] {
+        for kind in [Strike::Color, Strike::Embedded] {
+            let mut data = test_font::png_strike(1, scalable, kind)?;
+            // The 4 by 4 pixel image starts at (2, 1) in a 10 by 20 ppem strike.
+            set_first_strike_height(&mut data, 20);
+            let mut doc = Document::new(Vec::new())?;
+            let font = doc.register_font(data, 0, &[])?;
+            let mut page = doc.start_page(100., 100.)?;
+            page.draw_glyphs(font, 100., &[GLYPH])?;
+            page.finish()?;
+            let pdf = doc.finish()?;
+            check_extraction(&pdf, "山")?;
+            common::check_pixels(
+                pdf,
+                100,
+                100,
+                &[
+                    (30, 70, [255; 3]),
+                    (30, 92, [255, 0, 0]),
+                    (15, 85, [255; 3]),
+                    (55, 85, [255, 0, 0]),
+                    (65, 85, [255; 3]),
+                ],
+                2,
             )?;
         }
     }

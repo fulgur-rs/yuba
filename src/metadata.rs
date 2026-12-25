@@ -1,6 +1,8 @@
 //! Write the information dictionary and XMP packet from the same values.
+mod history;
 mod schema;
 use crate::{Document, writer::invalid};
+pub use history::XmpEvent;
 use pdf_writer::{
     Name, Str, TextStr,
     writers::{Catalog, DocumentInfo},
@@ -147,6 +149,8 @@ impl FromStr for Timestamp {
 }
 
 /// Borrowed document properties. Explicit IDs take precedence over generated ones.
+/// When emitting XMP, all text must consist of valid XML 1.0 characters.
+/// Invalid text returns [io::ErrorKind::InvalidData] before finalization.
 #[derive(Default)]
 pub struct Metadata<'a> {
     pub title: Option<&'a str>,
@@ -166,6 +170,7 @@ pub struct Metadata<'a> {
 
 #[derive(Default)]
 pub(crate) struct Properties {
+    events: Vec<XmpEvent>,
     modified: Option<Timestamp>,
     version_id: Option<String>,
     trapped: Option<bool>,
@@ -260,12 +265,16 @@ impl<W: Write> Document<W> {
         if !include_xmp
             && (!metadata.xmp_schemas.is_empty()
                 || self.properties.as_ref().is_some_and(|p| {
-                    p.version_id.is_some() || (p.trapped.is_some() && self.version().0 == 2)
+                    !p.events.is_empty()
+                        || p.version_id.is_some()
+                        || (p.trapped.is_some() && self.version().0 == 2)
                 }))
         {
             return Err(invalid("custom properties require XMP"));
         }
-        metadata.validate_schemas(self.custom_xmp_limit)?;
+        if include_xmp {
+            metadata.validate_xmp(self.custom_xmp_limit)?;
+        }
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
         let version = self.version();
@@ -381,8 +390,25 @@ impl<W: Write> Document<W> {
 }
 
 impl<'a> Metadata<'a> {
-    pub(crate) fn validate_schemas(&self, limit: Option<usize>) -> io::Result<()> {
-        schema::validate(self.xmp_schemas, limit)
+    pub(crate) fn validate_xmp(&self, custom_limit: Option<usize>) -> io::Result<()> {
+        // Escaping markup cannot make forbidden XML characters representable.
+        // Check borrowed strings before joining lists or building a packet.
+        for value in [
+            self.title,
+            self.description,
+            self.language,
+            self.creator,
+            self.producer,
+            self.document_id,
+            self.instance_id,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.authors.iter().chain(self.keywords).map(String::as_str))
+        {
+            schema::validate_text(value)?;
+        }
+        schema::validate(self.xmp_schemas, custom_limit)
     }
 
     pub(crate) fn xmp(
@@ -429,6 +455,7 @@ impl<'a> Metadata<'a> {
             x.element("ModifyDate", Namespace::Xmp).value(date.as_str());
         }
         if let Some(props) = properties {
+            history::write(&mut x, &props.events);
             if let Some(v) = &props.version_id {
                 x.version_id(v);
             }

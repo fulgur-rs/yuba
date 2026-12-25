@@ -1,5 +1,5 @@
 //! Reuse the shaper's glyph positions and the font database's original buffers.
-use crate::{FontData, FontId, Glyph, Page, paint::matrix, writer::invalid};
+use crate::{FontData, FontId, Glyph, Page, writer::invalid};
 use std::{
     collections::HashMap,
     io::{Result, Write},
@@ -152,10 +152,8 @@ impl Fonts {
                     stack.push((child.children().iter(), transform));
                 }
                 Some(usvg::Node::Text(t)) => {
-                    if !parent.is_finite() {
-                        return Err(invalid("invalid SVG filter text transform"));
-                    }
-                    page.content().save_state().transform(matrix(*parent));
+                    let matrix = super::checked_matrix(*parent)?;
+                    page.content().save_state().transform(matrix);
                     self.draw(page, db, t, true)?;
                     page.content().restore_state();
                 }
@@ -222,13 +220,11 @@ impl Fonts {
                 }) {
                     let base = run[0].outline_transform();
                     let transform = base.pre_scale(scale, scale);
-                    if !transform.is_finite() {
-                        return Err(invalid("invalid SVG glyph transform"));
-                    }
-                    page.content().save_state().transform(matrix(transform));
+                    let matrix = super::checked_matrix(transform)?;
                     let inverse = transform
                         .invert()
                         .ok_or_else(|| invalid("singular SVG glyph transform"))?;
+                    page.content().save_state().transform(matrix);
                     let glyphs = run.iter().map(|g| {
                         let t = g.outline_transform();
                         let mut point = crate::geom::Point::from_xy(t.tx, t.ty);

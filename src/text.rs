@@ -43,6 +43,17 @@ impl<W: Write> Document<W> {
         text: &'a str,
         options: TextOptions<'_>,
     ) -> Result<TextRun<'a>> {
+        self.shape_with_buffer(font, size, text, options, None)
+    }
+
+    fn shape_with_buffer<'a>(
+        &self,
+        font: FontId,
+        size: f32,
+        text: &'a str,
+        options: TextOptions<'_>,
+        scratch: Option<&mut harfrust::Buffer>,
+    ) -> Result<TextRun<'a>> {
         let registered = self
             .fonts
             .get(font.slot)
@@ -58,12 +69,13 @@ impl<W: Write> Document<W> {
         let shaped = if text.is_empty() {
             None
         } else {
-            Some(ShapedRun::new(
+            Some(ShapedRun::with_buffer(
                 &self.plans,
                 registered,
                 size,
                 text,
                 options,
+                scratch.map(std::mem::take).unwrap_or_default(),
             )?)
         };
         Ok(TextRun {
@@ -108,6 +120,28 @@ impl TextRun<'_> {
         let end = self.end(origin)?;
         let glyphs = self.shaped.iter().flat_map(|r| r.glyphs(origin, self.text));
         page.draw_clustered_glyphs_with(self.font, self.size, glyphs, self.writing, paint)?;
+        Ok(end)
+    }
+
+    /// Stroke this run with solid or patterned paint, optionally filling it
+    /// first. Text stays selectable. Returns the final pen position.
+    pub fn stroke<'s>(
+        &self,
+        page: &mut Page<'_, impl Write>,
+        origin: [f32; 2],
+        stroke: impl Into<GlyphStroke<'s>>,
+        fill: bool,
+    ) -> Result<[f32; 2]> {
+        let end = self.end(origin)?;
+        let glyphs = self.shaped.iter().flat_map(|r| r.glyphs(origin, self.text));
+        page.stroke_clustered_glyphs_with(
+            self.font,
+            self.size,
+            glyphs,
+            self.writing,
+            stroke,
+            fill,
+        )?;
         Ok(end)
     }
 
@@ -190,8 +224,26 @@ impl<W: Write> Page<'_, W> {
         if !origin.iter().all(|v| v.is_finite()) {
             return Err(invalid("invalid text origin"));
         }
-        self.shape_text(font, size, text, options)?
-            .draw(self, origin, GlyphPaint::Fill)
+        let mut scratch = self.doc.text_buffer.take();
+        let run = self
+            .doc
+            .shape_with_buffer(font, size, text, options, scratch.as_deref_mut())?;
+        let end = run.draw(self, origin, GlyphPaint::Fill)?;
+        if let Some(mut run) = run.shaped {
+            // Use both input bytes and output glyphs as a retention heuristic.
+            // HarfRust does not expose its actual allocated capacity.
+            const MAX_ITEMS: usize = crate::writer::BATCH_BYTES
+                / (std::mem::size_of::<harfrust::GlyphInfo>()
+                    + std::mem::size_of::<harfrust::GlyphPosition>());
+            if text.len() <= MAX_ITEMS && run.shaped.len() <= MAX_ITEMS {
+                run.shaped.reset();
+                **scratch.get_or_insert_with(Default::default) = run.shaped;
+            } else {
+                scratch = None;
+            }
+        }
+        self.doc.text_buffer = scratch;
+        Ok(end)
     }
 }
 
@@ -282,10 +334,27 @@ impl ShapedRun {
         text: &str,
         options: TextOptions<'_>,
     ) -> Result<Self> {
+        Self::with_buffer(
+            plans,
+            registered,
+            size,
+            text,
+            options,
+            harfrust::Buffer::new(),
+        )
+    }
+
+    fn with_buffer(
+        plans: &Plans,
+        registered: &crate::font::Font,
+        size: f32,
+        text: &str,
+        options: TextOptions<'_>,
+        mut buffer: harfrust::Buffer,
+    ) -> Result<Self> {
         u32::try_from(text.len()).map_err(|_| invalid("text exceeds shaping cluster range"))?;
         let face = registered.shaping_face()?;
         let scale = f64::from(size) / f64::from(face.units_per_em());
-        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         if let Some(d) = options.direction {
             buffer.set_direction(d);
@@ -342,7 +411,7 @@ impl ShapedRun {
         &'a self,
         origin: [f32; 2],
         text: &'a str,
-    ) -> impl Iterator<Item = (usize, Glyph<'a>)> + 'a {
+    ) -> impl Iterator<Item = (usize, Glyph<'a>)> + Clone + 'a {
         let infos = self.shaped.glyph_infos();
         let positions = self.shaped.glyph_positions();
         let scale = self.scale;
@@ -401,6 +470,44 @@ mod tests {
 
     fn latest(doc: &Document<Vec<u8>>) -> Weak<Plan> {
         Arc::downgrade(doc.plans.0.lock().unwrap()[0].as_ref().unwrap())
+    }
+
+    #[test]
+    fn direct_text_reuses_only_empty_scratch() -> Result<()> {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(font(), 0, &[])?;
+        let mut page = doc.start_page(200., 200.)?;
+        let origin = [10., 120.];
+        page.draw_text(id, 10., origin, "")?;
+        assert!(page.doc.text_buffer.is_none());
+        let vertical = TextOptions {
+            direction: Some(Direction::TopToBottom),
+            ..Default::default()
+        };
+        page.draw_text_with(id, 10., origin, "AB", vertical)?;
+        let scratch = page.doc.text_buffer.as_deref().unwrap();
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.direction(), Direction::Invalid);
+        let first = std::ptr::from_ref(scratch);
+        assert_eq!(page.draw_text(id, 10., origin, "BA")?, [30., 120.]);
+        assert_eq!(
+            first,
+            std::ptr::from_ref(page.doc.text_buffer.as_deref().unwrap())
+        );
+        assert!(page.draw_text(id, 10., origin, "Z").is_err());
+        assert_eq!(page.draw_text(id, 10., origin, "AB")?, [30., 120.]);
+        page.finish()?;
+        let mut next = doc.start_page(200., 200.)?;
+        assert!(next.doc.text_buffer.as_ref().unwrap().is_empty());
+        next.draw_text(id, 0.01, origin, &"A".repeat(4096))?;
+        assert!(next.doc.text_buffer.is_none());
+        next.draw_text(id, 10., origin, "A")?;
+        assert!(next.doc.text_buffer.is_some());
+        next.finish()?;
+        doc.finish_fonts()?;
+        assert!(doc.text_buffer.is_none());
+        doc.finish()?;
+        Ok(())
     }
 
     #[test]

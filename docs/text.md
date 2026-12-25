@@ -14,6 +14,8 @@ Yuba uses HarfRust for single-run shaping. Import `Direction`, `Language`, `Scri
 
 The first nonempty shaping request parses the face using the shared font bytes. The document reuses that face until the font is released. It also reuses the two most recent shaping plans for runs with up to four whole-run OpenType feature overrides. Each plan matches the font registration, direction, script, language and ordered feature settings. Plans hold no text or positioned glyphs. Longer feature lists and byte-range overrides work without using or displacing the cached plans.
 
+Direct calls to `draw_text` and `draw_text_with` reuse one empty shaping buffer across lines and pages. The document clears glyphs and positions after drawing, discards the buffer after large runs, and releases it on `finish_fonts()`. The reuse threshold affects caching only. Applications can still pass longer strings.
+
 For a repeating heading, shape it once with `let run = doc.shape_text(font, 18., "日本語", Default::default())?;`. Use `run.advance()` for the pen displacement in points and `run.draw(&mut page, [40., 530.], yuba::GlyphPaint::Fill)?` on each page. `page.shape_text` also works while a page is open. The run borrows the string and owns its glyph positions. Drop it when you no longer need it. It keeps no font bytes alive, and drawing requires the original document and an active font handle. Use `doc.font_units_per_em(font)` for the face's design scale.
 
 `run.draw_outlines(&mut page, origin)?` paints a copy with no extractable text. For a stroked outline followed by a selectable fill, use `run.stroke_outlines(&mut page, origin, &stroke, false)?` before `run.draw`. Pass `true` for a stroke-only copy to paint color glyphs.
@@ -30,7 +32,9 @@ Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs sha
 
 Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts use Type 3 encoding for filled and invisible text.
 
-Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
+Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For a selectable stroke, use `run.stroke(&mut page, origin, GlyphStroke::Pattern(&stroke, &pattern), false)?`. Set the last argument to `true` to fill before stroking. With positioned glyphs, call `page.stroke_clustered_glyphs_with(font, size, glyphs.iter().copied(), writing, ink, fill)?`.
+
+Some viewers render patterned PDF text strokes in black. Yuba draws the pattern on vector outlines and emits one selectable text run. The text run is invisible when the stroke is the only paint. Yuba replays the positions for the outlines, so use an iterator whose clone is cheap and yields the same glyphs. Passing `&stroke` for a solid color uses a single pass. Use `stroke_glyph_outlines` for a decorative copy without selectable text.
 
 The [vertical and horizontal text example](../examples/text.rs) takes a Japanese font path.
 
@@ -95,9 +99,11 @@ The default combined limit is 65,536 expanded paints and gradient stops per glyp
 
 Use `doc.set_glyph_image_limits(limits)` to set `ImageLimits` for subsequent CBDT, EBDT, `sbix` and SVG glyph image decodes. Limits cover width, height and estimated memory allocation. Reusing a previously emitted glyph requires no decoding.
 
-For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then the highest-resolution PNG available for the glyph in 32-bit EBDT strikes. Monochrome EBDT hints alone preserve batched outline text.
+For fonts with both outlines and color strikes, Yuba looks for a PNG or 32-bit BGRA bitmap per glyph and uses the outline if none exists. Format priority is COLR v1, COLR v0, SVG (with `svg` enabled), `sbix`, CBDT, then the highest-resolution PNG available for the glyph in 32-bit EBDT strikes. For CBDT and EBDT, horizontal and vertical pixels per em scale each axis independently, including the glyph bearings. Monochrome EBDT hints alone preserve batched outline text.
 
-Outline-free CBDT fonts such as Noto Color Emoji support PNG and premultiplied BGRA glyphs. Yuba selects the highest resolution available for each glyph. A missing glyph or an empty slot in a larger strike leaves smaller strikes available. Outline-free fonts with 32-bit EBDT strikes support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. Missing images retain only the advance and original text. `draw_glyph_outlines` draws images only. Invisible text shares the Unicode map and uses width-only glyph programs. Images are decoded only on visible use. Bitmap strokes are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
+Outline-free fonts use Type 3 glyph programs. For `sbix`, each program places the PNG or JPEG relative to the glyph origin. A `dupe` uses its own offsets and shares the target image across pages.
+
+Outline-free CBDT fonts such as Noto Color Emoji support PNG and premultiplied BGRA glyphs. Yuba selects the highest resolution available for each glyph. A missing glyph or an empty slot in a larger strike leaves smaller strikes available. Outline-free fonts with 32-bit EBDT strikes support PNG glyphs. Yuba emits each image once and records extraction strings in Type 3 fonts of up to 255 glyphs each. Positioned glyph ID 0 (`.notdef`) also receives a code in order of first use. When no image exists, glyph zero, the space glyph and zero-advance glyphs keep just their advance and text. Other missing visible glyphs return an error. `draw_glyph_outlines` draws images only. Invisible text shares the Unicode map and uses width-only glyph programs. Images are decoded only on visible use. Bitmap strokes are unsupported. Set `YUBA_EMOJI_FONT` to choose a test font.
 
 ## SVG glyphs
 
@@ -117,7 +123,7 @@ fn draw_glyph(
     let bounds = yuba::geom::Rect::from_xywh(0., -side, side, side).unwrap();
     let [r, g, b] = glyph.foreground;
     surface.set_fill(Some(yuba::paint::Color::Rgb(r, g, b).into()));
-    surface.draw_path(&yuba::geom::PathBuilder::from_rect(bounds));
+    surface.draw_path(&yuba::geom::PathBuilder::from_rect(bounds))?;
     Ok(Some(bounds))
 }
 ```

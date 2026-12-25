@@ -1499,10 +1499,8 @@ fn open_tag_child_storage_preserves_order() -> Result<(), Box<dyn std::error::Er
         doc.close_tag(&p)?;
     }
     assert_eq!(doc.stats().open_tags, 2);
-    assert_eq!(
-        doc.stats().open_tag_child_bytes,
-        4096 * size_of::<pdf_writer::Ref>()
-    );
+    // The first page interrupts an otherwise contiguous run of children.
+    assert!(doc.stats().open_tag_child_bytes <= 32);
     let mut page = doc.start_page(100., 100.)?;
     page.begin_tag(&section)?;
     page.end_mark()?;
@@ -1510,7 +1508,7 @@ fn open_tag_child_storage_preserves_order() -> Result<(), Box<dyn std::error::Er
     page.close_tag(&last)?;
     page.finish()?;
     // A late MCID must not widen the existing array of 4096 references.
-    assert!(doc.stats().open_tag_child_bytes < 4096 * 2 * size_of::<pdf_writer::Ref>());
+    assert!(doc.stats().open_tag_child_bytes < 256);
     doc.close_tag(&section)?;
     assert_eq!(doc.stats().open_tag_child_bytes, 0);
     let mut pdf = flpdf::Pdf::open_with_options(
@@ -1960,5 +1958,34 @@ fn disabling_tags_preserves_document_ownership_and_mark_balance() -> std::io::Re
     let mut c = Document::new(Vec::new())?;
     c.start_page(100., 100.)?.finish()?;
     assert!(c.disable_tagging().is_err());
+    Ok(())
+}
+
+#[test]
+fn strided_children_count_toward_pdf14_array_limits() -> std::io::Result<()> {
+    for n in [8191, 8192] {
+        let mut doc = Document::with_header(std::io::sink(), (1, 4), false)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        for _ in 0..n {
+            let item = doc.tag(Some(&root), Tag::new(Role::P))?;
+            let span = doc.tag(Some(&item), Tag::new(Role::Span))?;
+            doc.close_tag(&span)?;
+            doc.close_tag(&item)?;
+        }
+        assert!(doc.stats().open_tag_child_bytes <= 16);
+        let result = doc.close_tag(&root);
+        assert_eq!(doc.stats().open_tag_child_bytes, 0);
+        if n == 8191 {
+            result?;
+            doc.start_page(10., 10.)?.finish()?;
+            doc.finish()?;
+        } else {
+            assert_eq!(
+                result.unwrap_err().get_ref().unwrap().downcast_ref(),
+                Some(&yuba::LimitError::Array)
+            );
+            assert!(doc.finish().is_err());
+        }
+    }
     Ok(())
 }

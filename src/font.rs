@@ -10,7 +10,7 @@ mod sbix;
 mod svg;
 use crate::{
     Document, Page,
-    writer::{Writer, invalid},
+    writer::{I32_BOUNDARY, Writer, encodable_coordinate, invalid},
 };
 use pdf_writer::{
     Name, Rect, Ref, Str,
@@ -241,11 +241,20 @@ impl Advances {
 
 const TOLERANCE: f64 = 0.005;
 
+// A relative move or doubled spacing can exceed the PDF 1.4 real limit
+// even when both absolute positions fit. pdf-writer emits whole numbers
+// as integer operands, which have a separate range.
+fn fits_text_operand(value: f32, legacy: bool) -> bool {
+    value.abs() < I32_BOUNDARY
+        && (!legacy || value.abs() <= crate::writer::MAX_REAL_14 || value.fract() == 0.)
+}
+
 // Keep Identity-H and the caller's baseline origins. TD establishes leading,
 // then the quote operator combines the next vertical step and glyph show.
 // The enclosing graphics state scopes leading to this text run.
 #[derive(Default)]
 struct Column {
+    legacy: bool,
     pen: Option<(f32, f64)>,
     step: f32,
 }
@@ -268,7 +277,7 @@ impl Column {
             }
             let step = (y - last) as f32;
             let actual = last + f64::from(step);
-            if (actual - y).abs() <= TOLERANCE {
+            if (actual - y).abs() <= TOLERANCE && fits_text_operand(step, self.legacy) {
                 content.next_line_and_set_leading(0., step).show(Str(&code));
                 self.step = step;
                 self.pen = Some((x, actual));
@@ -285,6 +294,7 @@ impl Column {
 // A bounded string of two-byte CIDs. Never spans a marked-content boundary,
 // a font change, or a content stream.
 struct GlyphString {
+    legacy: bool,
     vertical: bool,
     codes: [u8; 256],
     len: usize,
@@ -298,8 +308,9 @@ struct GlyphString {
 }
 
 impl GlyphString {
-    fn new(size: f32, vertical: bool) -> Self {
+    fn new(size: f32, vertical: bool, legacy: bool) -> Self {
         Self {
+            legacy,
             vertical,
             unit: f64::from(size) / 1000.,
             line_origin: 0.,
@@ -414,6 +425,7 @@ impl GlyphString {
             // matrix, ignoring the preceding glyph's horizontal advance.
             let dy = g.y - self.cross_axis;
             let vertical = self.len == 2
+                && fits_text_operand(dy, self.legacy)
                 && self.line_origin == x
                 && f64::from(self.cross_axis) + f64::from(dy) == f64::from(g.y);
             self.flush(content);
@@ -430,7 +442,7 @@ impl GlyphString {
             let dx = (x - self.line_origin) as f32;
             let actual = self.line_origin + f64::from(dx);
             self.flush(content);
-            if (actual - x).abs() <= TOLERANCE {
+            if (actual - x).abs() <= TOLERANCE && fits_text_operand(dx, self.legacy) {
                 content.next_line(dx, 0.);
                 relative_x = Some(actual);
             }
@@ -587,7 +599,9 @@ impl<W: Write> Document<W> {
         let id = FontId::new(slot)?;
         let count = face.number_of_glyphs();
         let units_per_em = face.units_per_em();
-        let encoding = if !bitmap::has_outlines(&face) && bitmap::has_strikes(&face) {
+        let encoding = if !bitmap::has_outlines(&face)
+            && (face.tables().sbix.is_some() || bitmap::has_strikes(&face))
+        {
             Encoding::Bitmap {
                 codes: Default::default(),
                 banks: Vec::new(),
@@ -666,6 +680,10 @@ impl<W: Write> Document<W> {
         }
         if start == 0 {
             self.glyph_adjustments = Vec::new();
+            #[cfg(feature = "text")]
+            {
+                self.text_buffer = None;
+            }
         }
         if start == self.fonts.len() {
             return Ok(());
@@ -792,7 +810,7 @@ impl<W: Write> Page<'_, W> {
         if let Some(count) = &mut self.drawing.segment_glyphs {
             *count += 1;
         }
-        if g.id >= count || !g.x.is_finite() || !g.y.is_finite() {
+        if g.id >= count || !encodable_coordinate(g.x) || !encodable_coordinate(g.y) {
             self.doc.writer.invalidate();
             return Err(invalid("invalid positioned glyph"));
         }
@@ -967,7 +985,7 @@ impl<W: Write> Page<'_, W> {
             .get_mut(id.slot)
             .filter(|f| f.id == id)
             .ok_or_else(|| invalid("unknown font"))?;
-        if size <= 0. || !size.is_finite() {
+        if size <= 0. || !encodable_coordinate(size) {
             return Err(invalid("invalid font size"));
         }
         let mut first = glyphs.next();
@@ -1033,7 +1051,10 @@ impl<W: Write> Page<'_, W> {
             && glyphs
                 .peek()
                 .is_some_and(|(_, next)| start.y != next.y && Column::aligned(start.x, next.x)))
-        .then(Column::default);
+        .then(|| Column {
+            legacy,
+            ..Default::default()
+        });
         let scoped = vertical || special_paint || layered || column.is_some();
         if scoped {
             self.drawing.content.save_state();
@@ -1056,7 +1077,9 @@ impl<W: Write> Page<'_, W> {
         // A positive one-em W2 gives extractors the span from the top of
         // the glyph to its baseline. Tc makes the net movement one em down,
         // allowing batched columns without per-glyph TJ.
-        if vertical && in_text {
+        // If Tc cannot be represented, position each glyph explicitly.
+        let space_vertical = vertical && fits_text_operand(-2. * size, legacy);
+        if space_vertical && in_text {
             self.drawing.content.set_char_spacing(-2. * size);
         }
         let mut active_bank = None;
@@ -1076,12 +1099,13 @@ impl<W: Write> Page<'_, W> {
         }
         let count = font.count;
         let mut in_cluster = false;
-        let mut cluster = Cluster::default();
+        let cluster_data = std::cell::OnceCell::new();
+        let mut cluster = Cluster::new(&cluster_data, measure.as_deref());
         // Only reuse the CID. Repeated glyphs can carry different Unicode
         // text. The glyph count is outside the range checked by before_glyph.
         let mut last_gid = count;
         let mut cid = 0;
-        let mut pending = GlyphString::new(size, vertical);
+        let mut pending = GlyphString::new(size, vertical, legacy);
         // Keep the scratch local while drawing. On failure, discard it
         // together with any unflushed positioning adjustments.
         pending.adjustments = std::mem::take(&mut self.doc.glyph_adjustments);
@@ -1199,7 +1223,7 @@ impl<W: Write> Page<'_, W> {
                 } else {
                     content.set_font(font.resource_name(vertical), size);
                 }
-                if !in_text && vertical {
+                if !in_text && space_vertical {
                     content.set_char_spacing(-2. * size);
                 }
                 active_bank = bank_ref;
@@ -1260,14 +1284,15 @@ impl<W: Write> Page<'_, W> {
                 set_mode = false;
             }
             if vertical {
-                let keep = artwork.is_none()
+                let keep = space_vertical
+                    && artwork.is_none()
                     && !close_mark
                     && glyphs.peek().is_some()
                     && self.drawing.batch_glyphs;
                 // W2 offsets are relative to the horizontal outline origin.
                 let x = g.x + 0.5 * size;
                 let y = g.y + 0.88 * size;
-                if !x.is_finite() || !y.is_finite() {
+                if !encodable_coordinate(x) || !encodable_coordinate(y) {
                     self.doc.writer.invalidate();
                     return Err(invalid("vertical text origin overflow"));
                 }
@@ -1648,7 +1673,7 @@ mod string_tests {
     #[test]
     fn vertical_cross_axis_moves_use_the_line_origin() {
         let mut content = pdf_writer::Content::new();
-        let mut run = GlyphString::new(10., true);
+        let mut run = GlyphString::new(10., true, false);
         for (x, y) in [(30., 100.), (30., 88.), (32.5, 78.), (30., 68.), (30., 58.)] {
             run.push_vertical(&mut content, x, y, *b"AB", Some(-10.));
         }
@@ -1665,7 +1690,7 @@ mod string_tests {
     #[test]
     fn vertical_moves_reset_for_lossy_or_distant_deltas() {
         let mut content = pdf_writer::Content::new();
-        let mut run = GlyphString::new(10., true);
+        let mut run = GlyphString::new(10., true, false);
         for x in [0.001, 12000., -12000., 12000., -24000.] {
             run.push_vertical(&mut content, x, 50., *b"AB", Some(-10.));
         }
@@ -1679,7 +1704,7 @@ mod string_tests {
     #[test]
     fn spacing_error_is_measured_from_the_emitted_origin() {
         let mut content = pdf_writer::Content::new();
-        let mut string = GlyphString::new(10., false);
+        let mut string = GlyphString::new(10., false, false);
         for (x, y) in [
             (0., 32.),
             (10.003_906, 32.),
@@ -1753,7 +1778,7 @@ mod string_tests {
     fn positioned_cids_fill_every_gap_then_reset_at_the_string_boundary() {
         for vertical in [false, true] {
             let mut content = pdf_writer::Content::new();
-            let mut string = GlyphString::new(10., vertical);
+            let mut string = GlyphString::new(10., vertical, false);
             // One adjustment before every CID except the first. The next
             // string uses natural advances and must not inherit any gaps.
             for i in 0..131 {
@@ -1789,9 +1814,29 @@ mod string_tests {
     }
 
     #[test]
+    fn fractional_refresh_does_not_create_an_oversized_real() {
+        let mut content = pdf_writer::Content::new();
+        let mut string = GlyphString::new(3000., false, true);
+        for i in 0..13 {
+            let g = Glyph {
+                id: 1,
+                x: (-18000. + f64::from(i) * 3000.1) as f32,
+                y: 32.,
+                text: "a",
+            };
+            string.push(&mut content, g, *b"AB", Some(3000.1));
+        }
+        string.flush(&mut content);
+        let buf = content.finish();
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(s.matches("AB").count(), 13);
+        assert!(buf.limits().real() <= 32767., "{s}");
+    }
+
+    #[test]
     fn consecutive_cids_split_without_losing_the_boundary_glyph() {
         let mut content = pdf_writer::Content::new();
-        let mut string = GlyphString::new(10., false);
+        let mut string = GlyphString::new(10., false, false);
         for i in 0..257 {
             let g = Glyph {
                 id: 1,

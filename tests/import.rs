@@ -1825,31 +1825,51 @@ fn split_form_stops_reading_payloads_at_the_decode_budget() -> Test {
     }
     let mut input = source();
     let id = input.page_iter().next().unwrap();
-    let objects = (0..16)
-        .map(|_| {
-            Object::Reference(input.add_object(Stream::new(dictionary! {}, vec![b' '; 256 * 1024])))
-        })
-        .collect::<Vec<_>>();
-    input.get_dictionary_mut(id)?.set("Contents", objects);
+    const SIZE: usize = 256 * 1024;
+    let first = input.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+    let last = input.add_object(Stream::new(dictionary! {}, vec![b' '; SIZE]));
+    let encoded = input.add_object(Stream::new(
+        dictionary! {"Filter" => "ASCIIHexDecode"},
+        b"712051>".to_vec(),
+    ));
+    input.get_dictionary_mut(id)?.set(
+        "Contents",
+        vec![Object::Reference(first), Object::Reference(last)],
+    );
+    let second = input.get_pages()[&2];
+    input.get_dictionary_mut(second)?.set(
+        "Contents",
+        vec![Object::Reference(first), Object::Reference(encoded)],
+    );
     let mut bytes = Vec::new();
     input.save_to(&mut bytes)?;
-    let size = bytes.len();
-    let count = Rc::new(Cell::new(0));
-    let mut doc = Document::new(Vec::new())?;
-    let mut src = doc.open_pdf_source(
-        Counted(Cursor::new(bytes), count.clone()),
-        Limits {
-            max_decoded_bytes: Some(10),
-            ..Default::default()
-        },
-    )?;
-    let err = doc.import_page(&mut src, 0).err().unwrap();
-    assert!(err.to_string().contains("decode budget"), "{err}");
-    assert!(
-        count.get() < size / 2,
-        "read {} of {size} bytes",
-        count.get()
-    );
+    // Both the first three bytes and the separator consume the page budget.
+    for budget in [SIZE + 3, SIZE + 4, 7] {
+        let count = Rc::new(Cell::new(0));
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.open_pdf_source(
+            Counted(Cursor::new(bytes.clone()), count.clone()),
+            Limits {
+                max_decoded_bytes: Some(budget),
+                ..Default::default()
+            },
+        )?;
+        let before = doc.stats().objects;
+        let result = doc.import_page(&mut src, 0);
+        if budget == SIZE + 4 {
+            result?;
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("decode budget"), "{err}");
+            assert_eq!(doc.stats().objects, before);
+            assert!(count.get() < SIZE, "read {} bytes", count.get());
+        }
+        // With budget 7, seven encoded bytes fit in three decoded bytes.
+        doc.import_page(&mut src, 1)?;
+        // Appending the first page copies each stream without decoding it.
+        doc.append_pdf_page(&mut src, 0)?;
+        doc.finish()?;
+    }
     Ok(())
 }
 
@@ -2265,5 +2285,123 @@ fn parsed_stream_limits_use_actual_bytes_and_allow_unfiltered_input() -> Test {
     )?;
     result.get_all_objects()?;
     assert!(!result.any_warnings());
+    Ok(())
+}
+
+fn numeric_resource(value: Object) -> Result<lopdf::Document, Box<dyn std::error::Error>> {
+    let mut input = source();
+    let pages = input.catalog()?.get(b"Pages")?.as_reference()?;
+    let resources = input
+        .get_dictionary(pages)?
+        .get(b"Resources")?
+        .as_reference()?;
+    let props = input.add_object(dictionary! {"Values" => vec![value]});
+    input
+        .get_dictionary_mut(resources)?
+        .set("Properties", dictionary! {"Test" => props});
+    Ok(input)
+}
+
+#[test]
+fn import_number_minimum_integer_in_a_resource() -> Test {
+    let input = numeric_resource(Object::Integer(i64::from(i32::MIN)))?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let err = doc.append_pdf_page(&mut src, 0).unwrap_err();
+    assert_eq!(err.to_string(), "unencodable PDF integer");
+    assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[cfg(feature = "flpdf")]
+#[test]
+fn import_number_file_resource_preserves_numeric_types() -> Test {
+    // Keep the xref offsets unchanged and avoid lopdf formatting whole reals as integers.
+    let marker = b"1234567890123";
+    let mut input = numeric_resource(Object::Integer(1_234_567_890_123))?;
+    let mut bytes = Vec::new();
+    input.save_to(&mut bytes)?;
+    let start = bytes
+        .windows(marker.len())
+        .position(|v| v == marker)
+        .unwrap();
+    for (token, expected) in [
+        ("  -2147483648", "unencodable PDF integer"),
+        ("-2147483648.0", "unencodable PDF real"),
+        (" 2147483648.0", "unencodable PDF real"),
+    ] {
+        bytes[start..start + marker.len()].copy_from_slice(token.as_bytes());
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.open_pdf_source(Cursor::new(bytes.clone()), Limits::default())?;
+        let err = doc.append_pdf_page(&mut src, 0).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert!(doc.finish().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn import_number_real_in_a_resource() -> Test {
+    let edge = 2_147_483_648_f32;
+    for n in [
+        edge,
+        -edge,
+        edge.next_down(),
+        -edge.next_down(),
+        edge.next_up(),
+        -edge.next_up(),
+    ] {
+        let input = numeric_resource(Object::Real(n))?;
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.pdf_source(&input, Limits::default())?;
+        let result = doc.import_page(&mut src, 0);
+        if n.abs() == edge {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn import_number_derived_form_matrix() -> Test {
+    let mut input = source();
+    let page = input.get_pages()[&1];
+    let dict = input.get_dictionary_mut(page)?;
+    for key in ["MediaBox", "CropBox"] {
+        dict.set(key, vec![0.into(), 0.into(), 65536.into(), 100.into()]);
+    }
+    dict.set("UserUnit", 32768);
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let before = doc.stats().objects;
+    assert_eq!(
+        doc.import_page(&mut src, 0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(doc.stats().objects, before);
+    doc.append_pdf_page(&mut src, 0)?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn import_number_derived_placement() -> Test {
+    let input = source();
+    let mut doc = Document::new(Vec::new())?;
+    let mut src = doc.pdf_source(&input, Limits::default())?;
+    let form = doc.import_page(&mut src, 0)?;
+    let mut page = doc.start_page(100., 100.)?;
+    let edge = 2_147_483_648_f32;
+    for (w, h) in [(40. * edge, 80.), (40., 80. * edge)] {
+        let err = page
+            .draw_pdf_page(&form, PageBox::new(0., 0., w, h))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+    page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
+    page.finish()?;
+    doc.finish()?;
     Ok(())
 }

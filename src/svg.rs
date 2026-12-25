@@ -110,11 +110,30 @@ pub struct RegisteredSvg {
     size: usvg::Size,
 }
 
-fn placement(size: usvg::Size, area: PageBox) -> Result<[f32; 6]> {
+fn checked_matrix(transform: usvg::Transform) -> Result<[f32; 6]> {
+    if !paint::encodable_matrix(transform) {
+        return Err(invalid("invalid SVG transform"));
+    }
+    Ok(paint::matrix(transform))
+}
+
+fn viewport(size: usvg::Size) -> Result<(f32, f32)> {
+    let (w, h) = (size.width(), size.height());
+    if !crate::writer::encodable_coordinate(w) || !crate::writer::encodable_coordinate(h) {
+        return Err(invalid("invalid SVG viewport"));
+    }
+    Ok((w, h))
+}
+
+pub(crate) fn placement(size: usvg::Size, area: PageBox) -> Result<[f32; 6]> {
     crate::PageSettings::new(area).validate()?;
     let sx = (area.x2 - area.x1) / size.width();
     let sy = (area.y2 - area.y1) / size.height();
-    if !(sx.is_finite() && sy.is_finite() && sx > 0. && sy > 0.) {
+    if !(crate::writer::encodable_coordinate(sx)
+        && crate::writer::encodable_coordinate(sy)
+        && sx > 0.
+        && sy > 0.)
+    {
         return Err(invalid("invalid SVG scale"));
     }
     Ok([sx, 0., 0., -sy, area.x1, area.y2])
@@ -163,13 +182,15 @@ impl<W: Write> Page<'_, W> {
     }
 
     /// Draw a resolved SVG into a PDF rectangle. Text is selectable by default.
-    /// Errors during rendering invalidate the document.
+    /// An invalid viewport or placement is rejected before drawing, so the
+    /// caller may retry. Errors during rendering invalidate the document.
     pub fn draw_svg(&mut self, tree: &usvg::Tree, area: PageBox, options: &Options) -> Result<()> {
+        let (w, h) = viewport(tree.size())?;
         let matrix = placement(tree.size(), area)?;
         self.content()
             .save_state()
             .transform(matrix)
-            .rect(0., 0., tree.size().width(), tree.size().height())
+            .rect(0., 0., w, h)
             .clip_nonzero()
             .end_path();
         let result = self.render_svg(tree, options);
@@ -189,9 +210,8 @@ impl<W: Write> Page<'_, W> {
                     if !g.filters().is_empty() {
                         return Err(invalid("unsupported SVG filter"));
                     }
-                    self.content()
-                        .save_state()
-                        .transform(paint::matrix(g.transform()));
+                    let matrix = checked_matrix(g.transform())?;
+                    self.content().save_state().transform(matrix);
                     self.begin_group(bounds(g.layer_bounding_box()))?;
                     tasks.push(Task::Finish(g, clip));
                     tasks.push(Task::Children(g.children().iter(), clip));
@@ -212,14 +232,14 @@ impl<W: Write> Page<'_, W> {
                         usvg::Node::Group(g) if !clip && inline_shapes(g) => {
                             let r = g.layer_bounding_box();
                             crate::PageSettings::new(bounds(r)).validate()?;
-                            self.content()
-                                .save_state()
-                                .transform(paint::matrix(g.transform()));
+                            let matrix = checked_matrix(g.transform())?;
+                            self.content().save_state().transform(matrix);
                             // Preserve the form's bounding clip at stroke edges.
                             if g.children()
                                 .iter()
                                 .any(|n| matches!(n, usvg::Node::Path(p) if p.stroke().is_some()))
                             {
+                                paint::validate_rects(&[r.to_rect()])?;
                                 self.content()
                                     .rect(r.x(), r.y(), r.width(), r.height())
                                     .clip_nonzero()
@@ -236,7 +256,7 @@ impl<W: Write> Page<'_, W> {
                         }
                         usvg::Node::Path(p) if p.is_visible() => {
                             if clip {
-                                path::clip(self, p);
+                                path::clip(self, p)?;
                             } else {
                                 tasks.push(Task::Path(p));
                                 for ink in p
@@ -253,8 +273,7 @@ impl<W: Write> Page<'_, W> {
                         }
                         usvg::Node::Image(im) if im.is_visible() && !clip => {
                             use usvg::ImageKind::*;
-                            let h = im.size().height();
-                            let w = im.size().width();
+                            let (w, h) = viewport(im.size())?;
                             match im.kind() {
                                 SVG(t) => {
                                     self.content()
@@ -322,8 +341,9 @@ impl<W: Write> Page<'_, W> {
                 Task::Apply(mut layer) => {
                     if let Some(c) = layer.clip {
                         layer.clip = c.clip_path();
+                        let matrix = checked_matrix(c.transform())?;
                         self.begin_group(bounds(layer.source.layer_bounding_box()))?;
-                        self.content().transform(paint::matrix(c.transform()));
+                        self.content().transform(matrix);
                         tasks.push(Task::EndMask(layer, MaskType::Alpha));
                         tasks.push(Task::Enter(c.root(), true));
                     } else if let Some(m) = layer.mask {

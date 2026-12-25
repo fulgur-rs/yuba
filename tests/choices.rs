@@ -74,6 +74,10 @@ fn multiple_choices_use_exports_and_sorted_indices_with_shared_appearance() -> T
 fn invalid_selections_do_not_claim_names_or_emit_partial_fields() -> Test {
     let mut doc = Document::new(Vec::new())?;
     let before = doc.stats();
+    assert!(
+        doc.choice_field(None, "planet", "Planet", FONT, 2_147_483_648., list())
+            .is_err()
+    );
     for options in [
         ChoiceOptions {
             value: ChoiceValue::Index(4),

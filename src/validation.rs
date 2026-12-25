@@ -639,7 +639,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
         extra: impl FnOnce(&mut Catalog<'_>),
         mut observe: impl FnMut(&Diagnostic, Location),
     ) -> io::Result<(W, Vec<Diagnostic>)> {
-        metadata.validate_schemas(self.custom_xmp_limit)?;
+        metadata.validate_xmp(self.custom_xmp_limit)?;
         // PDF/A-4 keeps dates in XMP and omits Info without PieceInfo.
         let info = if self.version() == (2, 0) {
             None

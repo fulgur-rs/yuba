@@ -315,6 +315,10 @@ fn editable_text_uses_shared_default_resources_and_clipped_appearance()
             .is_err()
     );
     assert!(
+        doc.text_field(None, "title", "Title", "ok", face, 2_147_483_648.)
+            .is_err()
+    );
+    assert!(
         doc.text_field(None, "title", "Title", "ok", face, f32::NAN)
             .is_err()
     );
@@ -821,5 +825,21 @@ fn text_options_validate_before_registration_and_preserve_reset()
     assert_eq!(field.try_get_key(b"/DV")?.try_get_string_value()?, b"Tea");
     assert_eq!(field.try_get_key(b"/Kids")?.try_get_array_n_items()?, 2);
     assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn operand_boundary_in_widget_rect() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let field = doc.checkbox(None, "check", "Check", true)?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        page.checkbox(&field, PageBox::new(-2_147_483_648., 0., 1., 1.), None)
+            .is_err()
+    );
+    page.checkbox(&field, area(), None)?;
+    page.finish()?;
+    assert_eq!(doc.stats().widgets, 1);
+    doc.finish()?;
     Ok(())
 }

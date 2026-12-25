@@ -89,7 +89,7 @@ fn paths_transform_clip_and_stroke() {
     surface
         .push_transform(Transform::from_translate(1., 2.))
         .unwrap();
-    surface.push_clip_path(&path, FillRule::EvenOdd);
+    surface.push_clip_path(&path, FillRule::EvenOdd).unwrap();
     surface.set_fill(Some(Fill {
         color: Color::Rgb(255, 0, 0),
         rule: FillRule::EvenOdd,
@@ -101,7 +101,7 @@ fn paths_transform_clip_and_stroke() {
             ..Default::default()
         }))
         .unwrap();
-    surface.draw_path(&path);
+    surface.draw_path(&path).unwrap();
     surface.pop().unwrap();
     surface.pop().unwrap();
     assert_eq!(surface.ctm(), base);
@@ -137,7 +137,7 @@ fn clip_in_current_coordinates() {
     let mut content = pdf_writer::Content::new();
     let path = PathBuilder::from_rect(Rect::from_xywh(1., 2., 30., 40.).unwrap());
     content.save_state();
-    clip_path(&mut content, &path, FillRule::NonZero);
+    clip_path(&mut content, &path, FillRule::NonZero).unwrap();
     content.restore_state();
     assert_eq!(content.state_nesting_depth(), 0);
     let bytes = content.finish().into_vec();
@@ -255,7 +255,7 @@ mod common;
 fn rectangle_subpaths_share_one_paint_operation() -> std::io::Result<()> {
     use yuba::{geom::Rect, paint::*};
     let mut c = pdf_writer::Content::new();
-    fill_rects(&mut c, &[], Color::Gray(0).into());
+    fill_rects(&mut c, &[], Color::Gray(0).into())?;
     let bounds = Rect::from_xywh(1., 2., 30., 40.).unwrap();
     let hole = bounds.inset(5., 5.).unwrap();
     fill_rects(
@@ -265,7 +265,7 @@ fn rectangle_subpaths_share_one_paint_operation() -> std::io::Result<()> {
             color: Color::Gray(0),
             rule: FillRule::EvenOdd,
         },
-    );
+    )?;
     let bytes = c.finish();
     assert_eq!(
         String::from_utf8_lossy(&bytes).trim(),
@@ -292,7 +292,7 @@ fn scoped_rectangle_ring_and_stroke() -> Result<(), Box<dyn std::error::Error>> 
         width: 4.,
         ..Default::default()
     }))?;
-    surface.draw_rects(&[outer, inner]);
+    surface.draw_rects(&[outer, inner])?;
     surface.finish()?;
     page.finish()?;
     common::check_pixels(
@@ -518,5 +518,139 @@ fn page_units_are_validated_before_opening_and_preserve_coordinates() -> std::io
             1 + usize::from(version >= (1, 6))
         );
     }
+    Ok(())
+}
+
+#[test]
+fn operand_boundary_in_page_boxes_and_transforms() -> std::io::Result<()> {
+    use yuba::{Document, PageBox, PageSettings, geom::Transform, paint::Stroke};
+    let mut doc = Document::new(Vec::new())?;
+    let edge = 2_147_483_648_f32;
+    let settings = PageSettings::from_wh(100., 100.).unwrap();
+    assert!(doc.start_page_with(settings.with_user_unit(edge)).is_err());
+    for bad in [
+        PageBox::new(-edge, 0., 0., 1.),
+        PageBox::new(0., 0., edge, 1.),
+    ] {
+        assert!(doc.start_page_with(PageSettings::new(bad)).is_err());
+        assert!(
+            doc.start_page_with(settings.with_trim_box(Some(bad)))
+                .is_err()
+        );
+    }
+    let mut page = doc.start_page(100., 100.)?;
+    for x in [-edge, edge] {
+        let t = Transform::from_translate(x, 0.);
+        assert!(
+            page.with_transform::<()>(t, |_| panic!("invalid transform applied"))
+                .is_err()
+        );
+        let mut surface = page.surface();
+        assert!(surface.push_transform(t).is_err());
+        assert!(
+            surface
+                .set_stroke(Some(Stroke {
+                    width: edge,
+                    ..Default::default()
+                }))
+                .is_err()
+        );
+        surface.finish()?;
+    }
+    // No general magnitude cap. Both neighbors still serialize.
+    for x in [edge.next_down(), edge.next_up()] {
+        page.with_transform(Transform::from_translate(x, 0.), |_| Ok(()))?;
+    }
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn path_operands_are_checked_before_any_stroke() {
+    use yuba::{
+        geom::PathBuilder,
+        paint::{Stroke, stroke_path},
+    };
+    let edge = 2_147_483_648_f32;
+    for sign in [-1., 1.] {
+        for quad in [false, true] {
+            let mut builder = PathBuilder::new();
+            builder.move_to(0., 0.);
+            builder.line_to(sign * edge.next_up(), 1.);
+            if quad {
+                // Neither input is on the boundary. The first cubic control
+                // point is exactly (next_up + 2 * next_down) / 3.
+                builder.quad_to(sign * edge.next_down(), 2., 10., 3.);
+            } else {
+                builder.cubic_to(1., 2., sign * edge, 3., 4., 5.);
+            }
+            let path = builder.finish().unwrap();
+            let mut c = pdf_writer::Content::new();
+            assert!(stroke_path(&mut c, &path, &Stroke::default()).is_err());
+            assert!(c.finish().is_empty());
+        }
+    }
+}
+
+#[test]
+fn rejected_path_preserves_clip_and_compound_rectangles() -> std::io::Result<()> {
+    use yuba::{
+        geom::{PathBuilder, Rect},
+        paint::*,
+    };
+    let edge = 2_147_483_648_f32;
+    let mut b = PathBuilder::new();
+    b.move_to(0., 0.);
+    b.line_to(1., -edge);
+    b.close();
+    let bad = b.finish().unwrap();
+    let good = Rect::from_xywh(0., 0., 5., 5.).unwrap();
+    let rects = [good, Rect::from_xywh(-edge / 2., 0., edge, 10.).unwrap()];
+    let fill = Fill::from(Color::Gray(0));
+    let mut c = pdf_writer::Content::new();
+    assert!(fill_path(&mut c, &bad, fill).is_err());
+    assert!(fill_rects(&mut c, &rects, fill).is_err());
+    assert!(clip_path(&mut c, &bad, FillRule::NonZero).is_err());
+    assert!(c.finish().is_empty());
+    let mut doc = yuba::Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert!(
+        page.with_clip_path::<()>(&bad, FillRule::NonZero, |_| panic!("invalid clip applied"))
+            .is_err()
+    );
+    let mut surface = page.surface();
+    assert!(surface.push_clip_path(&bad, FillRule::NonZero).is_err());
+    assert!(surface.draw_path(&bad).is_err());
+    assert!(surface.draw_rects(&rects).is_err());
+    assert!(surface.pop().is_err());
+    surface.draw_rects(&[good])?;
+    surface.finish()?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(" re\n").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn extreme_paths_keep_encodable_controls_and_pdf14_limits() -> std::io::Result<()> {
+    use yuba::{
+        geom::PathBuilder,
+        paint::{Stroke, stroke_path},
+    };
+    let mut b = PathBuilder::new();
+    let edge = 2_147_483_648_f32;
+    b.move_to(0., 0.);
+    b.quad_to(edge, 0., 0., 4.);
+    b.line_to(edge.next_up(), 5.);
+    let path = b.finish().unwrap();
+    let mut doc = yuba::Document::with_header(Vec::new(), (1, 4), false)?;
+    let mut page = doc.start_page(100., 100.)?;
+    stroke_path(page.content(), &path, &Stroke::default())?;
+    let err = page.finish().unwrap_err();
+    assert_eq!(
+        err.get_ref().unwrap().downcast_ref::<yuba::LimitError>(),
+        Some(&yuba::LimitError::Real)
+    );
     Ok(())
 }

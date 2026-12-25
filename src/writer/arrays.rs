@@ -49,10 +49,9 @@ impl<W: Write> Writer<W> {
         assert!(block > 0);
         self.drain()?;
         self.failed = true;
-        if !self.is_reserved(id) {
+        if !self.offsets.define(id, self.pos) {
             return Err(invalid("invalid or duplicate array object"));
         }
-        self.offsets[id.get() as usize] = self.pos;
         let mut values = values.peekable();
         let mut total = 0usize;
         let mut out = StreamOutput {

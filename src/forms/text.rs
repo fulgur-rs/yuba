@@ -95,6 +95,10 @@ struct Spec {
     run: Option<crate::text::ShapedRun>,
 }
 
+pub(super) fn row_height(size: f32) -> f32 {
+    size * 1.25
+}
+
 pub(super) fn appearance(f: &mut Field<'_>, key: &str, size: f32) {
     let mut da = Content::new();
     da.set_font(Name(key.as_bytes()), size).set_fill_gray(0.);
@@ -254,6 +258,7 @@ impl<W: Write> Document<W> {
         if label.trim().is_empty()
             || !crate::writer::encodable_coordinate(size)
             || size <= 0.
+            || (multiline && !crate::writer::encodable_coordinate(row_height(size)))
             || options
                 .max_len
                 .is_some_and(|n| n == 0 || n > i32::MAX as u32)
@@ -344,8 +349,9 @@ impl<W: Write> Page<'_, W> {
             let (size, font, value) = (spec.size, spec.font, spec.value.as_ref());
             if spec.multiline {
                 let resource = font.resource(form.doc)?;
+                let height = row_height(size);
                 for (index, line) in value.split('\r').enumerate() {
-                    let top = h - index as f32 * (size * 1.25);
+                    let top = h - index as f32 * height;
                     if top <= 0. {
                         break;
                     }

@@ -884,6 +884,14 @@ fn multiline_values_and_visible_rows() -> Result<(), Box<dyn std::error::Error>>
         ..Default::default()
     };
     let before = doc.stats().bytes_written;
+    for size in [f32::MAX, 2_147_483_648. / 1.25] {
+        assert!(
+            doc.multiline_text_field(None, "notes", "Notes", font, size, options)
+                .is_err()
+        );
+        assert_eq!(doc.stats().form_fields, 0);
+        assert_eq!(doc.stats().bytes_written, before);
+    }
     for bad in [
         TextFieldOptions {
             max_len: Some(12),

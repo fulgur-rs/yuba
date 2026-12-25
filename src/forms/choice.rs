@@ -260,7 +260,7 @@ impl<W: Write> Document<W> {
         if label.trim().is_empty()
             || size <= 0.
             || !crate::writer::encodable_coordinate(size)
-            || !crate::writer::encodable_coordinate(size * 1.25)
+            || !crate::writer::encodable_coordinate(text::row_height(size))
             || items.is_empty()
             || i32::try_from(items.len()).is_err()
         {
@@ -445,7 +445,7 @@ impl<W: Write> Page<'_, W> {
                         .draw_line(form, size, (h - size * 0.7) * 0.5, label)?
                 }
                 Display::List(items, top, indices) => {
-                    let height = size * 1.25;
+                    let height = text::row_height(size);
                     for (i, item) in items.iter().enumerate() {
                         let upper = h - height * i as f32;
                         if upper <= 0. {

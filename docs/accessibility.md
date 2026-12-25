@@ -54,6 +54,8 @@ For an abbreviation such as PDF, set `tag.expanded = Some("Portable Document For
 
 ### Table headers
 
+For PDF 1.7 and later, describe the organization of a table with `doc.set_table_summary(&table, "Rows are cities and columns are years.")?` or the same method on a page. Call it once while the Table tag is open, between marked sequences. Yuba writes the `/Summary` attribute immediately and keeps only its reference. Provide visible captions and header associations separately.
+
 In PDF 1.6 and later, set `Tag::table_headers` to `Some(Box::new(TableHeaders { id, headers }))`. Each header cell (`TH`) needs a unique, nonempty document-wide `id`. For header and data cells (`TD`), list same-table header IDs in reading order in `headers`. Forward references across pages are allowed. Unresolved IDs fail at finalization. After closing cells, Yuba retains table and header references per ID and writes the `IDTree` at finalization. In `doc.stats()`, `table_header_ids` counts distinct IDs, `table_header_id_bytes` counts key bytes and `pending_table_headers` counts unresolved IDs. Key bytes exclude index overhead and open tag attributes.
 
 ### Reading order and memory

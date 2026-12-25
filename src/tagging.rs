@@ -377,6 +377,7 @@ struct Element {
     table: Option<Ref>,
     tag: Tag,
     layout: Option<Ref>,
+    summary: Option<Ref>,
     children: Children,
     trailing_annotations: usize,
 }
@@ -471,6 +472,7 @@ impl Element {
                 || self.tag.col_span != 1
                 || self.tag.row_span != 1;
             if self.layout.is_some()
+                || self.summary.is_some()
                 || self.tag.numbering.is_some()
                 || self.tag.print_field.is_some()
                 || has_cell
@@ -478,6 +480,9 @@ impl Element {
                 let mut attrs = node.insert(Name(b"A")).array();
                 if let Some(layout) = self.layout {
                     attrs.item(layout);
+                }
+                if let Some(summary) = self.summary {
+                    attrs.item(summary);
                 }
                 if let Some(numbering) = self.tag.numbering {
                     attrs
@@ -773,6 +778,34 @@ impl<W: Write> Document<W> {
         self.create_tag(parent, tag, None)
     }
 
+    /// Describe the purpose or organization of an open Table element (PDF 1.7+).
+    /// Writes a Table attribute dictionary once and retains only its reference.
+    /// This is independent of captions and header associations.
+    pub fn set_table_summary(&mut self, table: &TagId, summary: &str) -> Result<()> {
+        let Some(id) = self.check_tag(table)? else {
+            return Ok(());
+        };
+        if self.version() < (1, 7) {
+            return Err(invalid("table summary requires PDF 1.7"));
+        }
+        let element = self.tags.as_mut().unwrap().open.get_mut(&id).unwrap();
+        if element.tag.role != Role::Table {
+            return Err(invalid("summary requires a table"));
+        }
+        if element.summary.is_some() {
+            return Err(invalid("table already has a summary"));
+        }
+        let attr = self.writer.reserve()?;
+        self.writer.object(attr, |c| {
+            c.indirect(attr)
+                .start::<Attributes>()
+                .table()
+                .summary(TextStr(summary));
+        })?;
+        element.summary = Some(attr);
+        Ok(())
+    }
+
     fn assign_layout(
         &mut self,
         tag: &TagId,
@@ -1024,6 +1057,7 @@ impl<W: Write> Document<W> {
                 table,
                 tag,
                 layout: None,
+                summary: None,
                 trailing_annotations: children.entry_count(),
                 children,
             },
@@ -1259,6 +1293,12 @@ impl<W: Write> Page<'_, W> {
         self.check_mark()?;
         self.doc.tag(Some(parent), tag)
     }
+    /// See [Document::set_table_summary].
+    pub fn set_table_summary(&mut self, table: &TagId, summary: &str) -> Result<()> {
+        self.check_mark()?;
+        self.doc.set_table_summary(table, summary)
+    }
+
     /// See [Document::set_tag_layout].
     pub fn set_tag_layout(
         &mut self,

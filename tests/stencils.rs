@@ -181,7 +181,9 @@ fn tagged_stencil_is_valid_without_transparency() -> Result<(), Box<dyn std::err
         page.flush_content()?;
         let mask = page.register_stencil(2, 2, &[128, 64])?;
         page.content().set_fill_rgb(0., 0., 1.);
-        page.draw_image(mask, PageBox::new(0., 0., 100., 100.))?;
+        page.draw_image(mask, PageBox::new(0., 0., 50., 100.))?;
+        let streamed = page.register_stencil_stream(2, 2, &mut &[128, 64][..])?;
+        page.draw_image(streamed, PageBox::new(50., 0., 100., 100.))?;
         page.end_mark()?;
         page.finish()?;
         let (bytes, issues) = doc.finish_checked(
@@ -217,5 +219,39 @@ fn failed_stencil_stream_is_never_cached() -> std::io::Result<()> {
     assert_eq!(doc.stats().cached_images, 0);
     assert_eq!(doc.stats().images, 0);
     assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn stencil_stream_stops_at_row_boundary_and_matches_borrowed_bytes() -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read};
+
+    let mut input = &[128, 255, 127, 127, 99][..];
+    let mut doc = Document::new(Vec::new())?;
+    for (w, h) in [(0, 1), (1, 0), (1, u32::MAX)] {
+        assert!(doc.register_stencil_stream(w, h, &mut input).is_err());
+    }
+    assert_eq!(input.len(), 5);
+    let mut page = doc.start_page(90., 20.)?;
+    let id = page.register_stencil_stream(9, 2, &mut input)?;
+    assert_eq!(input, &[99]);
+    page.draw_image(id, PageBox::new(0., 0., 90., 20.))?;
+    page.finish()?;
+    assert_eq!(doc.stats().cached_images, 0);
+
+    let mut reference = Document::new(Vec::new())?;
+    let mut page = reference.start_page(90., 20.)?;
+    let id = page.register_stencil(9, 2, &[128, 128, 127, 0])?;
+    page.draw_image(id, PageBox::new(0., 0., 90., 20.))?;
+    page.finish()?;
+    assert_eq!(doc.finish()?, reference.finish()?);
+
+    let mut doc = Document::new(Vec::new())?;
+    let mut short = std::io::repeat(255).take(8192);
+    let error = doc
+        .register_stencil_stream(65537, 1, &mut short)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(doc.stats().images, 0);
     Ok(())
 }

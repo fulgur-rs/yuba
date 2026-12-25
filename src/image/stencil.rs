@@ -26,24 +26,48 @@ pub(super) fn write<W: Write>(
 // Invert whole bytes to PDF's zero-paints convention. Clear unused low
 // bits so row padding neither leaks into the file nor changes its identity.
 #[derive(Clone, Copy)]
-struct Packed<'a> {
-    input: &'a [u8],
+pub(super) struct Packed<R> {
+    input: R,
+    remaining: u64,
     row: usize,
     keep: u8,
 }
 
-impl Read for Packed<'_> {
+impl<R> Packed<R> {
+    pub(super) fn new(input: R, width: u32, height: u32) -> Self {
+        let row = width.div_ceil(8);
+        Self {
+            input,
+            remaining: u64::from(row) * u64::from(height),
+            row: row as usize,
+            keep: 0xff << (row * 8 - width),
+        }
+    }
+}
+
+impl<R: Read> Read for Packed<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let remaining = self.input.len();
-        let n = self.input.read(buf)?;
+        let remaining = self.remaining;
+        let limit = remaining.min(buf.len() as u64) as usize;
+        if limit == 0 {
+            return Ok(0);
+        }
+        let n = self.input.read(&mut buf[..limit])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated packed mask",
+            ));
+        }
+        self.remaining -= n as u64;
         let out = &mut buf[..n];
         for b in &mut *out {
             *b = !*b;
         }
-        if self.keep != 255 && n != 0 {
+        if self.keep != 255 {
             // The final input byte ends a row even if this read begins
             // halfway through one and stops before the next row boundary.
-            let last = (remaining - 1) % self.row;
+            let last = ((remaining - 1) % self.row as u64) as usize;
             for i in (last..n).step_by(self.row) {
                 out[i] &= self.keep;
             }
@@ -53,6 +77,24 @@ impl Read for Packed<'_> {
 }
 
 impl<W: Write> Document<W> {
+    /// Read a one-bit stencil in [Self::register_stencil] format without
+    /// buffering or hashing it. Reuse the returned handle for each placement.
+    /// Reads exactly `width.div_ceil(8) * height` bytes. Discard partial output
+    /// on any read or write error.
+    pub fn register_stencil_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        input: &mut dyn Read,
+    ) -> Result<ImageId> {
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(invalid("invalid stencil dimensions"));
+        }
+        let packed = Packed::new(input, width, height);
+        let id = write(&mut self.writer, width, height, packed)?;
+        Ok(self.images.record(None, id))
+    }
+
     /// Register a one-bit stencil painted in the current nonstroking color.
     ///
     /// Pack pixels left to right, most significant bit first. A set bit
@@ -84,11 +126,7 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("invalid stencil dimensions or byte count"));
         }
-        let packed = Packed {
-            input: data,
-            row,
-            keep: 0xff << (row * 8 - width as usize),
-        };
+        let packed = Packed::new(data, width, height);
         let key = if let Some(mut hash) = self.images.hasher() {
             hash.update(b"STENCIL")
                 .update(&width.to_le_bytes())
@@ -112,6 +150,16 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
+    /// Stream a packed mask during drawing. See [Document::register_stencil_stream].
+    pub fn register_stencil_stream(
+        &mut self,
+        width: u32,
+        height: u32,
+        input: &mut dyn Read,
+    ) -> Result<ImageId> {
+        self.doc.register_stencil_stream(width, height, input)
+    }
+
     /// Register a packed mask during drawing. See [Document::register_stencil].
     pub fn register_stencil(&mut self, width: u32, height: u32, data: &[u8]) -> Result<ImageId> {
         self.doc.register_stencil(width, height, data)

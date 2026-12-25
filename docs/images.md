@@ -18,7 +18,15 @@ To position an encoded image by pixel dimensions, use `let (id, width, height) =
 
 Use `Document::register_pixel_streams` or `Page::register_pixel_streams` when the producer can supply separate color and opacity streams. Pass a `PixelStreams` with the dimensions, sample depth, color format and mutable readers. Yuba consumes the optional opacity stream first, then the Gray, RGB or CMYK stream. Each reader stops after exactly the declared number of samples, leaving any following data for the caller. A short plane returns `UnexpectedEof`. Discard partial output after a read or write error.
 
-Readers need no seeking or full image buffer. Yuba compresses samples as they arrive and skips the deduplication index. Reuse the returned `ImageId` to draw the same image again. A supplied opacity reader always produces a soft mask, even if all samples are opaque. Omit it for opaque images. For binary transparency in PDF/A-1 use borrowed planes so Yuba can inspect coverage before writing the mask.
+Readers need no seeking or full image buffer. Yuba compresses samples as they arrive and skips the deduplication index. Reuse the returned `ImageId` to draw the same image again. For opaque images set `alpha: None`. For other images choose the representation before reading the first sample.
+
+| `PixelStreams::alpha` | Input per pixel | PDF representation |
+|---|---|---|
+| `Some(AlphaStream::Soft(&mut input))` | One sample at the color depth | Soft mask, including fully opaque input |
+| `Some(AlphaStream::Binary(&mut input))` | One byte, 0 or 255 | Explicit one-bit mask |
+| `Some(AlphaStream::Packed(&mut input))` | One bit, most significant bit first | Explicit one-bit mask |
+
+Both explicit masks work in PDF/A-1. A zero leaves the background untouched. A set bit or 255 paints the color sample. Binary input rejects intermediate values, even if the color depth is 16 bits. For packed input start each row at a byte boundary. Yuba ignores unused low bits and reads exactly `ceil(width / 8) × height` bytes. To paint a packed stencil in different fill colors, use `doc.register_stencil_stream(width, height, &mut input)?` or the same method on a page.
 
 ## Encoded images
 
@@ -58,7 +66,7 @@ With deduplication enabled, Yuba remembers the most recent PNG, GIF, WebP or dec
 
 ## Transparency in PDF/A-1
 
-For PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque images omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
+For borrowed pixel buffers in PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque buffers omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
 
 PDF/A-1 diagnostics also cover fill or stroke opacity below 1, non-normal blend modes, transparency groups and graphics state soft masks. Yuba retains only the first emitted object number per category. External validator diagnostics are returned separately.
 

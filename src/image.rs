@@ -1,5 +1,5 @@
 mod streams;
-pub use streams::PixelStreams;
+pub use streams::{AlphaStream, PixelStreams};
 mod png_source;
 mod stencil;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};

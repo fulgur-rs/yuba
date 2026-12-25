@@ -245,11 +245,19 @@ struct JpegHeader<'a> {
 }
 
 fn jpeg_header(data: &[u8]) -> Result<JpegHeader<'_>> {
+    scan_jpeg(data, |_, _| {})
+}
+
+fn scan_jpeg<'a>(
+    data: &'a [u8],
+    mut icc: impl FnMut(std::ops::Range<usize>, &'a [u8]),
+) -> Result<JpegHeader<'a>> {
     let mut height_offset = None;
     let bad = || invalid("invalid JPEG marker");
     let mut remaining = data.strip_prefix(&[0xff, 0xd8]).ok_or_else(bad)?;
     let mut meta = JpegMetadata::default();
     loop {
+        let start = data.len() - remaining.len();
         remaining = remaining.strip_prefix(&[0xff]).ok_or_else(bad)?;
         while let Some(rest) = remaining.strip_prefix(&[0xff]) {
             remaining = rest;
@@ -285,6 +293,7 @@ fn jpeg_header(data: &[u8]) -> Result<JpegHeader<'_>> {
                 return Err(invalid("empty JPEG ICC segment"));
             }
             meta.icc_bytes += body.len() - 14;
+            icc(start..data.len() - tail.len() + length, &body[12..]);
         } else if marker == 0xe1 {
             meta.orientation = if meta.has_app1 {
                 None
@@ -296,6 +305,57 @@ fn jpeg_header(data: &[u8]) -> Result<JpegHeader<'_>> {
             meta.has_other_app2 = true;
         }
         remaining = &tail[length..];
+    }
+}
+
+// zune copies each ICC fragment even when only decoding headers. Give it
+// a bounded copy through SOS without those markers. PDF output and image
+// identity always use the original input.
+struct JpegIcc<'a> {
+    header: Vec<u8>,
+    parts: Vec<&'a [u8]>,
+}
+
+impl<'a> JpegIcc<'a> {
+    fn read(data: &'a [u8], header: &JpegHeader<'_>) -> Option<Self> {
+        let size = header.metadata.icc_bytes;
+        if size == 0 {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes(*header.sos.first_chunk()?));
+        let end = (data.len() - header.sos.len()).checked_add(length)?;
+        if length < 2 || end > data.len() || end - size > crate::writer::BATCH_BYTES {
+            return None;
+        }
+        let mut compact = Vec::with_capacity(end - size);
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        scan_jpeg(data, |range, part| {
+            compact.extend_from_slice(&data[offset..range.start]);
+            offset = range.end;
+            // One-byte segment count. Keep one extra to detect overflow.
+            if parts.len() <= usize::from(u8::MAX) {
+                parts.push(part);
+            }
+        })
+        .ok()?;
+        compact.extend_from_slice(&data[offset..end]);
+        Some(Self {
+            header: compact,
+            parts,
+        })
+    }
+
+    fn order(parts: &mut [&'a [u8]]) -> Result<()> {
+        parts.sort_unstable_by_key(|part| part[0]);
+        let count = parts.len();
+        for (index, part) in parts.iter_mut().enumerate() {
+            if usize::from(part[0]) != index + 1 || usize::from(part[1]) != count {
+                return Err(invalid("incomplete or inconsistent JPEG ICC profile"));
+            }
+            *part = &part[2..];
+        }
+        Ok(())
     }
 }
 
@@ -1124,7 +1184,7 @@ impl<W: Write> Document<W> {
     fn direct_jpeg(
         &mut self,
         data: &[u8],
-        metadata: JpegMetadata,
+        header: JpegHeader<'_>,
         delayed: Option<&DelayedHeight<'_>>,
         limits: &crate::ImageLimits,
         mut options: ImageOptions,
@@ -1134,6 +1194,7 @@ impl<W: Write> Document<W> {
             JpegDecoder,
             zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
         };
+        let metadata = header.metadata;
         if !data.ends_with(&[0xff, 0xd9]) {
             return Err(invalid("missing JPEG end marker"));
         }
@@ -1143,7 +1204,12 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("JPEG ICC profile exceeds image allocation budget"));
         }
-        let mut jpeg = JpegDecoder::new(ZCursor::new(data));
+        let mut icc = JpegIcc::read(data, &header);
+        let (input, parts) = match &mut icc {
+            Some(icc) => (icc.header.as_slice(), Some(&mut icc.parts)),
+            None => (data, None),
+        };
+        let mut jpeg = JpegDecoder::new(ZCursor::new(input));
         jpeg.decode_headers()
             .map_err(|_| invalid("invalid JPEG header"))?;
         let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
@@ -1188,11 +1254,16 @@ impl<W: Write> Document<W> {
                 return Err(invalid("stream too long"));
             }
             if options.profile.is_none() && metadata.icc_bytes != 0 {
-                let icc = jpeg
-                    .icc_profile()
-                    .filter(|bytes| bytes.len() == metadata.icc_bytes)
-                    .ok_or_else(|| invalid("incomplete or inconsistent JPEG ICC profile"))?;
-                options.profile = Some(self.register_profile(&icc, Some(channels))?);
+                options.profile = Some(if let Some(parts) = parts {
+                    JpegIcc::order(parts)?;
+                    self.register_profile_parts(parts, channels)?
+                } else {
+                    let bytes = jpeg
+                        .icc_profile()
+                        .filter(|bytes| bytes.len() == metadata.icc_bytes)
+                        .ok_or_else(|| invalid("incomplete or inconsistent JPEG ICC profile"))?;
+                    self.register_profile(&bytes, Some(channels))?
+                });
             }
             drop(jpeg);
             let mut hash = self.images.hasher();
@@ -1289,7 +1360,7 @@ impl<W: Write> Document<W> {
             }
             self.direct_jpeg(
                 data,
-                header.metadata,
+                header,
                 delayed.as_ref(),
                 &limits,
                 options,

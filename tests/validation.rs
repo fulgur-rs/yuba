@@ -92,6 +92,41 @@ fn claims_are_gated_by_validation() {
         }
     }
 }
+
+#[cfg(all(feature = "verapdf", unix))]
+#[test]
+fn contradictory_verifier_never_publishes_a_claim_or_trailer() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let program = dir.path().join("verifier");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '<validationReport jobEndStatus="normal" profileName="PDF/UA-1 validation profile" isCompliant="true"><details failedRules="0" failedChecks="1"/></validationReport>'
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    for mode in [Mode::Strict, Mode::Report] {
+        let mut out = Vec::new();
+        let mut doc = Document::new_checked(&mut out, Targets::UA1, VeraPdf::new(&program)?)?;
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+        doc.start_page(100., 100.)?.finish()?;
+        let meta = Metadata {
+            title: Some("Report"),
+            language: Some("en"),
+            ..Default::default()
+        };
+        let error = doc.finish_checked(&meta, mode, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("inconclusive veraPDF result"));
+        assert!(out.starts_with(b"%PDF-"));
+        assert!(!out.ends_with(b"%%EOF\n"));
+        assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+    }
+    Ok(())
+}
+
 #[test]
 fn incompatible_targets_fail_before_header() {
     let mut out = vec![];

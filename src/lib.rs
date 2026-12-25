@@ -177,7 +177,7 @@ pub struct DocumentStats {
     pub images: usize,
     /// Image identities currently available for content deduplication.
     pub cached_images: usize,
-    /// Encoded image registrations that skipped decoding via the last-image cache.
+    /// Encoded registrations that reused a validated image, including direct JPEGs.
     pub image_decode_cache_hits: u64,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,

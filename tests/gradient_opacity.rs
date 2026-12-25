@@ -71,7 +71,13 @@ fn uniform_opacity_skips_mask() -> std::io::Result<()> {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn vector_alpha_tracks_geometry() -> Result<(), Box<dyn std::error::Error>> {
+    check_vector_alpha(false)?;
+    check_vector_alpha(true)
+}
+
+fn check_vector_alpha(anti_alias: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
+    doc.set_gradient_anti_alias(anti_alias);
     let mut page = doc.start_page(120., 160.)?;
     page.content()
         .set_fill_rgb(0., 0., 1.)
@@ -96,8 +102,15 @@ fn vector_alpha_tracks_geometry() -> Result<(), Box<dyn std::error::Error>> {
         p.with_transparency(Transparency::opacity(0.5), |p| p.draw_group(&group))
     })?;
     page.finish()?;
+    let bytes = doc.finish()?;
+    // Four gradients, each with a separate luminosity mask.
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(
+        pdf.matches("/AntiAlias true").count(),
+        if anti_alias { 8 } else { 0 }
+    );
     common::check_pixels(
-        doc.finish()?,
+        bytes,
         120,
         160,
         &[

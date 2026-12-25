@@ -43,6 +43,8 @@ When one generated form references another, Yuba keeps only unresolved dependenc
 
 ## Gradients
 
+Call `let previous = doc.set_gradient_anti_alias(true);` before registering a gradient to request antialiasing from the PDF viewer. Restore the setting with `doc.set_gradient_anti_alias(previous);`. The same setter on a page affects the whole document, including subsequent pages. Existing gradient handles keep their setting. The default omits the PDF hint. Viewers may ignore it.
+
 Call `doc.compress_content(true)` before registering gradients to compress new sweep meshes and calculator functions with Flate. This trades generation time for smaller files. Changing the setting leaves previously registered resources and cache entries intact.
 
 Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. Dense linear and radial ramps stream as a single calculator function, keeping the number of PDF objects independent of the interval count and avoiding oversized PDF 1.4 arrays. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.

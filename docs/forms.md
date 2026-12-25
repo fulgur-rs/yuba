@@ -1,6 +1,6 @@
 # Interactive and printed forms
 
-[All guides](../README.md#guides) · [Checkboxes](#checkboxes) · [Fields for printing](#fields-for-printing) · [Radio buttons](#radio-buttons) · [List boxes and combo boxes](#list-boxes-and-combo-boxes) · [Single-line text fields](#single-line-text-fields)
+[All guides](../README.md#guides) · [Checkboxes](#checkboxes) · [Fields for printing](#fields-for-printing) · [Radio buttons](#radio-buttons) · [List boxes and combo boxes](#list-boxes-and-combo-boxes) · [Single-line text fields](#single-line-text-fields) · [Multiline text fields](#multiline-text-fields)
 
 ## Checkboxes
 
@@ -161,3 +161,33 @@ let field = doc.text_field_with_options(
 Reset clears this field. Omitting `default_value` restores the initial value. Embedded fonts require identical initial and reset values because their subsets cover the initial appearance. The maximum length counts Unicode scalar values in both strings. An invalid value leaves the field name available for another attempt.
 
 Yuba writes initial values, reset values and labels at definition time. Drop `TextField` and its clones after the final placement to release display values. The document retains names, child references, the latest display size and appearance references. In `doc.stats()`, `form_fields` counts fields, `widgets` counts placements and `standard_fonts` counts standard fonts used.
+
+## Multiline text fields
+
+Use `Document::multiline_text_field` for an address, notes or other text with explicit line breaks. Place the returned handle with `Page::text_field`.
+
+```rust
+fn address(out: impl std::io::Write) -> std::io::Result<()> {
+    use yuba::{Document, FieldFont, PageBox, StandardFont, TextFieldOptions};
+    let mut doc = Document::new(out)?;
+    let address = doc.multiline_text_field(
+        None, "address", "Delivery address",
+        FieldFont::Standard(StandardFont::Helvetica), 12.,
+        TextFieldOptions {
+            value: "42 Garden Road\nUnit 5",
+            default_value: Some(""),
+            max_len: Some(120),
+            ..Default::default()
+        },
+    )?;
+    let mut page = doc.start_page(300., 400.)?;
+    page.text_field(&address, PageBox::new(20., 300., 270., 380.), None)?;
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+```
+
+CR, LF and CRLF each count as one character toward `max_len`. Yuba stores them as CR in both the initial and reset values. Blank lines keep their space. The initial appearance starts at the top of the widget and uses a line spacing of 1.25 times the font size. Supply line breaks where needed. Long lines are clipped and viewers may reflow the text during editing.
+
+For Japanese, enable `text` and pass `FieldFont::Embedded(font_id)`. The same read-only and reset rules apply as for single-line fields. Yuba checks every line at registration and only adds glyphs for visible rows to the subset. Clipped rows remain in the field value, so clipping cannot hide sensitive data.

@@ -1647,6 +1647,7 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
         Vec::new(),
         b"% comment without an end of line".to_vec(),
         b"0 0 0 rg 10 20".to_vec(),
+        b"%padding\n".repeat(10000),
         // Only the final chunk requires ASCII encoding.
         [b"40 40 re f %\n".repeat(6000), b"%\x80\xff\n".to_vec()].concat(),
         Vec::new(),
@@ -1656,7 +1657,7 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
     let mut objects = Vec::new();
     for (i, data) in parts.iter().enumerate() {
         let mut stream = Stream::new(dictionary! {}, data.clone());
-        if i == 3 || i == 5 {
+        if i == 4 || i == 6 {
             stream.compress()?;
         }
         objects.push(Object::Reference(input.add_object(stream)));
@@ -1876,12 +1877,32 @@ fn split_form_stops_reading_payloads_at_the_decode_budget() -> Test {
 #[cfg(feature = "flpdf")]
 #[test]
 fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
-    use std::io::{self, Read, Seek, SeekFrom};
+    use std::{
+        cell::Cell,
+        io::{self, Read, Seek, SeekFrom},
+        rc::Rc,
+    };
+
+    struct Pipe(Rc<Cell<bool>>);
+    impl io::Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(
+                !self.0.get(),
+                "wrote {} bytes after source failure",
+                buf.len()
+            );
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
     struct Changing {
         input: Cursor<Vec<u8>>,
         offset: u64,
         seen: bool,
         fail: bool,
+        failed: Rc<Cell<bool>>,
     }
     impl Read for Changing {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1890,6 +1911,7 @@ fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
             if (pos..self.input.position()).contains(&self.offset) {
                 if self.seen {
                     if self.fail {
+                        self.failed.set(true);
                         return Err(io::Error::other("segment read failed"));
                     }
                     buf[(self.offset - pos) as usize] = b'Q';
@@ -1914,17 +1936,27 @@ fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
     let mut bytes = Vec::new();
     input.save_to(&mut bytes)?;
     for (fail, message) in [(false, "content changed"), (true, "segment read failed")] {
-        let mut doc = Document::new(Vec::new())?;
-        let reader = Changing {
-            input: Cursor::new(bytes.clone()),
-            offset: 128 * 1024,
-            seen: false,
-            fail,
-        };
-        let mut src = doc.open_pdf_source(reader, Limits::default())?;
-        let err = doc.import_page(&mut src, 0).err().unwrap();
-        assert!(err.to_string().contains(message), "{err}");
-        assert!(doc.finish().is_err());
+        for (ascii, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            let failed = Rc::new(Cell::new(false));
+            let pipe = Pipe(failed.clone());
+            let mut doc = if ascii {
+                Document::new_ascii(pipe, (1, 7))?
+            } else {
+                Document::new(pipe)?
+            };
+            doc.compress_content(compress);
+            let reader = Changing {
+                input: Cursor::new(bytes.clone()),
+                offset: 128 * 1024,
+                seen: false,
+                fail,
+                failed,
+            };
+            let mut src = doc.open_pdf_source(reader, Limits::default())?;
+            let err = doc.import_page(&mut src, 0).err().unwrap();
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(doc.finish().is_err());
+        }
     }
     Ok(())
 }

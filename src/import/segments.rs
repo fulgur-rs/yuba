@@ -1,7 +1,7 @@
 //! Validate split page content before committing any imported objects.
 //! Replay large forms through the output filters one segment at a time.
 use super::*;
-use std::{borrow::Cow, io::Read};
+use std::borrow::Cow;
 
 impl Data<'_> {
     pub(super) fn form_data<'s>(
@@ -25,38 +25,28 @@ impl Data<'_> {
             input,
             #[cfg(feature = "flpdf")]
             fingerprints: HashMap::new(),
-            streams: self.streams.iter(),
+            streams: &self.streams,
             limit,
             remaining: limit,
             scratch: Vec::new(),
-            cached: None,
-            pending: None,
-            raw: Some(&[]),
-            pos: 0,
-            newline: false,
             ascii: true,
         };
         // Validate even the final filter before allocating a destination object.
-        // Small forms still use the object batch and decode only once.
         let mut small = Vec::new();
-        while reader.advance()? {
-            if limit - reader.remaining < crate::writer::BATCH_BYTES {
-                if reader.newline {
-                    small.push(b'\n');
-                }
-                small.extend_from_slice(reader.segment());
+        let mut ascii = true;
+        reader.visit(|bytes, total| {
+            if total < crate::writer::BATCH_BYTES {
+                small.extend_from_slice(bytes);
             }
-            if check_ascii && reader.ascii {
-                reader.ascii = reader.segment().is_ascii();
+            if check_ascii && ascii {
+                ascii = bytes.is_ascii();
             }
-        }
+            Ok(())
+        })?;
         if limit - reader.remaining < crate::writer::BATCH_BYTES {
             return Ok(FormData::Bytes(Cow::Owned(small)));
         }
-        reader.streams = self.streams.iter();
-        reader.remaining = limit;
-        reader.raw = Some(&[]);
-        reader.newline = false;
+        reader.ascii = ascii;
         Ok(FormData::Segmented(reader))
     }
 }
@@ -94,7 +84,16 @@ impl FormData<'_> {
                 writer.stream_at(
                     id,
                     |d| dict(d, ascii),
-                    |out| crate::stream_data::copy(&mut reader, out, ascii, compress),
+                    |out| {
+                        crate::stream_data::encode(out, ascii, compress, |sink| {
+                            reader.visit(|bytes, _| {
+                                for block in bytes.chunks(crate::writer::BATCH_BYTES) {
+                                    sink.write_all(block)?;
+                                }
+                                Ok(())
+                            })
+                        })
+                    },
                 )
             }
         }
@@ -107,122 +106,105 @@ pub(super) struct Segments<'a> {
     input: &'a Loaded<'a>,
     #[cfg(feature = "flpdf")]
     fingerprints: HashMap<ObjectId, blake3::Hash>,
-    streams: std::slice::Iter<'a, (ObjectId, &'a Stream)>,
+    streams: &'a [(ObjectId, &'a Stream)],
     limit: usize,
     remaining: usize,
     scratch: Vec<u8>,
-    cached: Option<(&'a Stream, usize)>,
-    pending: Option<(Cow<'a, [u8]>, Box<decode::Decoder>)>,
-    raw: Option<&'a [u8]>,
-    pos: usize,
-    newline: bool,
     ascii: bool,
 }
 
 impl Segments<'_> {
-    fn segment(&self) -> &[u8] {
-        self.raw.unwrap_or(&self.scratch)
+    #[cfg(feature = "flpdf")]
+    fn verify(
+        fingerprints: &mut HashMap<ObjectId, blake3::Hash>,
+        id: ObjectId,
+        hash: blake3::Hash,
+    ) -> Result<()> {
+        if *fingerprints.entry(id).or_insert(hash) != hash {
+            return Err(invalid("PDF page content changed during import"));
+        }
+        Ok(())
     }
 
-    fn payload<'a>(&mut self, _id: ObjectId, stream: &'a Stream) -> Result<Cow<'a, Stream>> {
-        #[cfg(feature = "flpdf")]
-        if let Some(reader) = self.input.reader {
-            let payload =
-                reader
-                    .borrow_mut()
-                    .segment(_id, self.input.stream_limits, self.remaining)?;
-            // A seekable file can change between validation and replay.
-            let hash = blake3::hash(&payload.content);
-            if *self.fingerprints.entry(_id).or_insert(hash) != hash {
-                return Err(invalid("PDF page content changed during import"));
-            }
-            return Ok(Cow::Owned(payload));
-        }
-        Ok(Cow::Borrowed(stream))
-    }
-
-    fn advance(&mut self) -> Result<bool> {
-        if let Some((input, decoder)) = &mut self.pending {
-            // Continue the same segment without inserting a separator.
-            self.pos = 0;
-            self.newline = false;
-            self.scratch.clear();
-            if decoder.fill(input, &mut self.scratch)? {
-                self.pending = None;
-            }
-            self.remaining -= self.scratch.len();
-            return Ok(true);
-        }
-        let Some(&(id, stream)) = self.streams.next() else {
-            return Ok(false);
-        };
-        self.pos = 0;
-        self.newline = self.remaining != self.limit;
+    // Run the same byte accounting for validation and output, including
+    // separators between streams but never between decoder blocks.
+    fn visit(&mut self, mut emit: impl FnMut(&[u8], usize) -> Result<()>) -> Result<()> {
         let exceeded = || invalid("page contents exceed decode budget");
-        self.remaining = self
-            .remaining
-            .checked_sub(usize::from(self.newline))
-            .ok_or_else(exceeded)?;
-        self.raw = None;
-        if let Some((cached, peak)) = self.cached
-            && std::ptr::eq(cached, stream)
-        {
-            if peak > self.remaining {
-                return Err(exceeded());
+        let mut cached: Option<(&Stream, usize)> = None;
+        self.remaining = self.limit;
+        for &(_id, stream) in self.streams {
+            if self.remaining != self.limit {
+                self.remaining = self.remaining.checked_sub(1).ok_or_else(exceeded)?;
+                emit(b"\n", self.limit - self.remaining)?;
             }
-        } else {
-            let source = self.payload(id, stream)?;
-            if source.dict.has(b"Filter") {
-                self.scratch.clear();
-                let decoded =
-                    decode::append(&self.input.page, &source, &mut self.scratch, self.remaining)?;
-                if let Some(decoder) = decoded.more {
-                    self.cached = None;
-                    let bytes = match source {
-                        Cow::Borrowed(raw) => Cow::Borrowed(raw.content.as_slice()),
-                        Cow::Owned(raw) => Cow::Owned(raw.content),
-                    };
-                    self.pending = Some((bytes, decoder));
-                } else {
-                    self.cached = Some((stream, decoded.peak));
+            let remaining = self.remaining;
+            let mut push = |bytes: &[u8]| {
+                self.remaining = self
+                    .remaining
+                    .checked_sub(bytes.len())
+                    .ok_or_else(exceeded)?;
+                emit(bytes, self.limit - self.remaining)
+            };
+            if let Some((previous, peak)) = cached
+                && std::ptr::eq(previous, stream)
+            {
+                if peak > remaining {
+                    return Err(exceeded());
                 }
+                push(&self.scratch)?;
+                continue;
+            }
+            cached = None;
+            #[cfg(feature = "flpdf")]
+            let owned;
+            #[cfg(feature = "flpdf")]
+            let source = if let Some(reader) = self.input.reader {
+                owned = reader
+                    .borrow_mut()
+                    .segment(_id, self.input.stream_limits, remaining)?;
+                if let Some(raw) = reader::Raw::new(Some(reader), _id, &owned) {
+                    let mut hash = blake3::Hasher::new();
+                    raw.visit(&mut |bytes| {
+                        hash.update(bytes);
+                        push(bytes)
+                    })?;
+                    Self::verify(&mut self.fingerprints, _id, hash.finalize())?;
+                    continue;
+                }
+                Self::verify(&mut self.fingerprints, _id, blake3::hash(&owned.content))?;
+                if !owned.dict.has(b"Filter") {
+                    self.scratch = owned.content;
+                    cached = Some((stream, self.scratch.len()));
+                    push(&self.scratch)?;
+                    continue;
+                }
+                &owned
             } else {
-                match source {
-                    Cow::Borrowed(raw) => self.raw = Some(&raw.content),
-                    Cow::Owned(raw) => {
-                        self.scratch = raw.content;
-                        self.cached = Some((stream, self.scratch.len()));
+                stream
+            };
+            #[cfg(not(feature = "flpdf"))]
+            let source = stream;
+            if !source.dict.has(b"Filter") {
+                push(&source.content)?;
+                continue;
+            }
+            self.scratch.clear();
+            let decoded = decode::append(&self.input.page, source, &mut self.scratch, remaining)?;
+            push(&self.scratch)?;
+            if let Some(mut decoder) = decoded.more {
+                loop {
+                    self.scratch.clear();
+                    let done = decoder.fill(&source.content, &mut self.scratch)?;
+                    push(&self.scratch)?;
+                    if done {
+                        break;
                     }
                 }
+            } else {
+                cached = Some((stream, decoded.peak));
             }
         }
-        self.remaining = self
-            .remaining
-            .checked_sub(self.segment().len())
-            .ok_or_else(exceeded)?;
-        Ok(true)
-    }
-}
-
-impl Read for Segments<'_> {
-    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
-        let mut n = 0;
-        while n < out.len() {
-            if self.pos == self.segment().len() && !self.advance()? {
-                break;
-            }
-            if self.newline {
-                out[n] = b'\n';
-                n += 1;
-                self.newline = false;
-            }
-            let bytes = &self.segment()[self.pos..];
-            let len = bytes.len().min(out.len() - n);
-            out[n..n + len].copy_from_slice(&bytes[..len]);
-            self.pos += len;
-            n += len;
-        }
-        Ok(n)
+        Ok(())
     }
 }
 
@@ -244,16 +226,12 @@ fn large_form_keeps_at_most_one_decoded_segment() -> Result<()> {
     let FormData::Segmented(mut reader) = data.form_data(&loaded, Limits::default(), false)? else {
         panic!("the complete decoded page was retained");
     };
-    let mut block = [0; 137];
     let mut len = 0;
-    loop {
-        let n = reader.read(&mut block)?;
-        if n == 0 {
-            break;
-        }
-        len += n;
-        assert!(reader.scratch.len() <= 4096 * 5);
-    }
+    reader.visit(|block, _| {
+        len += block.len();
+        assert!(block.len() <= 4096 * 5);
+        Ok(())
+    })?;
     assert_eq!(len, 64 * 4096 * 5 + 63);
     Ok(())
 }
@@ -308,7 +286,7 @@ fn large_filtered_segment_uses_bounded_scratch() -> Result<()> {
             reader.scratch.capacity()
         );
         let mut output = Vec::new();
-        reader.read_to_end(&mut output)?;
+        reader.visit(|bytes, _| output.write_all(bytes))?;
         assert!(output == expected);
         assert!(reader.scratch.capacity() <= crate::writer::BATCH_BYTES);
         assert_eq!(reader.remaining, 0);
@@ -395,10 +373,49 @@ fn predictor_rows_resume_without_retaining_decoded_segments() -> Result<()> {
                 reader.scratch.capacity()
             );
             let mut actual = Vec::new();
-            reader.read_to_end(&mut actual)?;
+            reader.visit(|bytes, _| actual.write_all(bytes))?;
             assert!(actual == [plain.as_slice(), &plain].join(&b'\n'));
             assert!(reader.scratch.capacity() <= bound);
         }
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "flpdf"))]
+#[test]
+fn large_file_segments_do_not_fill_decode_scratch() -> Result<()> {
+    use lopdf::dictionary;
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let pages = pdf.new_object_id();
+    let bytes = b"%abc\n".repeat(40000);
+    let raw = pdf.add_object(Stream::new(dictionary! {}, bytes.clone()));
+    let page = pdf.add_object(dictionary! {
+        "Type"=>"Page", "Parent"=>pages, "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+        "Contents"=>vec![Object::Reference(raw),Object::Reference(raw)]
+    });
+    pdf.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {
+            "Type"=>"Pages", "Kids"=>vec![Object::Reference(page)], "Count"=>1
+        }),
+    );
+    let root = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", root);
+    let mut file = Vec::new();
+    pdf.save_to(&mut file)?;
+    let doc = Document::new(Vec::new())?;
+    let mut source = doc.open_pdf_source(io::Cursor::new(file), Limits::default())?;
+    let loaded = source
+        .input
+        .load(page, Load::Form, StreamLimits::default())?;
+    let data = loaded.data(page)?;
+    let FormData::Segmented(mut reader) = data.form_data(&loaded, Limits::default(), true)? else {
+        panic!("buffered form")
+    };
+    assert_eq!(reader.scratch.capacity(), 0);
+    let mut output = Vec::new();
+    reader.visit(|bytes, _| output.write_all(bytes))?;
+    assert_eq!(reader.scratch.capacity(), 0);
+    assert!(output == [bytes.as_slice(), &bytes].join(&b'\n'));
     Ok(())
 }

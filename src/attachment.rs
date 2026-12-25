@@ -15,6 +15,8 @@ use std::{
 #[derive(Clone, Copy, Debug)]
 pub struct Attachment<'a> {
     pub name: &'a str,
+    /// Required for PDF/A-3 and PDF/A-4. Use `application/octet-stream`
+    /// when the media type is unknown.
     pub mime_type: Option<&'a str>,
     pub description: Option<&'a str>,
     pub modified: Option<Timestamp>,
@@ -75,6 +77,7 @@ pub(crate) struct Files {
     entries: BTreeMap<Vec<u8>, Ref>,
     associated: Vec<Ref>,
     first_unassociated: Option<crate::validation::Site>,
+    first_without_mime: Option<crate::validation::Site>,
 }
 impl<W: Write> Document<W> {
     /// Embed the bytes now and return the file specification. The catalog
@@ -180,6 +183,14 @@ impl<W: Write> Document<W> {
             }
         })?;
         self.files.entries.insert(key, id);
+        if file.mime_type.is_none() {
+            self.files
+                .first_without_mime
+                .get_or_insert(crate::validation::Site {
+                    id: data,
+                    source: self.source,
+                });
+        }
         if file.relationship.is_some() {
             self.files.associated.push(id);
         } else {
@@ -215,20 +226,18 @@ impl Index {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) enum Associations {
-    Empty,
-    Complete,
-    Missing(crate::validation::Site),
+pub(crate) struct Checks {
+    pub empty: bool,
+    pub missing_relationship: Option<crate::validation::Site>,
+    pub missing_mime: Option<crate::validation::Site>,
 }
 
 impl Files {
-    pub(crate) fn associations(&self) -> Associations {
-        if self.entries.is_empty() {
-            Associations::Empty
-        } else if let Some(site) = self.first_unassociated {
-            Associations::Missing(site)
-        } else {
-            Associations::Complete
+    pub(crate) fn checks(&self) -> Checks {
+        Checks {
+            empty: self.entries.is_empty(),
+            missing_relationship: self.first_unassociated,
+            missing_mime: self.first_without_mime,
         }
     }
 

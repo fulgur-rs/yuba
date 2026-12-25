@@ -109,7 +109,7 @@ Yuba's diagnostics follow the verifier's diagnostics.
 - PDF/UA-1 checks for lists, tables and tables of contents use standard roles, looking through `Div`, `Part` and `NonStruct` to the logical parent. Captions come first in lists and tables of contents. Tables allow one caption at the start or end. At most one `THead` and one `TFoot` are allowed. Either requires `TBody`. Checks cover overlapping cells, inconsistent row widths including spans and row spans beyond the last row.
 - PDF/UA-1 checks `Scope` and `Headers` per table. If any header lacks `Scope`, each data cell except the upper-left corner needs `Headers` pointing to headers in the same table. Even when every header has `Scope`, verify row and column assignments and header completeness manually.
 - Create rows in logical order and call `close_tag` on completed rows and sections to retain only active row spans and aggregates during validation. Open earlier rows or sections keep later row and cell information in memory until logical order is known.
-- PDF/A-1 forbids attachments and PDF/A-4f requires them. For PDF/A-3 and PDF/A-4, Yuba checks each attachment's relationship. The verifier must assess the attached content.
+- PDF/A-1 forbids attachments and PDF/A-4f requires them. For PDF/A-3 and PDF/A-4, set both `Attachment::relationship` and `Attachment::mime_type`. Use `application/octet-stream` for an unknown media type. Yuba reports the first missing relationship on the file specification (`yuba.relationship`) and the first missing MIME type on the embedded stream (`yuba.attachment-mime`) independently. The verifier must assess the attached content.
 
 Reading order and the quality of alternative text require human review.
 

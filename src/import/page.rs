@@ -118,8 +118,8 @@ impl<'a> Data<'a> {
             180 => [-u, 0., 0., -u, u * x2, u * y2],
             _ => [0., u, -u, 0., u * y2, -u * x1],
         };
-        if !m.iter().all(|v| v.is_finite()) {
-            return Err(invalid("overflow in PDF page dimensions"));
+        if !m.into_iter().all(encodable_coordinate) {
+            return Err(invalid("unencodable PDF page matrix"));
         }
         Ok((m, s))
     }

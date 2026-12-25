@@ -1562,3 +1562,135 @@ fn composite_validation_prioritizes_invalid_siblings() -> Test {
     }
     Ok(())
 }
+
+fn nested_inside(mode: u8, inner: u8) -> Vec<u8> {
+    let mut p = composite(mode);
+    p.truncate(19);
+    p[16] = 0; // Red source outline.
+    let mut backdrop = composite(inner);
+    backdrop[3] = 14; // Blue fills the entire plane inside the nested composite.
+    p.extend(backdrop);
+    p
+}
+
+#[test]
+fn nested_inside_checks_the_full_graph_and_exact_budget() -> Test {
+    use std::io::ErrorKind::{InvalidData, Unsupported};
+    for mode in [5, 6] {
+        for inner in [1, 3, 4, 7, 10, 23] {
+            let mut p = nested_inside(mode, inner);
+            let font = layered(&p);
+            yuba::check_colr_v1(&font, 0, 0, [1], Some(11))?;
+            assert_eq!(
+                yuba::check_colr_v1(&font, 0, 0, [1], Some(10))
+                    .unwrap_err()
+                    .kind(),
+                InvalidData
+            );
+            p[19 + 7] = 0;
+            invalid_composite(&p)?;
+        }
+        let mut p = nested_inside(mode, 3);
+        p[3] = 14; // Neither side bounds the other.
+        assert_eq!(
+            yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)
+                .unwrap_err()
+                .kind(),
+            Unsupported
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn nested_inside_clips_composited_fills_to_the_opposite_outline() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let source = doc.register_font(layered(&nested_inside(5, 3)), 0, &[])?;
+    let dest = doc.register_font(layered(&nested_inside(6, 3)), 0, &[])?;
+    let mut page = doc.start_page(120., 100.)?;
+    page.draw_glyphs(source, 100., &[GLYPH])?;
+    page.draw_glyphs(dest, 100., &[Glyph { x: 60., ..GLYPH }])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        100,
+        &[
+            (10, 50, [255, 0, 0]),
+            (40, 50, [255; 3]),
+            (70, 50, [0, 0, 255]),
+            (100, 50, [255; 3]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn nested_inside_follows_layer_lists_and_referenced_glyph_clips() -> Test {
+    // Glyph 1 paints a red outline inside glyph 2. Glyph 2 contains a
+    // single blue layer. A clip box makes even that solid finite.
+    for clipped in [false, true] {
+        let mut colr = words(&[
+            1, 0, 0, 0, 0, 0, 0, 0, 34, 0, 78, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 16, 2, 0, 38,
+        ]);
+        let mut mask = nested_inside(5, 3);
+        mask.truncate(19);
+        if clipped {
+            mask[3] = 14; // Solid source relies on the nested clip.
+        }
+        colr.extend(mask);
+        colr.extend([11, 0, 2]);
+        colr.extend([1, 1, 0, 0, 0, 0]);
+        colr.extend(words(&[0, 1, 0, 8]));
+        colr.extend([2, 0, 1, 0x40, 0]);
+        if clipped {
+            colr[22..26].copy_from_slice(&91u32.to_be_bytes());
+            colr.extend([1, 0, 0, 0, 1, 0, 2, 0, 2, 0, 0, 12, 1]);
+            colr.extend(words(&[0, 0, 150, 1000]));
+        }
+        let mut cpal = words(&[0, 2, 1, 2, 0, 14, 0]);
+        cpal.extend([0, 0, 255, 255, 255, 0, 0, 255]);
+        let font = fixture(vec![(b"COLR", colr), (b"CPAL", cpal)]);
+        yuba::check_colr_v1(&font, 0, 0, [1], None)?;
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(font, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(id, 100., &[GLYPH])?;
+        page.finish()?;
+        doc.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_inside_rejects_cycles_and_recognizes_bounded_backdrops() -> Test {
+    for inner in [0, 2, 5, 6, 8, 9] {
+        let mut p = nested_inside(6, inner);
+        p[3] = 14;
+        yuba::check_colr_v1(&layered(&p), 0, 0, [1], None)?;
+    }
+    for cycle in [
+        &[11, 0, 1][..],
+        &[1, 1, 0, 0, 0, 1],
+        &[14, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let mut p = composite(5);
+        p.truncate(19);
+        p.extend(cycle);
+        invalid_composite(&p)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_inside_ignores_invisible_extent_but_validates_its_palette() -> Test {
+    // A transparent blue fill over a translated red outline has finite
+    // extent, so it can bound the outer red solid.
+    let mut p = nested_inside(5, 3);
+    p[3] = 14;
+    p[19 + 17] = 0;
+    yuba::check_colr_v1(&layered(&p), 0, 0, [1], Some(10))?;
+    p[19 + 16] = 99;
+    invalid_composite(&p)
+}

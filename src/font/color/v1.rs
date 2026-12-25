@@ -2,6 +2,7 @@
 //! large branch factor cannot multiply the size of the pending stack.
 mod brush;
 mod composite;
+mod extent;
 mod instance;
 use super::*;
 use composite::{Base, Composite};
@@ -444,6 +445,14 @@ fn mapped_bounds(rect: Rect, t: Transform) -> Result<Rect> {
     Ok(bounds)
 }
 
+fn layer_range(l: read_fonts::tables::colr::PaintColrLayers<'_>) -> Result<std::ops::Range<usize>> {
+    let first = l.first_layer_index() as usize;
+    let end = first
+        .checked_add(usize::from(l.num_layers()))
+        .ok_or_else(|| invalid("invalid layer range"))?;
+    Ok(first..end)
+}
+
 fn is_brush(p: &Paint<'_>) -> bool {
     matches!(
         p,
@@ -456,50 +465,6 @@ fn is_brush(p: &Paint<'_>) -> bool {
             | Paint::SweepGradient(_)
             | Paint::VarSweepGradient(_)
     )
-}
-
-// Inspect only the linear transform prefix. The real traversal still
-// checks every reference, matrix, variation and budget. Do not evaluate
-// variation deltas twice or follow an unbounded chain on malformed input.
-fn transformed_brush(mut paint: Paint<'_>, left: usize) -> Result<bool> {
-    for _ in 0..left {
-        macro_rules! child {
-            ($($kind:ident),+) => {
-                match paint {
-                    $(Paint::$kind(ref v) => v.paint().map_err(bad)?,)+
-                    _ => return Ok(is_brush(&paint)),
-                }
-            };
-        }
-        let next = child!(
-            Transform,
-            VarTransform,
-            Translate,
-            VarTranslate,
-            Scale,
-            VarScale,
-            ScaleAroundCenter,
-            VarScaleAroundCenter,
-            ScaleUniform,
-            VarScaleUniform,
-            ScaleUniformAroundCenter,
-            VarScaleUniformAroundCenter,
-            Rotate,
-            VarRotate,
-            RotateAroundCenter,
-            VarRotateAroundCenter,
-            Skew,
-            VarSkew,
-            SkewAroundCenter,
-            VarSkewAroundCenter
-        );
-        // Child offsets are unsigned and relative to their parent.
-        if next.offset_data().as_ref().as_ptr() == paint.offset_data().as_ref().as_ptr() {
-            return Err(invalid("cyclic COLR paint"));
-        }
-        paint = next;
-    }
-    Err(invalid("COLR glyph exceeds paint budget"))
 }
 
 fn charge_replays(start: usize, left: usize, extra_visits: usize) -> Result<usize> {
@@ -542,6 +507,7 @@ fn walk<'a>(
     let mut bounds = clip.unwrap_or(outlines);
     let mut stack = vec![Step::Visit(root, Transform::default())];
     let mut active = HashSet::new();
+    let mut extents = extent::Extents::default();
     let mut left = limits.layers.unwrap_or(65536);
     let mut composite_depth = 0usize;
     // Still traverse discarded operands to validate references and charge
@@ -710,11 +676,12 @@ fn walk<'a>(
                         if let Composite::Mask { swap, invert } = &mut mode {
                             // In is bounded by either operand. Out is bounded
                             // only by the artwork, never by the inverted mask.
-                            let reverse = clip.is_none()
+                            let reverse = discarded == 0
+                                && clip.is_none()
                                 && if *invert {
                                     !*swap
                                 } else {
-                                    transformed_brush(first.clone(), left)?
+                                    extents.unbounded(colr, palette, first.clone(), left)?
                                 };
                             if reverse {
                                 std::mem::swap(&mut first, &mut second);
@@ -734,11 +701,7 @@ fn walk<'a>(
                 }
             }
             Paint::ColrLayers(l) => {
-                let first = l.first_layer_index() as usize;
-                let end = first
-                    .checked_add(usize::from(l.num_layers()))
-                    .ok_or_else(|| invalid("invalid layer range"))?;
-                stack.push(Step::Layers(first..end, t));
+                stack.push(Step::Layers(layer_range(l)?, t));
             }
             Paint::ColrGlyph(g) => {
                 let key = g.glyph_id().to_u16();

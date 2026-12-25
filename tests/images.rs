@@ -2001,3 +2001,64 @@ fn operand_boundary_in_derived_image_matrix() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn direct_jpeg_cache_respects_policy_and_eviction() -> std::io::Result<()> {
+    let bytes = jpeg_with_profile(RGB_JPEG, yuba::SRGB);
+    let mut doc = Document::new(Vec::new())?;
+    let first = doc.register_sized_image(&bytes, Default::default(), Default::default())?;
+    assert_eq!(
+        doc.register_direct_jpeg(&bytes, Default::default(), Default::default())?,
+        Some(first)
+    );
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_alloc = Some(yuba::SRGB.len() as u64 - 1);
+    assert!(
+        doc.register_direct_jpeg(&bytes, limits, Default::default())
+            .is_err()
+    );
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_width = Some(first.1 - 1);
+    assert!(doc.register_image(&bytes, limits).is_err());
+    let mut damaged = bytes.clone();
+    damaged[18] = 0;
+    assert!(doc.register_image(&damaged, Default::default()).is_err());
+    let options = yuba::ImageOptions {
+        profile: Some(doc.register_icc_profile(yuba::SGRAY)?),
+        interpolate: false,
+    };
+    assert!(
+        doc.register_direct_jpeg(&bytes, Default::default(), options)
+            .is_err()
+    );
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    doc.set_image_cache_limit(Some(1));
+    doc.register_pixels(1, 1, PixelFormat::Gray, &[1])?;
+    let new = doc
+        .register_direct_jpeg(&bytes, Default::default(), Default::default())?
+        .unwrap();
+    assert_ne!(new.0, first.0);
+    assert_eq!(doc.register_image(&bytes, Default::default())?, new.0);
+    assert_eq!(doc.stats().image_decode_cache_hits, 2);
+    doc.set_image_cache_limit(Some(0));
+    assert_ne!(
+        doc.register_image(&bytes, Default::default())?,
+        doc.register_image(&bytes, Default::default())?
+    );
+    Ok(())
+}
+
+#[test]
+fn decoded_jpeg_hit_cannot_be_returned_as_direct() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let id = doc.register_image(INKS[0], Default::default())?;
+    assert!(
+        doc.register_direct_jpeg(INKS[0], Default::default(), Default::default())?
+            .is_none()
+    );
+    assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    Ok(())
+}

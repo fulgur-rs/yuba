@@ -35,6 +35,7 @@ pub struct ImageId {
 // nor its raster. A change of decoder limits must re-run all admission checks.
 struct EncodedImage {
     digest: blake3::Hash,
+    direct_jpeg: bool,
     len: usize,
     options: ImageOptions,
     limits: crate::ImageLimits,
@@ -1044,13 +1045,22 @@ impl<W: Write> Document<W> {
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
+        self.register_encoded(data, limits, options, true)
+    }
+
+    fn direct_jpeg(
+        &mut self,
+        data: &[u8],
+        limits: &crate::ImageLimits,
         mut options: ImageOptions,
+        digest: &mut Option<blake3::Hash>,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         use zune_jpeg::{
             JpegDecoder,
             zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
         };
-        options.interpolate &= !self.archival;
         if !data.ends_with(&[0xff, 0xd9]) {
             return Err(invalid("missing JPEG end marker"));
         }
@@ -1113,7 +1123,7 @@ impl<W: Write> Document<W> {
             let key = hash.as_mut().map(|hash| {
                 hash.update(b"JPEG")
                     .update(&[options.interpolate as u8])
-                    .update(data)
+                    .update(digest.get_or_insert_with(|| blake3::hash(data)).as_bytes())
                     .finalize()
             });
             let image = if let Some(id) = self.images.lookup(key) {
@@ -1148,21 +1158,27 @@ impl<W: Write> Document<W> {
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,
-        mut options: ImageOptions,
+        options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
+        self.register_encoded(data, limits, options, false)?
+            .ok_or_else(|| invalid("unsupported image format"))
+    }
+
+    fn register_encoded(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        mut options: ImageOptions,
+        direct_only: bool,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
         use ::image::{ImageFormat, ImageReader};
         options.interpolate &= !self.archival;
         let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        match reader.format() {
-            Some(ImageFormat::Jpeg) => {
-                // Direct JPEG already hashes the original payload for its index.
-                if let Some(image) = self.register_direct_jpeg(data, limits.clone(), options)? {
-                    return Ok(image);
-                }
-            }
-            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
+        let jpeg = match reader.format() {
+            Some(ImageFormat::Jpeg) => true,
+            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) if !direct_only => false,
             _ => return Err(invalid("unsupported image format")),
-        }
+        };
         let mut digest = None;
         if let Some(last) = &self.images.last_encoded
             && last.len == data.len()
@@ -1170,10 +1186,23 @@ impl<W: Write> Document<W> {
             && last.options == options
             && *digest.get_or_insert_with(|| blake3::hash(data)) == last.digest
         {
+            // A decoded JPEG must still decline direct embedding.
+            if direct_only && !last.direct_jpeg {
+                return Ok(None);
+            }
             self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
-            return Ok(last.result);
+            return Ok(Some(last.result));
         }
-        let result = if reader.format() == Some(ImageFormat::Png)
+        let direct = if jpeg {
+            self.direct_jpeg(data, &limits, options, &mut digest)?
+        } else {
+            None
+        };
+        let result = if let Some(image) = direct {
+            image
+        } else if direct_only {
+            return Ok(None);
+        } else if reader.format() == Some(ImageFormat::Png)
             && let Some(image) = self.direct_png(data, &limits, options)?
         {
             image
@@ -1183,13 +1212,14 @@ impl<W: Write> Document<W> {
         if self.images.index.enabled() {
             self.images.last_encoded = Some(EncodedImage {
                 digest: digest.unwrap_or_else(|| blake3::hash(data)),
+                direct_jpeg: direct.is_some(),
                 len: data.len(),
                 options,
                 limits,
                 result,
             });
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn decode_image(

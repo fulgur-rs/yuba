@@ -77,6 +77,8 @@ page.draw_group(&fade)?;
 
 For a specific ICC color space, pass its registered profile before the same arguments to `page.create_icc_gradient_group`. For a single printing ink, call `page.create_spot_gradient_group(&ink, shape, &stops, spread, bounds)` with `(position, tint, opacity)` stops. Tint and opacity are independent bytes. A zero tint paints the paper color and a zero opacity reveals the background.
 
+For custom clipping or pattern placement, `register_rgba_gradient` reads a borrowed slice of `RgbaStop` values. Each value holds a normalized offset and four straight RGBA bytes. The method returns a color shading and an optional coverage shading. Paint the coverage shading into a luminosity mask with the same transform as the color. Fully opaque inputs omit the mask. Pass `Some(bounds)` in local coordinates for Repeat and Reflect, or `None` for Pad or an explicit interval.
+
 A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
 
 ### Paint caches

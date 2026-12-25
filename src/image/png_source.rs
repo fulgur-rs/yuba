@@ -101,6 +101,13 @@ fn indexed_row<const C: usize>(
     unpack(row, palette, pixels, width, &mut visit)
 }
 
+// N is the number of high-bit-first palette indices per PNG byte.
+fn palette_index<const N: usize>(byte: u8, i: usize) -> usize {
+    let bits = 8 / N;
+    let mask = 255 >> (8 - bits);
+    ((byte >> ((N - 1 - i) * bits)) & mask) as usize
+}
+
 fn unpack_indices<const N: usize, const C: usize>(
     row: &[u8],
     palette: &[[u8; C]],
@@ -108,17 +115,14 @@ fn unpack_indices<const N: usize, const C: usize>(
     mut width: usize,
     visit: &mut dyn FnMut(&[[u8; C]]),
 ) -> Result<()> {
-    let bits = 8 / N;
-    let mask = 255 >> (8 - bits);
     // Reuse one block of RGB or RGBA pixels across scanlines.
     pixels.resize(width.min(8192).next_multiple_of(N), [0; C]);
     for chunk in row.chunks(pixels.len() / N) {
         let count = width.min(pixels.len());
         let (full, tail) = pixels[..count].as_chunks_mut::<N>();
         let lookup = |byte: u8, i: usize| {
-            let index = (byte >> ((N - 1 - i) * bits)) & mask;
             palette
-                .get(index as usize)
+                .get(palette_index::<N>(byte, i))
                 .copied()
                 .ok_or_else(|| invalid("invalid PNG palette index"))
         };
@@ -441,6 +445,9 @@ impl<W: Write> Document<W> {
                 None
             } else if binary {
                 Some(plane.write_stencil(&mut self.writer, rows(Plane::Stencil)?)?)
+            } else if indexed {
+                let packed = decoder_for(true).read_info().map_err(err)?;
+                plane.soft_mask(&mut self.writer, Rows::indexed_opacity(packed), true)?
             } else {
                 plane.soft_mask(&mut self.writer, rows(Plane::Alpha)?, true)?
             };

@@ -20,9 +20,11 @@ Yuba builds the XML packet in memory. Large packets are written in blocks, inclu
 
 Use `doc.set_version_id("revision 2")?` to label a revision in XMP independently of the PDF format version and generated identifiers. Set `doc.set_trapped(true)` if print trapping was applied, or pass `false` if it was skipped. Leave the status unset when unknown. PDF 1.x records trapping in Info and optionally in XMP. PDF 2.0 records it only in XMP.
 
+Use `doc.add_xmp_event(yuba::XmpEvent::new("saved", timestamp))?` to record an action in `xmpMM:History`. Optional fields identify the software, instance, parameters and changed parts. For checked PDF/A-1 through PDF/A-3, leave `changed` unset. Adding an event with this field returns `Unsupported` because veraPDF rejects it in the older ResourceEvent type. PDF/A-4 supports it. Events appear in insertion order. Supply only actions that occurred. Yuba infers no events from creation or modification dates. Event text stays in memory until finalization and falls outside the custom schema budget. The history is descriptive metadata and contains no earlier page data.
+
 Use `doc.set_info_field("CaseNumber", "42")?` for private Info strings. Reusing a key replaces its value. Standard keys are reserved and PDF/A-4 rejects private Info fields. Use a custom XMP schema for values that XMP readers need.
 
-These setters work after flushing pages. With any of them, `finish()` emits XMP automatically and `finish_with` rejects a caller-supplied Info reference. Disabling XMP in `finish_with_metadata` fails if the revision label or PDF 2.0 trapping status would be lost.
+These setters work after flushing pages. With any of them, `finish()` emits XMP automatically and `finish_with` rejects a caller-supplied Info reference. Disabling XMP in `finish_with_metadata` fails if the history, revision label or PDF 2.0 trapping status would be lost.
 
 Supply custom text properties through `Metadata::xmp_schemas`. Give each `XmpSchema` a unique prefix and namespace URI and each `XmpProperty` a name, description and value. Prefixes and names must be ASCII XML names. Descriptions and values support Japanese. Standard namespaces are reserved. PDF/A-1 through PDF/A-3 candidates include property descriptions and types in extension schemas.
 

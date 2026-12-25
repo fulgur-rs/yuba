@@ -24,6 +24,7 @@ fn metadata_uses_actual_page_count_and_escapes_xml() {
         assert_eq!(s.contains("/Author (A, B)"), version.0 < 2);
         assert!(s.contains("/Lang (ja)"));
         assert!(s.contains("D:20240229000000"));
+        assert!(!s.contains("<xmpMM:History>"));
         assert_eq!(s.contains("日本語 &amp; &lt;report&gt;"), xmp);
         assert_eq!(s.contains("<xmpTPg:NPages>2</xmpTPg:NPages>"), xmp);
         assert_eq!(s.contains("urn:uuid:abc"), xmp);
@@ -667,5 +668,57 @@ fn standard_xmp_text_accepts_xml_whitespace_and_supplementary_characters() -> st
         assert!(pdf.contains("/Title"));
         assert_eq!(pdf.contains("日本語\t\n\r𠮷 &amp; &lt;&gt;"), xmp);
     }
+    Ok(())
+}
+
+#[test]
+fn xmp_history_preserves_supplied_events_and_rejects_lost_data() -> std::io::Result<()> {
+    use yuba::XmpEvent;
+    let when = "2026-02-01T02:00:00-00:30".parse()?;
+    let mut doc = Document::new(Vec::new())?;
+    doc.start_page(100., 100.)?.finish()?;
+    doc.flush()?;
+    assert!(doc.add_xmp_event(XmpEvent::new(" ", when)).is_err());
+    let mut invalid = XmpEvent::new("saved", when);
+    invalid.software_agent = Some("bad\0name".into());
+    assert!(doc.add_xmp_event(invalid).is_err());
+    let mut saved = XmpEvent::new("saved", when);
+    saved.instance_id = Some("urn:source".into());
+    saved.software_agent = Some("組版 & 印刷".into());
+    doc.add_xmp_event(saved)?;
+    let mut converted = XmpEvent::new("converted", "2026-02-02".parse()?);
+    converted.parameters = Some("A < B".into());
+    converted.changed = Some("/metadata".into());
+    doc.add_xmp_event(converted)?;
+    doc.add_xmp_event(XmpEvent::new("check <tag>", when))?;
+    let bytes = doc.finish()?;
+    let xml = String::from_utf8_lossy(&bytes);
+    let history = xml
+        .split_once("<xmpMM:History>")
+        .unwrap()
+        .1
+        .split_once("</xmpMM:History>")
+        .unwrap()
+        .0;
+    assert!(history.contains("<rdf:Seq>"));
+    assert_eq!(history.matches("<stEvt:action>").count(), 3);
+    assert!(history.find(">saved<").unwrap() < history.find(">converted<").unwrap());
+    for field in [
+        "<stEvt:when>2026-02-01T02:00:00-00:30</stEvt:when>",
+        "<stEvt:instanceID>urn:source</stEvt:instanceID>",
+        "<stEvt:softwareAgent>組版 &amp; 印刷</stEvt:softwareAgent>",
+        "<stEvt:parameters>A &lt; B</stEvt:parameters>",
+        "<stEvt:changed>/metadata</stEvt:changed>",
+        "<stEvt:action>check &lt;tag&gt;</stEvt:action>",
+    ] {
+        assert!(history.contains(field), "{field}");
+    }
+    let mut doc = Document::new(Vec::new())?;
+    doc.add_xmp_event(XmpEvent::new("created", when))?;
+    doc.start_page(100., 100.)?.finish()?;
+    assert!(
+        doc.finish_with_metadata(&Metadata::default(), false, |_| {})
+            .is_err()
+    );
     Ok(())
 }

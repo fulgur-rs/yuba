@@ -41,7 +41,7 @@ pub use forms::{
     FieldGroup, RadioGroup, RadioOptions, TextField, TextFieldOptions,
 };
 mod metadata;
-pub use metadata::{Metadata, Timestamp, XmpProperty, XmpSchema};
+pub use metadata::{Metadata, Timestamp, XmpEvent, XmpProperty, XmpSchema};
 mod page;
 mod pattern;
 pub use pattern::Pattern;

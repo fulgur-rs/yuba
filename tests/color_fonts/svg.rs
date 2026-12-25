@@ -1,10 +1,94 @@
 use super::*;
 
 fn svg_font(svg: &[u8], last: u16) -> Arc<Vec<u8>> {
+    fixture(vec![(b"SVG ", svg_table(svg, last))])
+}
+
+fn svg_table(svg: &[u8], last: u16) -> Vec<u8> {
     let mut table = words(&[0, 0, 10, 0, 0, 1, 1, last, 0, 14]);
     table.extend((svg.len() as u32).to_be_bytes());
     table.extend(svg);
-    fixture(vec![(b"SVG ", table)])
+    table
+}
+
+const PAINTS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg">
+<style>.stripe { fill: var(--color1, rgb(255, 255, 0)); }</style>
+<g id="glyph1">
+<path fill="var(--color0, blue)" d="M0 0V-1000H300V0Z"/>
+<path class="stripe" d="M350 0V-1000H650V0Z"/>
+<path style="fill:var(--color2, currentColor)" d="M700 0V-1000H1000V0Z"/>
+</g></svg>"#;
+
+fn palette_font() -> Arc<Vec<u8>> {
+    let mut cpal = words(&[0, 2, 2, 4, 0, 16, 0, 2]);
+    cpal.extend([
+        0, 0, 255, 255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255,
+    ]);
+    fixture(vec![
+        (b"SVG ", svg_table(&gzip(PAINTS), 1)),
+        (b"CPAL", cpal),
+    ])
+}
+
+#[test]
+fn svg_palette_selection_without_colr() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let data = palette_font();
+    let first = doc.register_font(data.clone(), 0, &[])?;
+    let second = doc.register_font_with_palette(data.clone(), 0, &[], 1)?;
+    assert_ne!(first, second);
+    assert_eq!(
+        second,
+        doc.register_font_with_palette(data.clone(), 0, &[], 1)?
+    );
+    assert!(doc.register_font_with_palette(data, 0, &[], 2).is_err());
+    assert!(
+        doc.register_font_with_palette(svg_font(PAINTS, 1), 0, &[], 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn svg_palette_pixels_and_fallbacks() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let data = palette_font();
+    let mut page = doc.start_page(400., 100.)?;
+    let first = page.register_font(data.clone(), 0, &[])?;
+    let second = page.register_font_with_palette(data, 0, &[], 1)?;
+    let fallback = page.register_font(svg_font(PAINTS, 1), 0, &[])?;
+    for (i, id) in [first, second, fallback, first].into_iter().enumerate() {
+        page.set_glyph_foreground([0, 255, if i == 3 { 0 } else { 255 }]);
+        page.draw_glyphs(
+            id,
+            100.,
+            &[Glyph {
+                x: i as f32 * 100.,
+                ..GLYPH
+            }],
+        )?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        400,
+        100,
+        &[
+            (15, 50, [255, 0, 0]),
+            (50, 50, [127, 127, 255]),
+            (85, 50, [0, 255, 255]),
+            (115, 50, [0, 255, 0]),
+            (150, 50, [255, 0, 0]),
+            (185, 50, [0, 255, 255]),
+            (215, 50, [0, 0, 255]),
+            (250, 50, [255, 255, 0]),
+            (285, 50, [0, 255, 255]),
+            (315, 50, [255, 0, 0]),
+            (385, 50, [0, 255, 0]),
+        ],
+        2,
+    )
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -477,5 +561,23 @@ fn svg_operand_glyph_viewport_rejects_unencodable_scale() -> Test {
     assert_eq!(error.to_string(), "invalid SVG scale");
     drop(page);
     assert!(doc.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn svg_palette_callback_sees_original_xml_and_selected_rgba() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_svg_glyph_renderer(Some(|glyph, _| {
+        assert_eq!(glyph.xml.as_bytes(), PAINTS);
+        assert_eq!(glyph.palette_color(0), Some([255, 0, 0, 255]));
+        assert_eq!(glyph.palette_color(1), Some([0, 0, 255, 128]));
+        assert_eq!(glyph.palette_color(2), None);
+        Ok(None)
+    }));
+    let id = doc.register_font(palette_font(), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(id, 100., &[GLYPH])?;
+    page.finish()?;
+    doc.finish()?;
     Ok(())
 }

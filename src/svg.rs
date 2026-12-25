@@ -463,6 +463,16 @@ pub struct Glyph<'a> {
     pub units_per_em: u16,
     /// RGB foreground supplied by the caller.
     pub foreground: [u8; 3],
+    pub(crate) colors: &'a [read_fonts::tables::cpal::ColorRecord],
+}
+
+impl Glyph<'_> {
+    /// Selected CPAL entry as unpremultiplied RGBA, or `None` when the
+    /// font has no palette or the entry is outside its range.
+    pub fn palette_color(&self, index: u16) -> Option<[u8; 4]> {
+        let c = self.colors.get(usize::from(index))?;
+        Some([c.red(), c.green(), c.blue(), c.alpha()])
+    }
 }
 
 /// Draw a glyph in design units, with positive Y down and the baseline at

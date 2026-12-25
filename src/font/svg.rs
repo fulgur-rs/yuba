@@ -7,6 +7,7 @@ use crate::{
 use read_fonts::{FontRef, TableProvider};
 use std::{borrow::Cow, collections::HashMap, io::Read};
 use usvg::roxmltree as xml;
+mod palette;
 
 pub(super) struct Source<'a> {
     bytes: &'a [u8],
@@ -69,6 +70,7 @@ impl<W: Write> Page<'_, W> {
         source: Source<'_>,
         gid: u16,
         em: u16,
+        colors: &[read_fonts::tables::cpal::ColorRecord],
     ) -> Result<(Group, bool)> {
         let limits = self.doc.svg_glyph_limits;
         let bytes = decode(source.bytes, limits.max_bytes)?;
@@ -84,6 +86,7 @@ impl<W: Write> Page<'_, W> {
         if let Some(renderer) = self.doc.svg_glyph_renderer {
             let glyph = crate::svg::Glyph {
                 xml: text,
+                colors,
                 id: gid,
                 units_per_em: em,
                 foreground: self.drawing.glyph_foreground,
@@ -102,6 +105,9 @@ impl<W: Write> Page<'_, W> {
                 return Ok((self.end_group(Default::default())?, true));
             }
         }
+        // Substitution happens after checking the original document and
+        // after custom renderers have had a chance to consume it unchanged.
+        let selected = palette::resolve(selected, colors, limits)?;
         let em = f32::from(em);
         let opts = usvg::Options {
             default_size: usvg::Size::from_wh(em, em)
@@ -167,6 +173,18 @@ fn decode(data: &[u8], limit: usize) -> Result<Cow<'_, [u8]>> {
     Ok(bytes)
 }
 
+fn parse(text: &str, limits: GlyphLimits) -> Result<xml::Document<'_>> {
+    xml::Document::parse_with_options(
+        text,
+        xml::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: limits.max_nodes,
+            entity_resolver: None,
+        },
+    )
+    .map_err(|_| invalid("invalid SVG glyph XML or node budget exceeded"))
+}
+
 fn select(
     text: &str,
     gid: u16,
@@ -175,15 +193,7 @@ fn select(
     em: u16,
     rgb: [u8; 3],
 ) -> Result<String> {
-    let doc = xml::Document::parse_with_options(
-        text,
-        xml::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: limits.max_nodes,
-            entity_resolver: None,
-        },
-    )
-    .map_err(|_| invalid("invalid SVG glyph XML or node budget exceeded"))?;
+    let doc = parse(text, limits)?;
     let root = doc.root_element();
     if !root.has_tag_name("svg") {
         return Err(invalid("expected SVG glyph root"));

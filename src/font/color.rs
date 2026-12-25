@@ -38,10 +38,23 @@ impl Glyphs {
         if !colr && !sbix && !mixed && !svg && palette == 0 {
             return Ok(None);
         }
-        if (colr && face.color_palettes().is_none_or(|n| palette >= n.get()))
-            || (!colr && palette != 0)
-        {
+        if colr && face.color_palettes().is_none_or(|n| palette >= n.get()) {
             return Err(invalid("unavailable COLR palette"));
+        }
+        if !colr && palette != 0 {
+            if !svg {
+                return Err(invalid("unavailable color palette"));
+            }
+            // ttf-parser exposes CPAL only through COLR. SVG fonts can
+            // supply CPAL independently.
+            let bytes = face
+                .raw_face()
+                .table(Tag::from_bytes(b"CPAL"))
+                .ok_or_else(|| invalid("missing SVG palette"))?;
+            use read_fonts::FontRead;
+            let table = read_fonts::tables::cpal::Cpal::read(bytes.into())
+                .map_err(|_| invalid("invalid CPAL table"))?;
+            palette_colors(table, palette)?;
         }
         Ok(Some(Box::new(Self {
             palette,
@@ -137,7 +150,15 @@ impl<W: Write> Page<'_, W> {
             && let Some(svg) = face.raw_face().table(Tag::from_bytes(b"SVG "))
             && let Some(data) = super::svg::lookup(&raw, svg, gid)?
         {
-            Some(self.svg_glyph(data, gid, face.units_per_em())?)
+            let colors = if face.raw_face().table(Tag::from_bytes(b"CPAL")).is_some() {
+                palette_colors(
+                    raw.cpal().map_err(|_| invalid("invalid CPAL table"))?,
+                    palette,
+                )?
+            } else {
+                &[]
+            };
+            Some(self.svg_glyph(data, gid, face.units_per_em(), colors)?)
         } else {
             art
         };
@@ -384,26 +405,32 @@ struct Palette<'a> {
     foreground: [u8; 3],
     used_foreground: bool,
 }
+fn palette_colors(
+    cpal: read_fonts::tables::cpal::Cpal<'_>,
+    palette: u16,
+) -> Result<&[ColorRecord]> {
+    let first = cpal
+        .color_record_indices()
+        .get(usize::from(palette))
+        .ok_or_else(|| invalid("invalid palette"))?
+        .get();
+    let colors = cpal
+        .color_records_array()
+        .and_then(|v| v.ok())
+        .ok_or_else(|| invalid("missing color records"))?;
+    let start = usize::from(first);
+    let end = start + usize::from(cpal.num_palette_entries());
+    colors
+        .get(start..end)
+        .ok_or_else(|| invalid("invalid palette range"))
+}
 impl<'a> Palette<'a> {
     fn new(raw: &FontRef<'a>, palette: u16, foreground: [u8; 3]) -> Result<Self> {
         let cpal = raw.cpal().map_err(|_| invalid("invalid CPAL table"))?;
-        let first = cpal
-            .color_record_indices()
-            .get(usize::from(palette))
-            .ok_or_else(|| invalid("invalid palette"))?
-            .get();
-        let colors = cpal
-            .color_records_array()
-            .and_then(|v| v.ok())
-            .ok_or_else(|| invalid("missing color records"))?;
-        let start = usize::from(first);
-        let end = start + usize::from(cpal.num_palette_entries());
         Ok(Self {
             foreground,
             used_foreground: false,
-            colors: colors
-                .get(start..end)
-                .ok_or_else(|| invalid("invalid palette range"))?,
+            colors: palette_colors(cpal, palette)?,
         })
     }
     fn color(&self, index: u16) -> Result<Option<&'a ColorRecord>> {

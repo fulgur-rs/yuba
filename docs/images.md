@@ -42,9 +42,11 @@ For static, non-interlaced palette PNGs, Yuba validates the palette and pixel in
 
 The image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers.
 
-For a non-interlaced first GIF frame covering the entire canvas, Yuba streams images of at least 64 KiB in decoded RGBA form. It checks all palette indices before emitting image objects. With interpolation off, it compresses the indices into an Indexed RGB image and uses a color key if the transparent index occurs. With interpolation on, it expands colors and opacity in separate passes so viewers interpolate RGB samples. Embedded profiles apply to the palette or expanded RGB.
+Yuba streams the first GIF frame when it fits within the canvas, uses non-interlaced storage and the decoded RGBA canvas is at least 64 KiB. It checks all palette indices before emitting image objects. With interpolation off, it compresses the indices into an Indexed RGB image and uses a color key for full frames if the transparent index occurs. With interpolation on, it expands colors and opacity in separate passes so viewers interpolate RGB samples. Embedded profiles apply to the palette or expanded RGB.
 
-The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced or partial first frames, other PNGs and WebP images use decoded pixel buffers.
+For partial frames, Yuba generates transparent black padding as it writes each plane. An opacity mask covers both the padding and any transparent pixels in the frame. PDF/A-1 uses a one-bit stencil. When all 256 palette entries are present and none is black, Yuba streams RGB colors to preserve the padding color during downsampling.
+
+The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced frames, frames extending beyond the canvas, other PNGs and WebP images use decoded pixel buffers.
 
 ## Image reuse and memory
 

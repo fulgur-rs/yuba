@@ -113,11 +113,21 @@ impl<W: Write> Writer<W> {
     // Reset the dictionary for every PDF stream. Keep only the compressor
     // workspace, never a completed stream or its output allocation.
     pub(crate) fn compress_small(&mut self, input: &[u8]) -> Result<Vec<u8>> {
-        let encoder = self.encoder.get_or_insert_with(|| {
+        self.compress_small_with(|encoder| encoder.write_all(input))
+    }
+
+    pub(crate) fn compress_small_with(
+        &mut self,
+        write: impl FnOnce(&mut flate2::write::ZlibEncoder<Vec<u8>>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        // Only return a clean workspace to the cache, even on a partial write.
+        let mut encoder = self.encoder.take().unwrap_or_else(|| {
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast())
         });
-        encoder.write_all(input)?;
-        encoder.reset(Vec::new())
+        write(&mut encoder)?;
+        let compressed = encoder.reset(Vec::new())?;
+        self.encoder = Some(encoder);
+        Ok(compressed)
     }
 
     pub(crate) fn release_encoder(&mut self) {
@@ -697,6 +707,32 @@ fn compression_scratch_is_lazy_and_streams_are_independent() -> Result<()> {
         assert_eq!(w.encoder.as_ref().unwrap().get_ref().capacity(), 0);
     }
     w.release_encoder();
+    assert!(w.encoder.is_none());
+    Ok(())
+}
+
+#[test]
+fn small_image_planes_leave_only_compression_workspace() -> Result<()> {
+    let mut doc = crate::Document::new(Vec::new())?;
+    for i in 1..4 {
+        doc.register_pixels(1, 1, crate::PixelFormat::Rgba, &[i, 3, 4, 128])?;
+        assert_eq!(doc.writer.encoder.as_ref().unwrap().get_ref().capacity(), 0);
+    }
+    doc.compress_content(false);
+    assert!(doc.writer.encoder.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_compression_discards_partial_data() -> Result<()> {
+    let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+    let err = w
+        .compress_small_with(|out| {
+            out.write_all(b"partial")?;
+            Err(io::ErrorKind::UnexpectedEof.into())
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert!(w.encoder.is_none());
     Ok(())
 }

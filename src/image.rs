@@ -1,7 +1,6 @@
 mod png_source;
 mod stencil;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
-use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};
 
@@ -422,14 +421,9 @@ impl ImagePlane {
         let id = if large {
             self.write(writer, gray, None, PlaneData::Samples(&mut samples))?
         } else {
-            let mut compressed = ZlibEncoder::new(Vec::new(), Compression::fast());
-            std::io::copy(&mut samples, &mut compressed)?;
-            self.write(
-                writer,
-                gray,
-                None,
-                PlaneData::Deflated(&compressed.finish()?),
-            )?
+            let compressed =
+                writer.compress_small_with(|out| std::io::copy(&mut samples, out).map(|_| ()))?;
+            self.write(writer, gray, None, PlaneData::Deflated(&compressed))?
         };
         Ok(Some(Mask::Soft(id)))
     }
@@ -874,29 +868,26 @@ impl<W: Write> Document<W> {
             return Ok(self.images.record(key, id));
         }
         // Separate the planes in fixed blocks, without allocating a second raster.
-        let mut pixels = ZlibEncoder::new(Vec::new(), Compression::fast());
-        if alpha {
-            let mut rgb = [0; 4096 * 3];
-            let color_bytes = colors * depth.bytes();
-            for block in data.chunks(4096 / depth.bytes() * stride) {
-                let n = block.len() / stride;
-                for (dst, pixel) in rgb
-                    .chunks_exact_mut(color_bytes)
-                    .zip(block.chunks_exact(stride))
-                {
-                    dst.copy_from_slice(&pixel[..color_bytes]);
+        let pixels = self.writer.compress_small_with(|pixels| {
+            if alpha {
+                let mut rgb = [0; 4096 * 3];
+                let color_bytes = colors * depth.bytes();
+                for block in data.chunks(4096 / depth.bytes() * stride) {
+                    let n = block.len() / stride;
+                    for (dst, pixel) in rgb
+                        .chunks_exact_mut(color_bytes)
+                        .zip(block.chunks_exact(stride))
+                    {
+                        dst.copy_from_slice(&pixel[..color_bytes]);
+                    }
+                    pixels.write_all(&rgb[..n * color_bytes])?;
                 }
-                pixels.write_all(&rgb[..n * color_bytes])?;
+            } else {
+                pixels.write_all(data)?;
             }
-        } else {
-            pixels.write_all(data)?;
-        }
-        let id = plane.write(
-            &mut self.writer,
-            space,
-            mask,
-            PlaneData::Deflated(&pixels.finish()?),
-        )?;
+            Ok(())
+        })?;
+        let id = plane.write(&mut self.writer, space, mask, PlaneData::Deflated(&pixels))?;
         Ok(self.images.record(key, id))
     }
 }

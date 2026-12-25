@@ -1084,3 +1084,52 @@ fn large_uncompressed_font_uses_bounded_writes() -> Result<(), Box<dyn std::erro
     }
     Ok(())
 }
+
+#[test]
+fn unresolved_clusters_share_one_face_without_sharing_mappings() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counted {
+        bytes: Arc<Vec<u8>>,
+        reads: AtomicUsize,
+    }
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            &self.bytes
+        }
+    }
+    let cmap = test_font::words(&[0, 1, 3, 1, 0, 12, 6, 14, 0, 65, 2, 1, 2]);
+    let data = Arc::new(Counted {
+        bytes: test_font::fixture(vec![(b"cmap", cmap)]),
+        reads: AtomicUsize::new(0),
+    });
+    let page_size = yuba::PageSettings::from_wh(600., 100.).unwrap();
+    for settings in [page_size, page_size.fit_media_to_content()] {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_font(data.clone(), 0, &[])?;
+        let mut page = doc.start_page_with(settings)?;
+        page.batch_glyphs(false); // Isolate cmap reads from advance lookups.
+        let glyphs = (0..32).map(|i| {
+            let text = if i == 30 { "AB" } else { "XY" };
+            (
+                i / 2,
+                Glyph {
+                    id: 1 + (i % 2) as u16,
+                    text,
+                    x: 10. * i as f32,
+                    y: 50.,
+                },
+            )
+        });
+        data.reads.store(0, Ordering::Relaxed);
+        page.draw_clustered_glyphs(id, 10., glyphs)?;
+        assert_eq!(data.reads.load(Ordering::Relaxed), 1);
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let raw = String::from_utf8_lossy(&pdf);
+        assert_eq!(raw.matches("/ActualText").count(), 16);
+        assert!(raw.contains("<0001> <0041>"));
+        assert!(raw.contains("<0002> <0042>"));
+    }
+    Ok(())
+}

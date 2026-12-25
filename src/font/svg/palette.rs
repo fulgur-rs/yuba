@@ -21,10 +21,24 @@ enum Paint {
 }
 
 fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
-    let args = value.strip_prefix("var(")?.strip_suffix(')')?;
-    // Comments around the custom property can themselves contain commas.
-    let mut input = ParserInput::new(args);
+    let mut input = ParserInput::new(value);
     let mut css = Parser::new(&mut input);
+    let paint = palette_function(&mut css, colors)?;
+    css.expect_exhausted().ok()?;
+    Some(paint)
+}
+
+fn palette_function(css: &mut Parser<'_, '_>, colors: &[ColorRecord]) -> Option<Paint> {
+    let start = css.position();
+    css.expect_function_matching("var").ok()?;
+    let paint = css
+        .parse_nested_block::<_, _, ()>(|args| Ok(color_args(args, colors)))
+        .ok()??;
+    css.slice_from(start).ends_with(')').then_some(paint)
+}
+
+fn color_args(css: &mut Parser<'_, '_>, colors: &[ColorRecord]) -> Option<Paint> {
+    // Comments around the custom property can themselves contain commas.
     let key = css.expect_ident_cloned().ok()?;
     let index = key.strip_prefix("--color")?;
     if !css.is_exhausted() {
@@ -35,6 +49,8 @@ fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
         && let Ok(i) = index.parse::<usize>()
         && let Some(c) = colors.get(i)
     {
+        // An available palette entry takes precedence over the fallback.
+        while css.next().is_ok() {}
         return Some(Paint::Rgba(svgtypes::Color::new_rgba(
             c.red(),
             c.green(),
@@ -46,7 +62,7 @@ fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
     css.skip_whitespace();
     let start = css.position();
     if matches!(css.next().ok()?, Token::Function(_)) {
-        consume_arguments(&mut css).ok()?;
+        consume_arguments(css).ok()?;
     }
     let fallback = css.slice_from(start);
     css.expect_exhausted().ok()?;
@@ -57,7 +73,7 @@ fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
     }
 }
 
-// Include nested functions when slicing out a var() or rgb() value.
+// Include nested functions when slicing out a fallback color.
 fn consume_arguments<'i>(
     css: &mut Parser<'i, '_>,
 ) -> std::result::Result<(), cssparser::ParseError<'i, ()>> {
@@ -69,7 +85,8 @@ fn consume_arguments<'i>(
 
 fn declarations(
     css: &mut Parser<'_, '_>,
-    replace: &mut impl FnMut(Range<usize>, &str, Range<usize>),
+    colors: &[ColorRecord],
+    replace: &mut impl FnMut(Range<usize>, &str, Range<usize>, Paint),
 ) {
     while !css.is_exhausted() {
         let value = css.parse_until_after::<_, _, ()>(Delimiter::Semicolon, |d| {
@@ -83,14 +100,18 @@ fn declarations(
             d.expect_colon()?;
             d.skip_whitespace();
             let start = d.position();
-            d.expect_function_matching("var")?;
-            consume_arguments(d)?;
+            let paint = palette_function(d, colors).ok_or_else(|| d.new_custom_error(()))?;
             let end = d.position();
             let _ = d.try_parse(parse_important);
-            Ok((property, canonical, start.byte_index()..end.byte_index()))
+            Ok((
+                property,
+                canonical,
+                start.byte_index()..end.byte_index(),
+                paint,
+            ))
         });
-        if let Ok((property, name, range)) = value {
-            replace(property, name, range);
+        if let Ok((property, name, range, paint)) = value {
+            replace(property, name, range, paint);
         }
     }
 }
@@ -98,16 +119,14 @@ fn declarations(
 fn resolve_css(value: &str, sheet: bool, colors: &[ColorRecord]) -> Option<String> {
     let mut output = String::new();
     let mut cursor = 0;
-    let mut replace = |property: Range<usize>, name: &str, range: Range<usize>| {
-        if let Some(paint) = color(&value[range.clone()], colors) {
-            // The SVG parser expects canonical property names. Keep XML
-            // attribute names and custom property identifiers case-sensitive.
-            output.push_str(&value[cursor..property.start]);
-            output.push_str(name);
-            output.push_str(&value[property.end..range.start]);
-            paint.write(&mut output);
-            cursor = range.end;
-        }
+    let mut replace = |property: Range<usize>, name: &str, range: Range<usize>, paint: Paint| {
+        // The SVG parser expects canonical property names. Keep XML
+        // attribute names and custom property identifiers case-sensitive.
+        output.push_str(&value[cursor..property.start]);
+        output.push_str(name);
+        output.push_str(&value[property.end..range.start]);
+        paint.write(&mut output);
+        cursor = range.end;
     };
     let mut input = ParserInput::new(value);
     let mut css = Parser::new(&mut input);
@@ -115,13 +134,13 @@ fn resolve_css(value: &str, sheet: bool, colors: &[ColorRecord]) -> Option<Strin
         while let Ok(token) = css.next() {
             if matches!(token, Token::CurlyBracketBlock) {
                 let _ = css.parse_nested_block::<_, _, ()>(|block| {
-                    declarations(block, &mut replace);
+                    declarations(block, colors, &mut replace);
                     Ok(())
                 });
             }
         }
     } else {
-        declarations(&mut css, &mut replace);
+        declarations(&mut css, colors, &mut replace);
     }
     if cursor == 0 {
         return None;
@@ -166,7 +185,9 @@ pub(super) fn resolve(
     colors: &[ColorRecord],
     mut limits: GlyphLimits,
 ) -> Result<String> {
-    if !text.contains("var(") && !text.contains("&#") {
+    // Function names can use mixed case and CSS escapes. Ordinary glyphs
+    // without custom properties need no second XML parse.
+    if !text.contains("--color") && !text.contains('\\') && !text.contains("&#") {
         return Ok(text);
     }
     // Selection may wrap the original nodes in defs and append a use.
@@ -313,5 +334,27 @@ fn css_paint_names_ignore_case_but_xml_and_palette_keys_do_not() {
         resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
         r##"<svg><style>.x { stop-color:#010203ff }</style>
 <path FILL="var(--color0,blue)" style="/* keep */ fill : #010203ff; StRoKe:var(--Color0,red)"/></svg>"##
+    );
+}
+
+#[test]
+fn palette_function_tokens_are_case_insensitive_and_must_stand_alone() {
+    let colors = [ColorRecord {
+        blue: 3,
+        green: 2,
+        red: 1,
+        alpha: 255,
+    }];
+    for name in ["VAR", "VaR", r"v\61 r"] {
+        let xml = format!(r#"<svg fill="{name}(--color0)" style="stroke:{name}(--color1,red)"/>"#);
+        assert_eq!(
+            resolve(xml, &colors, GlyphLimits::default()).unwrap(),
+            r##"<svg fill="#010203ff" style="stroke:#ff0000ff"/>"##
+        );
+    }
+    let xml = r#"<svg fill="var(--color0,red) var(--color1,blue)"/>"#;
+    assert_eq!(
+        resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
+        xml
     );
 }

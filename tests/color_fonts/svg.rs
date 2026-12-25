@@ -12,11 +12,11 @@ fn svg_table(svg: &[u8], last: u16) -> Vec<u8> {
 }
 
 const PAINTS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg">
-<style>.stripe { /* palette */ FiLL: var(/* index, */--color1, rgb(255, 255, 0)) ! important; }</style>
+<style>.stripe { /* palette */ FiLL: VaR(/* index, */--color1, rgb(255, 255, 0)) ! important; }</style>
 <g id="glyph1">
-<path fill="var(--color0/**/, &#98;lue)" d="M0 0V-1000H300V0Z"/>
+<path fill="VAR(--color0/**/, &#98;lue)" d="M0 0V-1000H300V0Z"/>
 <path class="stripe" d="M350 0V-1000H650V0Z"/>
-<path style="FILL:/* foreground */var(--color2, /* missing */current&#67;olor)" d="M700 0V-1000H1000V0Z"/>
+<path style="FILL:/* foreground */v\61 r(--color2, /* missing */current&#67;olor)" d="M700 0V-1000H1000V0Z"/>
 </g></svg>"#;
 
 fn palette_font() -> Arc<Vec<u8>> {

@@ -729,3 +729,41 @@ fn deferred_form_chain_accepts_shared_dependencies_and_aliases() -> io::Result<(
     strict(doc.finish()?).unwrap();
     Ok(())
 }
+
+#[test]
+fn raw_info_requires_a_defined_non_page_object() -> io::Result<()> {
+    for stream in [false, true] {
+        for case in 0..4 {
+            let mut pipe = Pipe::default();
+            let mut doc = Document::new(&mut pipe)?;
+            if stream {
+                doc.use_xref_stream()?;
+            }
+            let page = doc.start_page(20., 20.)?.finish_with(|_| {})?;
+            let info = match case {
+                0 => pdf_writer::Ref::new(i32::MAX),
+                1 => page,
+                2 => doc.reserve()?,
+                _ => pdf_writer::Ref::new(1), // pending catalog
+            };
+            let err = doc.finish_with(Some(info), |_| {}).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(!String::from_utf8_lossy(&pipe.data.borrow()).contains("startxref"));
+        }
+        let mut doc = Document::new(Vec::new())?;
+        if stream {
+            doc.use_xref_stream()?;
+        }
+        let info = doc.reserve()?;
+        doc.object(info, |c| {
+            c.indirect(info)
+                .dict()
+                .pair(pdf_writer::Name(b"Title"), pdf_writer::Str(b"Hello"));
+        })?;
+        doc.start_page(20., 20.)?.finish()?;
+        let bytes = doc.finish_with(Some(info), |_| {})?;
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!("/Info {} 0 R", info.get())));
+        assert!(!strict(bytes).unwrap().any_warnings());
+    }
+    Ok(())
+}

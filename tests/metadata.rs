@@ -589,3 +589,83 @@ fn large_xmp_streams_in_bounded_writes_with_content_ids() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[test]
+fn standard_xmp_text_rejects_invalid_xml_before_finalization() -> std::io::Result<()> {
+    let base = Metadata::default();
+    let names = ["作者".to_owned(), "B\u{1f}".to_owned()];
+    for meta in [
+        Metadata {
+            title: Some("A\0B"),
+            ..base
+        },
+        Metadata {
+            description: Some("A\u{fffe}"),
+            ..base
+        },
+        Metadata {
+            authors: &names,
+            ..base
+        },
+        Metadata {
+            keywords: &names,
+            ..base
+        },
+        Metadata {
+            language: Some("ja\u{b}"),
+            ..base
+        },
+        Metadata {
+            creator: Some("\u{ffff}"),
+            ..base
+        },
+        Metadata {
+            producer: Some("a\u{c}b"),
+            ..base
+        },
+        Metadata {
+            document_id: Some("urn:a\u{8}"),
+            ..base
+        },
+        Metadata {
+            instance_id: Some("urn:b\u{1}"),
+            ..base
+        },
+    ] {
+        let mut bytes = Vec::new();
+        let mut doc = Document::new(&mut bytes)?;
+        doc.enable_content_ids()?;
+        doc.start_page(100., 100.)?.finish()?;
+        doc.flush()?;
+        let result = doc.finish_with_metadata(&meta, true, |_| {});
+        assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert!(!String::from_utf8_lossy(&bytes).contains("startxref"));
+    }
+    Ok(())
+}
+
+#[test]
+fn standard_xmp_text_accepts_xml_whitespace_and_supplementary_characters() -> std::io::Result<()> {
+    for xmp in [false, true] {
+        let mut doc = Document::with_header(Vec::new(), (1, 7), false)?;
+        doc.set_custom_xmp_limit(Some(0));
+        doc.start_page(100., 100.)?.finish()?;
+        let title = if xmp {
+            "日本語\t\n\r𠮷 & <>"
+        } else {
+            "Info\u{b}only"
+        };
+        let bytes = doc.finish_with_metadata(
+            &Metadata {
+                title: Some(title),
+                ..Default::default()
+            },
+            xmp,
+            |_| {},
+        )?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/Title"));
+        assert_eq!(pdf.contains("日本語\t\n\r𠮷 &amp; &lt;&gt;"), xmp);
+    }
+    Ok(())
+}

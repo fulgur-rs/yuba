@@ -147,6 +147,8 @@ impl FromStr for Timestamp {
 }
 
 /// Borrowed document properties. Explicit IDs take precedence over generated ones.
+/// When emitting XMP, all text must consist of valid XML 1.0 characters.
+/// Invalid text returns [io::ErrorKind::InvalidData] before finalization.
 #[derive(Default)]
 pub struct Metadata<'a> {
     pub title: Option<&'a str>,
@@ -265,7 +267,9 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("custom properties require XMP"));
         }
-        metadata.validate_schemas(self.custom_xmp_limit)?;
+        if include_xmp {
+            metadata.validate_xmp(self.custom_xmp_limit)?;
+        }
         let info = self.write_info(metadata)?;
         let packet = include_xmp.then(|| self.reserve()).transpose()?;
         let version = self.version();
@@ -381,8 +385,25 @@ impl<W: Write> Document<W> {
 }
 
 impl<'a> Metadata<'a> {
-    pub(crate) fn validate_schemas(&self, limit: Option<usize>) -> io::Result<()> {
-        schema::validate(self.xmp_schemas, limit)
+    pub(crate) fn validate_xmp(&self, custom_limit: Option<usize>) -> io::Result<()> {
+        // Escaping markup cannot make forbidden XML characters representable.
+        // Check borrowed strings before joining lists or building a packet.
+        for value in [
+            self.title,
+            self.description,
+            self.language,
+            self.creator,
+            self.producer,
+            self.document_id,
+            self.instance_id,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.authors.iter().chain(self.keywords).map(String::as_str))
+        {
+            schema::validate_text(value)?;
+        }
+        schema::validate(self.xmp_schemas, custom_limit)
     }
 
     pub(crate) fn xmp(

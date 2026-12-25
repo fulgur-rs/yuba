@@ -3266,3 +3266,27 @@ fn mandatory_structure_cannot_be_disabled() -> io::Result<()> {
     doc.disable_tagging()?;
     Ok(())
 }
+
+#[test]
+fn standard_xmp_text_fails_before_issuing_a_candidate_or_fallback() -> io::Result<()> {
+    for (mode, pass) in [(Mode::Strict, true), (Mode::Report, false)] {
+        let mut out = Vec::new();
+        let mut candidate = Vec::new();
+        let mut doc = Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, pass))?;
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+        doc.start_page(100., 100.)?.finish()?;
+        doc.flush()?;
+        let meta = Metadata {
+            language: Some("ja"),
+            title: Some("報告\0書"),
+            ..Default::default()
+        };
+        let result = doc.finish_checked(&meta, mode, |_| {});
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(out, candidate);
+        let prefix = String::from_utf8_lossy(&out);
+        assert!(!prefix.contains("pdfuaid:part"));
+        assert!(!prefix.contains("startxref"));
+    }
+    Ok(())
+}

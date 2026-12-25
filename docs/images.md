@@ -62,7 +62,11 @@ Yuba streams the first GIF frame when it fits within the canvas, uses non-interl
 
 For partial frames, Yuba generates transparent black padding as it writes each plane. An opacity mask covers both the padding and any transparent pixels in the frame. PDF/A-1 uses a one-bit stencil. When all 256 palette entries are present and none is black, Yuba streams RGB colors to preserve the padding color during downsampling.
 
-The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced frames, frames extending beyond the canvas, other PNGs and WebP images use decoded pixel buffers.
+The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced frames, frames extending beyond the canvas, other PNGs and static WebP images use decoded pixel buffers.
+
+For animated WebP, Yuba borrows the compressed data for the first frame and decodes that rectangle once. It checks the frame dimensions against the canvas and the compressed image header. For a partial frame, Yuba generates black margins while hashing and writing the planes. Margins are transparent when the animation declares alpha. Binary coverage in PDF/A-1 uses a one-bit stencil.
+
+The WebP image budget still counts the entire output canvas at three bytes per pixel for RGB or four for RGBA. The decoded frame can use four bytes per pixel even for RGB output. The decoder also needs temporary memory. See the [WebP measurements](performance.md#webp-の先頭フレーム).
 
 ## Image reuse and memory
 

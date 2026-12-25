@@ -48,7 +48,7 @@ A span supports `language` from PDF 1.4 and `alt`, `expanded` and `actual_text` 
 
 Use `tag.identifier = Some(yuba::StructureId::new(b"chapter-2"));` to give an element a persistent ID. Input bytes must be unique across explicit identifiers in the document, including closed elements. `StructureId::as_bytes()` returns the serialized key with a prefix that separates it from table header IDs and automatic note IDs. The index retains one shared key per identifier. Check `doc.stats().structure_ids` and `structure_id_bytes` for the count and total serialized key length.
 
-Use `Tag::new(Role::Note)` for footnotes and endnotes. A note without an explicit identifier gets an automatic ID. The index retains one object reference per automatic ID. Check the count with `doc.stats().note_ids`.
+Use `Tag::new(Role::Note)` for footnotes and endnotes. A note without an explicit identifier gets an automatic ID. The index compresses regularly spaced object references. It stores out-of-order references separately and merges them when writing the ID tree. Check `doc.stats().note_ids` for the count and `doc.stats().note_id_bytes` for the heap capacity of both lists.
 
 For an abbreviation such as PDF, set `tag.expanded = Some("Portable Document Format".into());` on its span in PDF 1.5 or later. This provides the full term to assistive technology while preserving the visible abbreviation for extraction.
 

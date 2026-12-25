@@ -22,6 +22,9 @@ fn closed_identifiers_share_a_sorted_tree_with_headers_and_notes()
     conflict.identifier = Some(StructureId::new(b"extra"));
     assert!(doc.tag(Some(&row), conflict).is_err());
     doc.tag(Some(&row), header)?;
+    let early = doc.reserve_annotation_tag()?;
+    doc.tag(Some(&root), Tag::new(Role::Note))?;
+    let middle = doc.reserve_annotation_tag()?;
     let mut page = doc.start_page(100., 100.)?;
     for i in (0..64u8).rev() {
         let id = page.tag(&root, identified(Role::P, &[0xff, 0, i]))?;
@@ -35,10 +38,15 @@ fn closed_identifiers_share_a_sorted_tree_with_headers_and_notes()
     page.close_tag(&note)?;
     page.tag(&root, Tag::new(Role::Note))?;
     page.finish()?;
+    let late = doc.reserve_annotation_tag()?;
+    for slot in [late, middle, early] {
+        let note = doc.tag_annotations(&root, Tag::new(Role::Note), slot)?;
+        doc.close_tag(&note)?;
+    }
     assert_eq!(doc.stats().structure_ids, 66);
     assert_eq!(doc.stats().structure_id_bytes, 64 * 4 + 5 + 5);
     assert_eq!(doc.stats().table_header_ids, 1);
-    assert_eq!(doc.stats().note_ids, 1);
+    assert_eq!(doc.stats().note_ids, 5);
     let mut pdf = flpdf::Pdf::open_with_options(
         std::io::Cursor::new(doc.finish()?),
         flpdf::PdfOpenOptions {
@@ -75,7 +83,7 @@ fn closed_identifiers_share_a_sorted_tree_with_headers_and_notes()
             keys.push(key);
         }
     }
-    assert_eq!(keys.len(), 68);
+    assert_eq!(keys.len(), 72);
     assert!(keys.windows(2).all(|p| p[0] < p[1]));
     assert_eq!(keys[0], "列".as_bytes());
     assert!(
@@ -194,5 +202,27 @@ fn identified_abbreviation_preserves_text_across_pages() -> Result<(), Box<dyn s
             .collect::<String>(),
         "NHK"
     );
+    Ok(())
+}
+
+#[test]
+fn deferred_note_does_not_expand_regular_runs() -> std::io::Result<()> {
+    let mut doc = Document::new(std::io::sink())?;
+    let root = doc.tag(None, Tag::new(Role::Document))?;
+    let first = doc.reserve_annotation_tag()?;
+    for _ in 0..4096 {
+        let note = doc.tag(Some(&root), Tag::new(Role::Note))?;
+        doc.close_tag(&note)?;
+    }
+    let note = doc.tag_annotations(&root, Tag::new(Role::Note), first)?;
+    doc.close_tag(&note)?;
+    assert_eq!(doc.stats().note_ids, 4097);
+    assert!(
+        doc.stats().note_id_bytes <= 32,
+        "{:?}",
+        doc.stats().note_id_bytes
+    );
+    doc.start_page(10., 10.)?.finish()?;
+    doc.finish()?;
     Ok(())
 }

@@ -202,6 +202,8 @@ pub struct DocumentStats {
     pub structure_id_bytes: usize,
     /// Automatically generated note references retained for the structure ID tree.
     pub note_ids: usize,
+    /// Heap capacity in bytes for automatically generated note references.
+    pub note_id_bytes: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
     /// Retained ID key bytes, excluding map overhead and open tag attributes.
@@ -428,6 +430,7 @@ impl<W: Write> Document<W> {
             structure_ids: self.tags.as_ref().map_or(0, |tree| tree.identifier_count()),
             structure_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.identifier_bytes),
             table_header_ids,
+            note_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.notes.bytes()),
             note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,
             pending_table_headers,

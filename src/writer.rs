@@ -1,4 +1,6 @@
 mod arrays;
+mod offsets;
+use offsets::Offsets;
 use pdf_writer::{Chunk, Ref};
 use std::io::{self, Result, Write};
 
@@ -77,7 +79,7 @@ pub(crate) struct Writer<W> {
     pub(crate) version: (u8, u8),
     pub(crate) xref_stream: bool,
     pos: u64,
-    offsets: Vec<u64>,
+    offsets: Offsets,
     chunk: Chunk,
     count: usize,
     failed: bool,
@@ -100,7 +102,7 @@ impl<W: Write> Writer<W> {
             version,
             xref_stream: false,
             pos: header.len() as u64,
-            offsets: vec![0],
+            offsets: Offsets::new(),
             chunk: Chunk::with_capacity(16 * 1024),
             count: 0,
             failed: false,
@@ -141,28 +143,26 @@ impl<W: Write> Writer<W> {
         self.chunk.len()
     }
     pub fn index_bytes(&self) -> usize {
-        self.offsets.capacity() * 8
+        self.offsets.bytes()
     }
     pub fn reserve(&mut self) -> Result<Ref> {
         let id = i32::try_from(self.offsets.len()).map_err(|_| invalid("too many objects"))?;
-        self.offsets.push(0);
+        self.offsets.reserve();
         Ok(Ref::new(id))
     }
     pub fn page_object(&mut self, id: Ref, write: impl FnOnce(&mut Chunk)) -> Result<()> {
         self.object(id, write)?;
-        self.offsets[id.get() as usize] |= PAGE;
+        self.offsets.flag(id, PAGE);
         Ok(())
     }
     pub(crate) fn is_reserved(&self, id: Ref) -> bool {
-        self.offsets.get(id.get() as usize) == Some(&0)
+        self.offsets.get(id) == Some(0)
     }
     pub fn is_page(&self, id: Ref) -> bool {
-        self.offsets
-            .get(id.get() as usize)
-            .is_some_and(|v| v & PAGE != 0)
+        self.offsets.get(id).is_some_and(|v| v & PAGE != 0)
     }
     pub(crate) fn check_plain_form(&self, id: Ref) -> Result<()> {
-        match self.offsets.get(id.get() as usize) {
+        match self.offsets.get(id) {
             None => Err(invalid("unreserved form reference")),
             Some(offset) if offset & PAGE != 0 => Err(invalid("page used as a form")),
             Some(offset) if offset & TAGGED_FORM != 0 => {
@@ -172,31 +172,28 @@ impl<W: Write> Writer<W> {
         }
     }
     pub(crate) fn mark_tagged_form(&mut self, id: Ref) {
-        let slot = &mut self.offsets[id.get() as usize];
-        debug_assert_ne!(*slot, 0);
-        *slot |= TAGGED_FORM;
+        self.offsets.flag(id, TAGGED_FORM);
     }
     // Observe actual Do operators, including replays through raw content.
     pub(crate) fn repeated_tagged_form(&mut self, id: Ref) -> bool {
-        let Some(slot) = self.offsets.get_mut(id.get() as usize) else {
+        let Some(slot) = self.offsets.get(id) else {
             return false;
         };
-        if *slot & TAGGED_FORM == 0 {
+        if slot & TAGGED_FORM == 0 {
             return false;
         }
-        let used = *slot & TAGGED_FORM_USED != 0;
-        *slot |= TAGGED_FORM_USED;
+        let used = slot & TAGGED_FORM_USED != 0;
+        self.offsets.flag(id, TAGGED_FORM_USED);
         used
     }
     // Only called after object() has accepted this form's reservation.
     pub(crate) fn set_form_coverage(&mut self, id: Ref, coverage: u8) {
         debug_assert!(coverage < 16);
-        let slot = &mut self.offsets[id.get() as usize];
-        debug_assert_ne!(*slot, 0);
-        *slot |= u64::from(coverage & 15) << FORM_SHIFT;
+        self.offsets
+            .flag(id, u64::from(coverage & 15) << FORM_SHIFT);
     }
     pub(crate) fn form_coverage(&self, id: Ref) -> Option<u8> {
-        let offset = *self.offsets.get(id.get() as usize)?;
+        let offset = self.offsets.get(id)?;
         (offset != 0).then_some(((offset >> FORM_SHIFT) & 15) as u8)
     }
     fn offset_limit(&self) -> u64 {
@@ -219,16 +216,14 @@ impl<W: Write> Writer<W> {
         }
         self.failed = true;
         let limit = self.offset_limit();
-        let slot = self
-            .offsets
-            .get_mut(id.get() as usize)
-            .filter(|v| **v == 0)
-            .ok_or_else(|| invalid("invalid or duplicate object"))?;
-        *slot = self
+        let pos = self
             .pos
             .checked_add(self.chunk.len() as u64)
             .filter(|v| *v <= limit)
             .ok_or_else(|| invalid("xref offset overflow"))?;
+        if !self.offsets.define(id, pos) {
+            return Err(invalid("invalid or duplicate object"));
+        }
         write(&mut self.chunk);
         check_limits(self.version, self.chunk.limits())?;
         self.count += 1;
@@ -263,12 +258,9 @@ impl<W: Write> Writer<W> {
     ) -> Result<T> {
         self.drain()?;
         self.failed = true;
-        let slot = self
-            .offsets
-            .get_mut(id.get() as usize)
-            .filter(|v| **v == 0)
-            .ok_or_else(|| invalid("invalid or duplicate stream object"))?;
-        *slot = self.pos;
+        if !self.offsets.define(id, self.pos) {
+            return Err(invalid("invalid or duplicate stream object"));
+        }
         let length = self.reserve()?;
         let mut header = Chunk::new();
         {
@@ -378,12 +370,9 @@ impl<W: Write> Writer<W> {
     // Only the reserved final metadata object is missing from the index.
     pub(crate) fn split_tail(mut self, id: Ref, root: Ref, info: Option<Ref>) -> Result<(W, Tail)> {
         self.drain()?;
-        let slot = self
-            .offsets
-            .get_mut(id.get() as usize)
-            .filter(|v| **v == 0)
-            .ok_or_else(|| invalid("invalid metadata reservation"))?;
-        *slot = self.pos;
+        if !self.offsets.define(id, self.pos) {
+            return Err(invalid("invalid metadata reservation"));
+        }
         let options = self.index_options();
         Ok((
             self.out,
@@ -449,7 +438,7 @@ struct IndexOptions {
 
 pub(crate) struct Tail {
     options: IndexOptions,
-    offsets: Vec<u64>,
+    offsets: Offsets,
     root: Ref,
     info: Option<Ref>,
     pos: u64,
@@ -499,7 +488,7 @@ impl Tail {
 }
 fn write_index(
     out: &mut impl Write,
-    offsets: &[u64],
+    offsets: &Offsets,
     root: Ref,
     info: Option<Ref>,
     pos: u64,
@@ -507,7 +496,7 @@ fn write_index(
     options: IndexOptions,
 ) -> Result<()> {
     let n = offsets.len();
-    if offsets[1..].contains(&0) || pos > options.limit {
+    if !offsets.complete() || pos > options.limit {
         return Err(invalid("unresolved PDF object or xref overflow"));
     }
     let mut out = io::BufWriter::with_capacity(BATCH_BYTES, out);
@@ -520,7 +509,7 @@ fn write_index(
             write_xref_stream(&mut out, offsets, pos, root, &info, &ids, options.ascii)?;
         } else {
             write!(out, "xref\n0 {n}\n0000000000 65535 f\r\n")?;
-            for offset in &offsets[1..] {
+            for offset in offsets.iter().skip(1) {
                 let offset = offset & OFFSET_MASK;
                 write!(out, "{offset:010} 00000 n\r\n")?;
             }
@@ -543,7 +532,7 @@ fn write_index(
 // fixed-width rows and an optional fixed-rate ASCII encoding before writing.
 fn write_xref_stream(
     out: &mut impl Write,
-    offsets: &[u64],
+    offsets: &Offsets,
     pos: u64,
     root: Ref,
     info: &str,
@@ -571,7 +560,7 @@ fn write_xref_stream(
     )?;
     let mut entry = [0u8; 10];
     let mut hex = [[0u8; 2]; 10];
-    for (index, &offset) in offsets.iter().chain(std::iter::once(&pos)).enumerate() {
+    for (index, offset) in offsets.iter().chain(std::iter::once(pos)).enumerate() {
         if index == 0 {
             entry[row - 2..row].fill(255);
         } else {
@@ -645,7 +634,11 @@ fn index_failure_never_retries_buffered_bytes_on_drop() {
         (8192, true, true),
     ] {
         let mut out = FailOnce::default();
-        let offsets: Vec<_> = (0..count).map(|i| i * 32).collect();
+        let mut offsets = Offsets::new();
+        for i in 1..count {
+            offsets.reserve();
+            assert!(offsets.define(Ref::new(i as i32), i * 32));
+        }
         let err = write_index(
             &mut out,
             &offsets,
@@ -758,7 +751,14 @@ fn checked_metadata_matches_pdf_writer_in_bounded_writes() -> Result<()> {
                 stream,
                 ascii: false,
             },
-            offsets: vec![0, 12, 100],
+            offsets: {
+                let mut offsets = Offsets::new();
+                offsets.reserve();
+                offsets.reserve();
+                assert!(offsets.define(root, 12));
+                assert!(offsets.define(id, 100));
+                offsets
+            },
             root,
             info: None,
             pos: 100,
@@ -772,5 +772,92 @@ fn checked_metadata_matches_pdf_writer_in_bounded_writes() -> Result<()> {
             index.ends_with(format!("startxref\n{}\n%%EOF\n", 100 + expected.len()).as_bytes())
         );
     }
+    Ok(())
+}
+
+#[test]
+fn compact_positions_keep_late_definitions_and_form_flags() -> Result<()> {
+    let mut w = Writer::new(Vec::new(), (1, 7), false)?;
+    let root = w.reserve()?;
+    let page = w.reserve()?;
+    let form = w.reserve()?;
+    let page_pos = w.position();
+    w.page_object(page, |c| c.indirect(page).primitive(42))?;
+    let form_pos = w.position() + w.pending_bytes() as u64;
+    w.object(form, |c| c.indirect(form).primitive(43))?;
+    w.mark_tagged_form(form);
+    w.set_form_coverage(form, 15);
+    assert!(!w.repeated_tagged_form(form));
+    for _ in 0..8192 {
+        let id = w.reserve()?;
+        w.object(id, |c| c.indirect(id).primitive(1))?;
+    }
+    w.drain()?;
+    assert!(w.index_bytes() < 5 * w.objects());
+    assert!(w.is_reserved(root));
+    assert!(w.is_page(page));
+    assert_eq!(w.form_coverage(form), Some(15));
+    // Simulate a large stream between a reservation and its definition.
+    w.pos = CLASSIC_MAX + 1;
+    w.object(root, |c| c.indirect(root).primitive(1))?;
+    assert!(w.index_bytes() < 5 * w.objects());
+    assert!(w.is_page(page));
+    assert!(w.check_plain_form(form).is_err());
+    assert!(w.repeated_tagged_form(form));
+    assert_eq!(w.form_coverage(form), Some(15));
+    let bytes = w.finish(root, None)?;
+    let body = bytes.windows(7).position(|v| v == b"stream\n").unwrap() + 7;
+    for (id, position) in [(root, CLASSIC_MAX + 1), (page, page_pos), (form, form_pos)] {
+        let start = body + id.get() as usize * 8;
+        assert_eq!(&bytes[start + 1..start + 6], &position.to_be_bytes()[3..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn classic_index_after_four_gib_of_streams() -> Result<()> {
+    #[derive(Default)]
+    struct Sink {
+        small: Vec<u8>,
+        written: u64,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            if bytes.len() < 65536 {
+                self.small.extend_from_slice(bytes);
+            }
+            self.written += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = Writer::new(Sink::default(), (1, 4), false)?;
+    let root = w.reserve()?;
+    let payload = [0; 65536];
+    for _ in 0..4 {
+        w.stream(
+            |_| {},
+            |out| {
+                for _ in 0..16384 {
+                    out.write_all(&payload)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    w.drain()?;
+    let pos = w.position();
+    assert!(pos > u64::from(u32::MAX));
+    w.object(root, |c| c.indirect(root).primitive(1))?;
+    let sink = w.finish(root, None)?;
+    assert_eq!(sink.written, (1_u64 << 32) + sink.small.len() as u64);
+    let entry = format!("xref\n0 10\n0000000000 65535 f\r\n{pos:010} 00000 n\r\n");
+    assert!(
+        sink.small
+            .windows(entry.len())
+            .any(|s| s == entry.as_bytes())
+    );
     Ok(())
 }

@@ -482,7 +482,9 @@ impl<W: Write> Document<W> {
         self.finish_with(None, |_| {})
     }
     /// Attach document-level entries after all page references are known.
-    /// A raw Info reference cannot be combined with managed document properties.
+    /// A raw Info reference must already be defined in this document and
+    /// cannot be combined with managed document properties. The caller is
+    /// responsible for supplying a valid document information dictionary.
     /// With managed properties and no raw Info, this also emits XMP.
     pub fn finish_with(self, info: Option<Ref>, extra: impl FnOnce(&mut Catalog<'_>)) -> Result<W> {
         if self.properties.is_some() {
@@ -492,6 +494,13 @@ impl<W: Write> Document<W> {
                 ));
             }
             return self.finish_with_metadata(&Metadata::default(), true, extra);
+        }
+        // Check before finalization allocates new object numbers, which
+        // could otherwise make a dangling reference point to another object.
+        if let Some(id) = info
+            && (!self.writer.is_defined(id) || self.writer.is_page(id))
+        {
+            return Err(invalid("invalid Info reference"));
         }
         let root = self.catalog;
         self.prepare_catalog(extra)?.finish(root, info)

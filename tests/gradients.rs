@@ -848,7 +848,7 @@ fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn s
             meshes += 1;
             let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
             assert_eq!(data.len(), 4097 * 61);
-            for (i, patch) in data.chunks_exact(61).enumerate() {
+            for (i, patch) in data.as_chunks::<61>().0.iter().enumerate() {
                 assert_eq!(patch[0], 0);
                 if i > 0 {
                     // The end of the previous arc is the start of the next one.

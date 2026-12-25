@@ -79,7 +79,7 @@ Sweep gradients support angles from 0° to 360°. If all stops coincide, pad mod
 
 For outline layers, `PaintComposite` supports clear, source or destination only, normal stacking, inside and outside masks, atop, and all 15 PDF blend modes. Normal stacking uses paint order alone. Blending isolates the pair from earlier siblings. Work limits count instructions even on discarded branches.
 
-Inside masks use one outline to clip the other layer. Outside masks use the area to paint to determine how far a solid fill on the other side extends.
+Inside masks use one outline to clip the other layer. For `SrcIn` and `DestIn`, either side can supply the bounds, even through nested composites, layer lists and references to other glyphs. The extent check is conservative for gradients and variable opacity. Supply a clip box if neither side has a known finite extent. Outside masks use the area to paint to determine how far a solid fill on the other side extends.
 
 Outlines can contain other outlines and composites. Inner transforms leave the outer outline in place. Outline clipping and blend groups share a default nesting limit of 32. Normal stacking adds no depth. Set `ColrLimits::max_composite_depth` and pass the same limits to `limits.check_v1(...)` and `doc.set_colr_limits(limits)`. In a test with a red background and a blue rectangle in multiply mode, Poppler 26.08.0 rendered 49 levels correctly and Ghostscript 10.07.1 rendered all 64 levels tested. At 50 levels Poppler showed red where black was expected. Surrounding form depth can affect the result.
 

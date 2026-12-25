@@ -40,7 +40,11 @@ For static non-interlaced gray-alpha and RGBA PNGs with at least 64 KiB of decod
 
 For static, non-interlaced palette PNGs, Yuba validates the palette and pixel indices, ignoring row padding. It embeds the original compressed indices and uses the RGB palette with the selected color profile. With interpolation enabled, Yuba expands the indices to RGB one row at a time so viewers interpolate colors correctly. A transparency table (`tRNS`) supplies the optional mask. Entries beyond the table are opaque.
 
-The image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers. Other PNGs, GIFs and WebP images require decoded pixel buffers.
+The image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers.
+
+For a non-interlaced first GIF frame covering the entire canvas, Yuba streams images of at least 64 KiB in decoded RGBA form. It checks all palette indices before emitting image objects. With interpolation off, it compresses the indices into an Indexed RGB image and uses a color key if the transparent index occurs. With interpolation on, it expands colors and opacity in separate passes so viewers interpolate RGB samples. Embedded profiles apply to the palette or expanded RGB.
+
+The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced or partial first frames, other PNGs and WebP images use decoded pixel buffers.
 
 ## Image reuse and memory
 

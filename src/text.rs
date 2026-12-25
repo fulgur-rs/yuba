@@ -111,6 +111,28 @@ impl TextRun<'_> {
         Ok(end)
     }
 
+    /// Stroke this run with solid or patterned paint, optionally filling it
+    /// first. Text stays selectable. Returns the final pen position.
+    pub fn stroke<'s>(
+        &self,
+        page: &mut Page<'_, impl Write>,
+        origin: [f32; 2],
+        stroke: impl Into<GlyphStroke<'s>>,
+        fill: bool,
+    ) -> Result<[f32; 2]> {
+        let end = self.end(origin)?;
+        let glyphs = self.shaped.iter().flat_map(|r| r.glyphs(origin, self.text));
+        page.stroke_clustered_glyphs_with(
+            self.font,
+            self.size,
+            glyphs,
+            self.writing,
+            stroke,
+            fill,
+        )?;
+        Ok(end)
+    }
+
     /// Fill the glyph outlines or paint color artwork without adding
     /// extractable text. Returns the final pen position.
     pub fn draw_outlines(
@@ -342,7 +364,7 @@ impl ShapedRun {
         &'a self,
         origin: [f32; 2],
         text: &'a str,
-    ) -> impl Iterator<Item = (usize, Glyph<'a>)> + 'a {
+    ) -> impl Iterator<Item = (usize, Glyph<'a>)> + Clone + 'a {
         let infos = self.shaped.glyph_infos();
         let positions = self.shaped.glyph_positions();
         let scale = self.scale;

@@ -30,7 +30,9 @@ Upright vertical outline runs use `Identity-V`. Horizontal and vertical runs sha
 
 Use `page.draw_clustered_glyphs_with(font, size, glyphs, WritingMode::Vertical, GlyphPaint::FillStroke(&stroke))?` to fill and stroke a vertical column. For a column painted separately as outlines, choose `GlyphPaint::Invisible` to add a single selectable copy. For sideways Latin text rotated by a placement transform, use `WritingMode::Horizontal`. Bitmap-only fonts use Type 3 encoding for filled and invisible text.
 
-Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For patterned strokes, call `stroke_glyph_outlines` with `GlyphStroke::Pattern(&stroke, &pattern)`. For selectable stroke-only text, add one invisible text run at the same position with `draw_invisible_clustered_glyphs`.
+Call `Page::set_fill_pattern` before drawing text to use a gradient or tile. Scope the change with `page.content().save_state()` and `restore_state()`. For a selectable stroke, use `run.stroke(&mut page, origin, GlyphStroke::Pattern(&stroke, &pattern), false)?`. Set the last argument to `true` to fill before stroking. With positioned glyphs, call `page.stroke_clustered_glyphs_with(font, size, glyphs.iter().copied(), writing, ink, fill)?`.
+
+Some viewers render patterned PDF text strokes in black. Yuba draws the pattern on vector outlines and emits one selectable text run. The text run is invisible when the stroke is the only paint. Yuba replays the positions for the outlines, so use an iterator whose clone is cheap and yields the same glyphs. Passing `&stroke` for a solid color uses a single pass. Use `stroke_glyph_outlines` for a decorative copy without selectable text.
 
 The [vertical and horizontal text example](../examples/text.rs) takes a Japanese font path.
 

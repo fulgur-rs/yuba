@@ -202,36 +202,39 @@ fn apply(
         .to_rect()
         .transform(inv)
         .ok_or_else(|| invalid("invalid SVG gradient bounds"))?;
-    let register = |page: &mut Page<'_, _>, alpha: bool| -> Result<Pattern> {
-        let mut stops = Vec::with_capacity(base.stops().len() + 2);
-        for s in base.stops() {
-            let c = if alpha {
-                page.doc
-                    .colors
-                    .mask_sample((255. * s.opacity().get()).round() as u8)
-            } else {
-                color(s.color())
-            };
-            stops.push((s.offset().get(), c));
-        }
-        let first = *stops.first().ok_or_else(|| invalid("empty SVG gradient"))?;
-        if first.0 > 0. {
-            stops.insert(0, (0., first.1));
-        }
-        let last = *stops.last().unwrap();
-        if last.0 < 1. {
-            stops.push((1., last.1));
-        }
-        let id = page
-            .doc
-            .register_gradient_with_spread(shape, &stops, spread, bounds)?;
-        page.gradient_pattern(id, base.transform())
-    };
-    let pattern = register(page, false)?;
-    if base.stops().iter().all(|s| s.opacity().get() == 1.) {
+    // SVG extends the end colors when the first or last offset is
+    // interior. Expose those extra stops without copying the source.
+    let stops = base.stops();
+    let first = stops.first().ok_or_else(|| invalid("empty SVG gradient"))?;
+    let last = stops.last().unwrap();
+    let prefix = usize::from(first.offset().get() > 0.);
+    let len = prefix + stops.len() + usize::from(last.offset().get() < 1.);
+    let (id, alpha) =
+        page.doc
+            .register_rgba_layers(shape.into(), spread, Some(bounds), len, |i| {
+                let (s, offset) = if i < prefix {
+                    (first, crate::geom::NormalizedF32::ZERO)
+                } else if let Some(s) = stops.get(i - prefix) {
+                    (s, s.offset())
+                } else {
+                    (last, crate::geom::NormalizedF32::ONE)
+                };
+                let c = s.color();
+                crate::RgbaStop {
+                    offset,
+                    color: [
+                        c.red,
+                        c.green,
+                        c.blue,
+                        (255. * s.opacity().get()).round() as u8,
+                    ],
+                }
+            })?;
+    let pattern = page.gradient_pattern(id, base.transform())?;
+    let Some(alpha) = alpha else {
         return draw(page, &pattern);
-    }
-    let alpha = register(page, true)?;
+    };
+    let alpha = page.gradient_pattern(alpha, base.transform())?;
     page.begin_group(super::bounds(rect))?;
     page.fill_pattern(
         &alpha,

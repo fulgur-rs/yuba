@@ -1,4 +1,5 @@
 mod opacity;
+pub use opacity::RgbaStop;
 mod spread;
 use crate::{
     Document, IccProfileId, Page, SpotColor,
@@ -349,7 +350,7 @@ impl<W: Write> Document<W> {
         geometry: GradientGeometry,
         stops: impl Stops,
         spread: GradientSpread,
-        bounds: crate::geom::Rect,
+        bounds: impl Into<Option<crate::geom::Rect>>,
         space: Option<Override>,
     ) -> Result<GradientId> {
         let GradientGeometry { shape, interval } = geometry;
@@ -359,6 +360,9 @@ impl<W: Write> Document<W> {
         if spread == GradientSpread::Pad {
             return self.register_shading(shape, stops, None, space);
         }
+        let bounds = bounds
+            .into()
+            .ok_or_else(|| invalid("missing gradient bounds"))?;
         let periods = spread::Periods::new(shape, spread, bounds)?;
         self.register_shading(periods.shape, stops, Some(periods), space)
     }

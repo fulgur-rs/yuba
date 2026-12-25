@@ -399,3 +399,65 @@ fn dense_groups_reuse_both_borrowed_ramps() -> std::io::Result<()> {
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+fn rgba_layers_share_regular_shadings_and_respect_bounds() -> std::io::Result<()> {
+    use yuba::{RgbaStop, geom::NormalizedF32};
+    let mut doc = Document::new(Vec::new())?;
+    let mut stops = [
+        RgbaStop {
+            offset: NormalizedF32::ZERO,
+            color: [255, 0, 0, 255],
+        },
+        RgbaStop {
+            offset: NormalizedF32::ONE,
+            color: [0, 0, 255, 255],
+        },
+    ];
+    assert_eq!(std::mem::size_of::<RgbaStop>(), 8);
+    let before = doc.stats().objects;
+    assert!(
+        doc.register_rgba_gradient(AXIS, &stops, GradientSpread::Repeat, None)
+            .is_err()
+    );
+    assert!(
+        doc.register_rgba_gradient(AXIS, &[], GradientSpread::Pad, None)
+            .is_err()
+    );
+    assert_eq!(doc.stats().objects, before);
+    let colors = [(0., RED), (1., Color::Rgb(0, 0, 255))];
+    let expected = doc.register_gradient(AXIS, &colors)?;
+    assert_eq!(
+        doc.register_rgba_gradient(AXIS, &stops, GradientSpread::Pad, None)?,
+        (expected, None)
+    );
+    let mut page = doc.start_page(120., 40.)?;
+    stops[0].color[3] = 37;
+    let mask = [(0., Color::Gray(37)), (1., Color::Gray(255))];
+    let expected_mask = page.register_gradient(AXIS, &mask)?;
+    assert_eq!(
+        page.register_rgba_gradient(AXIS, &stops, GradientSpread::Pad, None)?,
+        (expected, Some(expected_mask))
+    );
+    let repeat = GradientSpread::Repeat;
+    let interval = 0.0..0.25;
+    let (color, coverage) =
+        page.register_rgba_gradient(AXIS.interval(interval.clone()), &stops, repeat, None)?;
+    assert_eq!(
+        color,
+        page.register_repeating_gradient(AXIS, interval.clone(), &colors)?
+    );
+    assert_eq!(
+        coverage,
+        Some(page.register_repeating_gradient(AXIS, interval, &mask)?)
+    );
+    let bounds = row(0.);
+    let (color, _) = page.register_rgba_gradient(AXIS, &stops, repeat, Some(bounds))?;
+    assert_eq!(
+        color,
+        page.register_gradient_with_spread(AXIS, &colors, repeat, bounds)?
+    );
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}

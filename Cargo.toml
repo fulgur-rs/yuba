@@ -12,7 +12,7 @@ publish = ["crates-io"]
 [features]
 default = ["text"]
 text = ["dep:harfrust"]
-svg = ["dep:usvg", "dep:resvg", "dep:svgtypes"]
+svg = ["dep:usvg", "dep:resvg", "dep:svgtypes", "dep:cssparser"]
 pdf = ["dep:brotli-decompressor", "dep:lopdf", "dep:weezl"]
 flpdf = ["pdf", "dep:flpdf"]
 verapdf = ["dep:roxmltree", "dep:tempfile"]
@@ -22,6 +22,7 @@ harfrust = { version = "0.16.2", optional = true }
 hashbrown = { version = "0.17", default-features = false }
 iri-string = { version = "0.7", default-features = false }
 svgtypes = { version = "0.16.1", optional = true }
+cssparser = { version = "0.37", optional = true, default-features = false }
 brotli-decompressor = { version = "5", optional = true }
 lopdf = { version = "0.45", optional = true, default-features = false }
 weezl = { version = "0.2.1", optional = true }

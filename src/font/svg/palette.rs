@@ -1,6 +1,7 @@
 // OpenType SVG exposes CPAL entries as --colorN properties. Substitute
 // only color values, never arbitrary CSS, XML, IDs or image references.
 use super::{GlyphLimits, Result, parse};
+use cssparser::{Delimiter, Parser, ParserInput, Token, parse_important};
 use read_fonts::tables::cpal::ColorRecord;
 use std::{fmt::Write, str::FromStr};
 
@@ -46,30 +47,65 @@ fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
     }
 }
 
-pub(super) fn resolve(
-    text: String,
-    colors: &[ColorRecord],
-    mut limits: GlyphLimits,
-) -> Result<String> {
-    if !text.contains("var(") {
-        return Ok(text);
+fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Range<usize>)) {
+    while !css.is_exhausted() {
+        let value = css.parse_until_after::<_, _, ()>(Delimiter::Semicolon, |d| {
+            if !paint(d.expect_ident()?) {
+                return Err(d.new_custom_error(()));
+            }
+            d.expect_colon()?;
+            d.skip_whitespace();
+            let start = d.position();
+            d.expect_function_matching("var")?;
+            // Consume the entire function, including nested fallback functions.
+            d.parse_nested_block(|args| {
+                while args.next().is_ok() {}
+                Ok(())
+            })?;
+            let end = d.position();
+            let _ = d.try_parse(parse_important);
+            Ok(start.byte_index()..end.byte_index())
+        });
+        if let Ok(range) = value {
+            replace(range);
+        }
     }
-    // Selection may wrap the original nodes in defs and append a use.
-    limits.max_nodes = limits.max_nodes.saturating_add(2);
-    let doc = parse(&text, limits)?;
+}
+
+fn resolve_css(value: &str, sheet: bool, colors: &[ColorRecord]) -> Option<String> {
     let mut output = String::new();
     let mut cursor = 0;
-    let mut replace = |end: usize, value: &str| {
-        let value = value.trim_start();
-        let start = end - value.len();
-        let value = value.trim_end();
-        let Some(paint) = color(value, colors) else {
-            return;
-        };
-        // Emit only canonical color tokens. A CSS fallback cannot inject
-        // markup or new resource references into the selected SVG.
-        output.push_str(&text[cursor..start]);
-        match paint {
+    let mut replace = |range: std::ops::Range<usize>| {
+        if let Some(paint) = color(&value[range.clone()], colors) {
+            output.push_str(&value[cursor..range.start]);
+            paint.write(&mut output);
+            cursor = range.end;
+        }
+    };
+    let mut input = ParserInput::new(value);
+    let mut css = Parser::new(&mut input);
+    if sheet {
+        while let Ok(token) = css.next() {
+            if matches!(token, Token::CurlyBracketBlock) {
+                let _ = css.parse_nested_block::<_, _, ()>(|block| {
+                    declarations(block, &mut replace);
+                    Ok(())
+                });
+            }
+        }
+    } else {
+        declarations(&mut css, &mut replace);
+    }
+    if cursor == 0 {
+        return None;
+    }
+    output.push_str(&value[cursor..]);
+    Some(output)
+}
+
+impl Paint {
+    fn write(self, output: &mut String) {
+        match self {
             Paint::Current => output.push_str("currentColor"),
             Paint::Rgba(c) => write!(
                 output,
@@ -78,33 +114,80 @@ pub(super) fn resolve(
             )
             .unwrap(),
         }
-        cursor = start + value.len();
-    };
-    let declarations = |range: std::ops::Range<usize>, replace: &mut dyn FnMut(usize, &str)| {
-        let mut start = range.start;
-        for piece in text[range].split_inclusive(['{', '}', ';']) {
-            let part = piece.strip_suffix(['{', '}', ';']).unwrap_or(piece);
-            if let Some((name, v)) = part.split_once(':')
-                && paint(name.trim())
-            {
-                let value = v.trim_end().strip_suffix("!important").unwrap_or(v);
-                replace(start + name.len() + 1 + value.len(), value);
-            }
-            start += piece.len();
+    }
+}
+
+// CSS is parsed after XML decoding. Escape the changed value for its
+// original XML context, including any quotes decoded from references.
+fn escape(output: &mut String, value: &str, quote: Option<char>) {
+    for ch in value.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' if quote == Some(ch) => output.push_str("&quot;"),
+            '\'' if quote == Some(ch) => output.push_str("&apos;"),
+            '\r' => output.push_str("&#13;"),
+            '\n' | '\t' if quote.is_some() => write!(output, "&#{};", ch as u32).unwrap(),
+            _ => output.push(ch),
         }
-    };
+    }
+}
+
+pub(super) fn resolve(
+    text: String,
+    colors: &[ColorRecord],
+    mut limits: GlyphLimits,
+) -> Result<String> {
+    if !text.contains("var(") && !text.contains("&#") {
+        return Ok(text);
+    }
+    // Selection may wrap the original nodes in defs and append a use.
+    limits.max_nodes = limits.max_nodes.saturating_add(2);
+    let doc = parse(&text, limits)?;
+    let mut output = String::new();
+    let mut cursor = 0;
     for node in doc.descendants() {
         if node.is_element() {
             for attr in node.attributes().filter(|a| a.namespace().is_none()) {
                 let range = attr.range_value();
                 if paint(attr.name()) {
-                    replace(range.end, &text[range]);
-                } else if attr.name() == "style" {
-                    declarations(range, &mut replace);
+                    let Some(paint) = color(attr.value().trim(), colors) else {
+                        continue;
+                    };
+                    output.push_str(&text[cursor..range.start]);
+                    paint.write(&mut output);
+                } else if attr.name() == "style"
+                    && let Some(css) = resolve_css(attr.value(), false, colors)
+                {
+                    output.push_str(&text[cursor..range.start]);
+                    escape(&mut output, &css, Some(text.as_bytes()[range.end] as char));
+                } else {
+                    continue;
                 }
+                cursor = range.end;
             }
-        } else if node.is_text() && node.parent().is_some_and(|n| n.has_tag_name("style")) {
-            declarations(node.range(), &mut replace);
+        } else if node.is_text()
+            && node.parent().is_some_and(|n| n.has_tag_name("style"))
+            && let Some(css) = resolve_css(node.text().unwrap(), true, colors)
+        {
+            // roxmltree merges adjacent text and CDATA but reports only
+            // the first fragment's range. Replace the complete text node.
+            let start = node.range().start;
+            let end = node.next_sibling().map_or_else(
+                || {
+                    let parent = node.parent().unwrap().range();
+                    parent.start + text[parent].rfind("</").unwrap()
+                },
+                |next| next.range().start,
+            );
+            output.push_str(&text[cursor..start]);
+            if text[start..end].starts_with("<![CDATA[") && !css.contains("]]>") {
+                write!(output, "<![CDATA[{css}]]>").unwrap();
+            } else {
+                escape(&mut output, &css, None);
+            }
+            cursor = end;
         }
     }
     if cursor == 0 {
@@ -128,5 +211,47 @@ fn substitute_only_complete_color_values() {
             .replace("var(--color0, red)", "#ff0000ff")
             .replace("var(--color3, currentColor)", "currentColor")
             .replace("var(--color2, green)", "#008000ff")
+    );
+}
+
+#[test]
+fn css_syntax_in_selectors_comments_and_strings_is_not_paint() {
+    let input = r#"<svg><style>[data-x=";fill:var(--color0,red);"] {
+        /* ;stroke:var(--color0,red); */ fill:/* palette */var(--color0,blue) ! important;
+        font-family:';fill:var(--color0,red);'
+    }</style><path style="/* palette */ stroke:var(--color0,blue) !important"/></svg>"#;
+    assert_eq!(
+        resolve(input.into(), &[], GlyphLimits::default()).unwrap(),
+        input.replace("var(--color0,blue)", "#0000ffff")
+    );
+}
+
+#[test]
+fn xml_references_in_paint_and_css_are_decoded_once() {
+    let input = r#"<svg><style>[data-x="&amp;"]{fill:var(--color0, &#114;ed)}</style>
+<path fill="var(--color0, &#114;ed)" style="stroke:var(--color0, &#114;ed);font-family:&quot;a&amp;b&quot;"/></svg>"#;
+    let result = resolve(input.into(), &[], GlyphLimits::default()).unwrap();
+    assert_eq!(
+        result,
+        input.replace("var(--color0, &#114;ed)", "#ff0000ff")
+    );
+    assert_eq!(
+        resolve(
+            r#"<svg fill="v&#97;r(--color0, red)"/>"#.into(),
+            &[],
+            GlyphLimits::default()
+        )
+        .unwrap(),
+        r##"<svg fill="#ff0000ff"/>"##
+    );
+}
+
+#[test]
+fn merged_text_and_cdata_are_replaced_once() {
+    let input = r#"<svg><style><![CDATA[.a{fill:var(--color0,]]>r&#101;d)}<!-- keep --><![CDATA[.b{stroke:var(--color1,blue)}]]></style></svg>"#;
+    let result = resolve(input.into(), &[], GlyphLimits::default()).unwrap();
+    assert_eq!(
+        result,
+        r##"<svg><style><![CDATA[.a{fill:#ff0000ff}]]><!-- keep --><![CDATA[.b{stroke:#0000ffff}]]></style></svg>"##
     );
 }

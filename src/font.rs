@@ -1,5 +1,7 @@
 //! The CID for a glyph is frozen at first use, before subsetting the font.
 mod bitmap;
+mod cache;
+pub use cache::FontSubsetCache;
 mod cluster;
 use cluster::{Cluster, Mapping, Mappings};
 mod color;
@@ -479,6 +481,7 @@ struct VerticalFont {
 }
 
 pub(crate) struct Font {
+    subset_cache: Option<FontSubsetCache>,
     #[cfg(feature = "text")]
     parsed: std::sync::OnceLock<Option<harfrust::Font>>,
     pub(crate) id: FontId,
@@ -612,6 +615,7 @@ impl<W: Write> Document<W> {
         };
         let color = color::Glyphs::new(&face, palette)?;
         self.fonts.push(Font {
+            subset_cache: None,
             #[cfg(feature = "text")]
             parsed: Default::default(),
             color,
@@ -1405,15 +1409,25 @@ impl Font {
         let Some(root) = self.reference.or(vertical) else {
             return Ok(());
         };
-        let axes: Vec<_> = self
-            .axes
-            .iter()
-            .map(|(tag, v)| (subsetter::Tag::new(tag), *v))
-            .collect();
-        let subset =
-            subsetter::subset_with_variations(self.data.as_ref().as_ref(), self.index, &axes, &map)
-                .map_err(|_| invalid("font subsetting failed"))?;
-        let face = Face::parse(&subset, 0).map_err(|_| invalid("invalid subset"))?;
+        let source = self.data.as_ref().as_ref();
+        let build = || {
+            let axes: Vec<_> = self
+                .axes
+                .iter()
+                .map(|(tag, v)| (subsetter::Tag::new(tag), *v))
+                .collect();
+            subsetter::subset_with_variations(source, self.index, &axes, &map)
+                .map_err(|_| invalid("font subsetting failed"))
+        };
+        let (local, shared);
+        let subset = if let Some(cache) = self.subset_cache {
+            shared = cache.subset(source, self.index, &self.axes, &map, build)?;
+            shared.as_slice()
+        } else {
+            local = build()?;
+            local.as_slice()
+        };
+        let face = Face::parse(subset, 0).map_err(|_| invalid("invalid subset"))?;
         // The page bytes have already been streamed. Fail if a future
         // subsetter changes the widths used for relative positioning.
         if let Some(Advances {
@@ -1428,7 +1442,7 @@ impl Font {
             }
         }
         let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
-        let bytes = cff.unwrap_or(&subset);
+        let bytes = cff.unwrap_or(subset);
         let len = i32::try_from(bytes.len()).map_err(|_| invalid("font too large"))?;
         let scale = 1000. / face.units_per_em() as f32;
         let b = face.global_bounding_box();

@@ -1,10 +1,35 @@
 # Text and fonts
 
-[All guides](../README.md#guides) · [Registering fonts](#registering-fonts) · [Text shaping and extraction](#text-shaping-and-extraction) · [Standard 14 fonts](#standard-14-fonts) · [Releasing fonts between sections](#releasing-fonts-between-sections) · [Color glyphs](#color-glyphs) · [Bitmap glyphs](#bitmap-glyphs) · [SVG glyphs](#svg-glyphs)
+[All guides](../README.md#guides) · [Registering fonts](#registering-fonts) · [Batch reuse](#reusing-a-font-subset-across-documents) · [Text shaping and extraction](#text-shaping-and-extraction) · [Standard 14 fonts](#standard-14-fonts) · [Releasing fonts between sections](#releasing-fonts-between-sections) · [Color glyphs](#color-glyphs) · [Bitmap glyphs](#bitmap-glyphs) · [SVG glyphs](#svg-glyphs)
 
 ## Registering fonts
 
 Call `Document::register_font` with an `Arc` containing the original OpenType font, a face index and variation axes. You can also call `page.register_font(data, index, axes)?` after writing part of a page. Both methods share a document-wide registry. Yuba reuses fonts across pages and subsets them to the glyphs used when finalizing the document.
+
+## Reusing a font subset across documents
+
+For a batch of forms or invoices using the same font, create one `FontSubsetCache` per font source and pass it to each document or page. The cache is optional. Ordinary `register_font` calls need no cache.
+
+```rust
+fn invoices(data: yuba::FontData, outputs: Vec<impl std::io::Write>) -> std::io::Result<()> {
+    let cache = yuba::FontSubsetCache::new(data, 256 * 1024);
+    for (number, out) in outputs.into_iter().enumerate() {
+        let mut doc = yuba::Document::new(out)?;
+        let font = doc.register_cached_font(&cache, 0, &[])?;
+        let mut page = doc.start_page(400., 500.)?;
+        page.draw_text(font, 16., [30., 440.], &format!("Invoice {number}"))?;
+        page.finish()?;
+        doc.finish()?;
+    }
+    Ok(())
+}
+```
+
+A hit requires the same face index, variation coordinates and order of first glyph use. Repeating a glyph does not change that order. A new character or a different order can require another subset. For documents with different names or scripts, measure `cache.hits()` before adopting this option. Each document creates its own font handles, character codes and ToUnicode maps.
+
+The cache retains one outline subset. `cache.bytes()` measures the subset buffer capacity and the stored glyph and variation arrays. The byte limit excludes the shared source font, fixed bookkeeping and temporary buffers. An oversized subset is still written. Concurrent workers can clone the cache and may compute separate subsets during simultaneous misses.
+
+Use a separate cache for each trusted batch. The subset and its glyph order can reveal information about a document. Drop all clones and finish the documents to release the cache and its reference to the source font.
 
 ## Text shaping and extraction
 

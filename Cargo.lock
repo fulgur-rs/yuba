@@ -1319,6 +1319,7 @@ dependencies = [
  "flate2",
  "flpdf",
  "fontdb",
+ "gif",
  "harfrust 0.16.2",
  "hashbrown",
  "image",

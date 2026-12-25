@@ -1,3 +1,4 @@
+mod gif_source;
 mod png_source;
 mod stencil;
 mod streams;
@@ -418,6 +419,11 @@ enum PlaneData<'a> {
         bytes: &'a [u8],
         rgb: bool,
     },
+    Indexed {
+        samples: &'a mut dyn Read,
+        palette: &'a [u8],
+        transparent: Option<u8>,
+    },
     Png {
         samples: &'a mut dyn Read,
         bits: u8,
@@ -651,12 +657,17 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
-        let (bits, predictor, palette) = match data {
+        let (bits, predictor, palette, transparent) = match data {
             PlaneData::Png { bits, palette, .. } => {
                 let channels = if palette.is_some() { 1 } else { space.channels };
-                (i32::from(bits), Some(channels), palette)
+                (i32::from(bits), Some(channels), palette, None)
             }
-            _ => (self.depth as i32, None, None),
+            PlaneData::Indexed {
+                palette,
+                transparent,
+                ..
+            } => (8, None, Some(palette), transparent),
+            _ => (self.depth as i32, None, None, None),
         };
         let (id, ()) = writer.stream(
             |dict| {
@@ -687,6 +698,11 @@ impl ImagePlane {
                         dict.pair(Name(b"Mask"), id);
                     }
                     None => {}
+                }
+                if let Some(index) = transparent {
+                    dict.insert(Name(b"Mask"))
+                        .array()
+                        .items([i32::from(index); 2]);
                 }
                 crate::stream_data::filters(dict, ascii, Some(filter));
                 if inverted {
@@ -722,7 +738,9 @@ impl ImagePlane {
                 PlaneData::Png { samples, .. } => {
                     crate::stream_data::copy(samples, out, ascii, false)
                 }
-                PlaneData::Samples(samples) => crate::stream_data::copy(samples, out, ascii, true),
+                PlaneData::Indexed { samples, .. } | PlaneData::Samples(samples) => {
+                    crate::stream_data::copy(samples, out, ascii, true)
+                }
                 PlaneData::Deflated(_) => unreachable!(),
             },
         )?;
@@ -1392,6 +1410,10 @@ impl<W: Write> Document<W> {
             let reader =
                 ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), ImageFormat::Jpeg);
             self.decode_image(&bytes, reader, budget, options)?
+        } else if reader.format() == Some(ImageFormat::Gif)
+            && let Some(image) = self.stream_gif(data, &limits, options)?
+        {
+            image
         } else if reader.format() == Some(ImageFormat::Png)
             && let Some(image) = self.direct_png(data, &limits, options)?
         {

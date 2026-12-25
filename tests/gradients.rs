@@ -897,7 +897,7 @@ fn periodic_gradient_streams_the_calculator_with_hard_stops() -> std::io::Result
     let pdf = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(pdf.matches("/FunctionType 4").count(), 1);
     assert!(pdf.matches('{').count() <= 1025);
-    assert_eq!(pdf.matches("255 -255 0.00048828125 ").count(), 2047);
+    assert_eq!(pdf.matches("255 -255 ").count(), 2047);
     assert!(!pdf.contains(" 0 div "));
     Ok(())
 }
@@ -995,5 +995,86 @@ fn large_periodic_gradient_interpolates_all_channels() -> Result<(), Box<dyn std
             (375, 5, [223, 32, 111]),
         ],
         2,
+    )
+}
+
+fn dense_pad_pdf(ascii: bool) -> std::io::Result<Vec<u8>> {
+    let mut doc = if ascii {
+        Document::new_ascii(BoundedSink(Vec::new()), (1, 4))?
+    } else {
+        Document::with_header(BoundedSink(Vec::new()), (1, 4), false)?
+    };
+    let stops: Vec<_> = (0..=4096)
+        .map(|i| {
+            let t = i as f32 / 4096.;
+            let v = (255. * t).round() as u8;
+            (t, Color::Rgb(255 - v, 0, v))
+        })
+        .collect();
+    let axis = Gradient::Linear([50., 0., 150., 0.]);
+    let linear = doc.register_gradient(axis, &stops)?;
+    assert_eq!(doc.register_gradient(axis, &stops)?, linear);
+    let radial =
+        doc.register_gradient(Gradient::Radial([100., 50., 10., 100., 50., 90.]), &stops)?;
+    let mut page = doc.start_page(200., 120.)?;
+    let rect = |y, h| PathBuilder::from_rect(Rect::from_xywh(0., y, 200., h).unwrap());
+    page.fill_gradient(linear, &rect(100., 20.), FillRule::NonZero)?;
+    page.fill_gradient(radial, &rect(0., 100.), FillRule::NonZero)?;
+    page.finish()?;
+    Ok(doc.finish()?.0)
+}
+
+#[test]
+fn dense_pad_avoids_oversized_pdf14_arrays() -> std::io::Result<()> {
+    for ascii in [false, true] {
+        let bytes = dense_pad_pdf(ascii)?;
+        assert!(!ascii || bytes.is_ascii());
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(pdf.matches("/FunctionType 4").count(), 1);
+        assert_eq!(pdf.matches("/Extend [true true]").count(), 2);
+        assert!(!pdf.contains("/Encode ["));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn dense_pad_preserves_extended_endpoint_colors() -> Result<(), Box<dyn std::error::Error>> {
+    common::check_pixels(
+        dense_pad_pdf(true)?,
+        200,
+        120,
+        &[
+            (10, 10, [255, 0, 0]),
+            (100, 10, [128, 0, 128]),
+            (190, 10, [0, 0, 255]),
+            (100, 70, [255, 0, 0]),
+            (150, 70, [128, 0, 128]),
+            (195, 70, [0, 0, 255]),
+        ],
+        3,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn narrow_final_interval_reaches_the_exact_pad_color() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut stops: Vec<_> = (0..1024)
+        .map(|i| (i as f32 / 1024., Color::Rgb(255, 0, 0)))
+        .collect();
+    stops.push((1. - 1. / 131072., Color::Rgb(255, 0, 0)));
+    stops.push((1., Color::Rgb(0, 0, 255)));
+    let id = doc.register_gradient(Gradient::Linear([10., 0., 40., 0.]), &stops)?;
+    let mut p = doc.start_page(50., 10.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 50., 10.).unwrap());
+    p.fill_gradient(id, &path, FillRule::NonZero)?;
+    p.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        50,
+        10,
+        &[(5, 5, [255, 0, 0]), (45, 5, [0, 0, 255])],
+        0,
     )
 }

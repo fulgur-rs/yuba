@@ -143,17 +143,21 @@ impl<W: Write> Document<W> {
         interval: std::ops::Range<f32>,
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
-        self.register_periodic_gradient(shape, interval, stops, false)
+        self.register_gradient_interval(shape, interval, stops, GradientSpread::Repeat)
     }
 
-    pub(crate) fn register_periodic_gradient(
+    /// Map the stops to an explicit increasing interval in gradient space.
+    /// One unit is a full axis, radius change or counterclockwise turn
+    /// from the starting ray. Pad holds both endpoint colors, Repeat wraps
+    /// and Reflect reverses alternate cycles. The geometry stays fixed.
+    pub fn register_gradient_interval(
         &mut self,
         shape: Gradient,
         interval: std::ops::Range<f32>,
         stops: &[(f32, Color)],
-        reflect: bool,
+        spread: GradientSpread,
     ) -> Result<GradientId> {
-        self.register_shading(shape, stops, Some(periods(shape, interval, reflect)?), None)
+        self.register_shading(shape, stops, Some(periods(shape, interval, spread)?), None)
     }
 
     /// Interpret the stops using a registered ICC profile without changing
@@ -191,7 +195,12 @@ impl<W: Write> Document<W> {
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
         let space = self.gradient_profile(profile, stops.first().map(|s| s.1))?;
-        self.register_shading(shape, stops, Some(periods(shape, interval, false)?), space)
+        self.register_shading(
+            shape,
+            stops,
+            Some(periods(shape, interval, GradientSpread::Repeat)?),
+            space,
+        )
     }
 
     fn gradient_profile(
@@ -273,7 +282,7 @@ impl<W: Write> Document<W> {
         self.register_shading(
             shape,
             stops,
-            Some(periods(shape, interval, false)?),
+            Some(periods(shape, interval, GradientSpread::Repeat)?),
             Some(Override::Ink(ink.reference(self)?)),
         )
     }
@@ -468,7 +477,7 @@ impl<W: Write> Document<W> {
 fn periods(
     shape: Gradient,
     interval: std::ops::Range<f32>,
-    reflect: bool,
+    spread: GradientSpread,
 ) -> Result<spread::Periods> {
     let start = f64::from(interval.start);
     let period = f64::from(interval.end) - start;
@@ -476,11 +485,25 @@ fn periods(
     if !period.is_finite() || !span.is_finite() || span <= 0. {
         return Err(invalid("invalid gradient interval"));
     }
+    let mapping = if spread == GradientSpread::Pad {
+        if !(interval.end - interval.start).is_finite() {
+            return Err(invalid("gradient interval overflow"));
+        }
+        spread::Mapping::Pad {
+            start: interval.start,
+            end: interval.end,
+        }
+    } else {
+        let reflect = spread == GradientSpread::Reflect;
+        spread::Mapping::Periodic {
+            start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
+            span,
+            reflect,
+        }
+    };
     Ok(spread::Periods {
         shape,
-        start: (-start / period).rem_euclid(if reflect { 2. } else { 1. }) as f32,
-        span,
-        reflect,
+        mapping,
         local: None,
     })
 }
@@ -594,6 +617,18 @@ impl<W: Write> Page<'_, W> {
         stops: &[(f32, Color)],
     ) -> Result<GradientId> {
         self.doc.register_repeating_gradient(shape, interval, stops)
+    }
+
+    /// See [Document::register_gradient_interval].
+    pub fn register_gradient_interval(
+        &mut self,
+        shape: Gradient,
+        interval: std::ops::Range<f32>,
+        stops: &[(f32, Color)],
+        spread: GradientSpread,
+    ) -> Result<GradientId> {
+        self.doc
+            .register_gradient_interval(shape, interval, stops, spread)
     }
 
     /// Clip a shading to a path without changing the surrounding graphics state.
@@ -720,9 +755,17 @@ fn shading_key<'a>(
     hash.update(&[count as u8])
         .update(&stops.len().to_le_bytes());
     if let Some(p) = periods {
-        hash.update(&[1, u8::from(p.reflect)])
-            .update(&p.start.to_le_bytes())
-            .update(&p.span.to_le_bytes());
+        let (mode, a, b) = match p.mapping {
+            spread::Mapping::Pad { start, end } => (2, start, end),
+            spread::Mapping::Periodic {
+                start,
+                span,
+                reflect,
+            } => (u8::from(reflect), start, span),
+        };
+        hash.update(&[1, mode])
+            .update(&a.to_le_bytes())
+            .update(&b.to_le_bytes());
         if let Some((_, k)) = p.local {
             hash.update(&[1]).update(&k.to_le_bytes());
         } else if let Gradient::Sweep([_, _, angle]) = shape {

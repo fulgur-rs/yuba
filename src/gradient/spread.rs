@@ -2,7 +2,7 @@ use super::{Gradient, StopColor, invalid};
 use crate::geom::Rect;
 use std::io::{Result, Write};
 
-/// How a linear or radial gradient continues beyond its original interval.
+/// How a gradient continues beyond its original interval.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum GradientSpread {
     #[default]
@@ -13,10 +13,21 @@ pub enum GradientSpread {
 
 pub(super) struct Periods {
     pub shape: Gradient,
-    pub start: f32,
-    pub span: f32,
-    pub reflect: bool,
+    pub mapping: Mapping,
     pub local: Option<([f32; 6], f32)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mapping {
+    Pad {
+        start: f32,
+        end: f32,
+    },
+    Periodic {
+        start: f32,
+        span: f32,
+        reflect: bool,
+    },
 }
 
 fn extend_axis(
@@ -156,9 +167,11 @@ impl Periods {
         }
         Ok(Self {
             shape,
-            start,
-            span,
-            reflect: spread == GradientSpread::Reflect,
+            mapping: Mapping::Periodic {
+                start,
+                span,
+                reflect: spread == GradientSpread::Reflect,
+            },
             local,
         })
     }
@@ -187,8 +200,23 @@ impl Periods {
                 "2 copy abs exch abs add 0 eq {{ pop pop 0 }} {{ exch atan {angle} sub dup 0 lt {{ 360 add }} if 360 div }} ifelse "
             )?;
         }
-        write!(code, "{} mul {} add ", self.span, self.start)?;
-        if self.reflect {
+        let (start, span, reflect) = match self.mapping {
+            Mapping::Pad { start, end } => {
+                // Clamp before division so even a narrow interval has exact
+                // endpoint colors and no large out-of-range quotient.
+                return write!(
+                    code,
+                    "dup {start} le {{ pop 0 }} {{ dup {end} ge {{ pop 1 }} {{ {start} sub {end} {start} sub div }} ifelse }} ifelse "
+                );
+            }
+            Mapping::Periodic {
+                start,
+                span,
+                reflect,
+            } => (start, span, reflect),
+        };
+        write!(code, "{span} mul {start} add ")?;
+        if reflect {
             // Triangle wave, including negative coordinates. No conversion
             // to an integer or modulo operation with a signed remainder.
             code.write_all(b"dup 2 div floor 2 mul sub 1 sub abs 1 exch sub ")?;

@@ -1,4 +1,53 @@
-//! Streaming PDF generation for non-seekable output.
+//! Stream a PDF to any synchronous [`std::io::Write`], including a pipe.
+//!
+//! # Write pages as input arrives
+//!
+//! This example reads one bar width at a time. It flushes each page before
+//! asking the iterator for the next value. For a buffered file, you can omit
+//! the per-page flush to batch writes.
+//!
+//! ```
+//! use std::io::{self, Write};
+//! use yuba::Document;
+//!
+//! fn report(out: impl Write, widths: impl IntoIterator<Item = f32>) -> io::Result<()> {
+//!     let mut doc = Document::new(out)?;
+//!     for width in widths {
+//!         let mut page = doc.start_page(400., 200.)?;
+//!         page.content().rect(50., 80., width, 40.).fill_nonzero();
+//!         page.finish()?;
+//!         doc.flush()?;
+//!     }
+//!     doc.finish()?.flush()
+//! }
+//!
+//! let mut pdf = Vec::new();
+//! report(&mut pdf, [100., 200., 300.])?;
+//! assert!(pdf.starts_with(b"%PDF-"));
+//! # Ok::<(), io::Error>(())
+//! ```
+//!
+//! [`Page::finish`] commits a page. [`Document::finish`] writes the remaining
+//! resources, index and trailer. A reader may need that trailer to display
+//! the document. If a write fails, discard the partial output.
+//!
+//! # Choosing an API
+//!
+//! - Use [`Page::content`] for PDF operators and [`paint`] for styled paths.
+//! - Register a font with [`Document::register_font`] and supply positioned
+//!   glyphs to [`Page::draw_glyphs`], or enable `text` (on by default) for shaping.
+//! - Link to a later page with [`Document::reserve_destination`] and
+//!   [`Page::resolve_destination`].
+//! - Build a logical reading order with [`Document::tag`] and [`Page::begin_tag`].
+//!   See [`validation`] for PDF/A and PDF/UA conformance checks.
+//! - Inspect retained resources and index size with [`Document::stats`].
+//!
+//! # Optional inputs and validation
+//!
+//! Enable `svg` to draw resolved SVG trees. Enable `pdf` to import page
+//! artwork from trusted PDFs, or `flpdf` to also read it on demand from a
+//! seekable input. The output remains forward-only. The `verapdf` feature
+//! provides an adapter for a separately installed veraPDF executable.
 mod attachment;
 mod cache;
 mod name_tree;
@@ -274,6 +323,7 @@ pub struct Document<W: Write> {
     images: image::Images,
 }
 impl<W: Write> Document<W> {
+    /// Start a PDF 1.7 document on a forward-only writer.
     pub fn new(out: W) -> Result<Self> {
         Self::with_version(out, PdfVersion::default())
     }
@@ -483,6 +533,8 @@ impl<W: Write> Document<W> {
     pub fn allows_transparency(&self) -> bool {
         !(self.archival && self.version() == (1, 4))
     }
+    /// Write pending resources, the index and the trailer, then return the writer.
+    /// Flush the returned writer to propagate any buffered output errors.
     pub fn finish(self) -> Result<W> {
         self.finish_with(None, |_| {})
     }

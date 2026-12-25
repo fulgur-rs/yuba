@@ -9,6 +9,9 @@ keywords = ["pdf", "streaming", "graphics"]
 categories = ["graphics", "rendering"]
 publish = ["crates-io"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["text"]
 text = ["dep:harfrust"]

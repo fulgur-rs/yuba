@@ -1989,3 +1989,75 @@ fn strided_children_count_toward_pdf14_array_limits() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mixed_tag_runs_keep_page_marks_and_child_order() -> Result<(), Box<dyn std::error::Error>> {
+    for prefix in [0, 3] {
+        let mut doc = Document::new(Vec::new())?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
+        for _ in 0..prefix {
+            let child = doc.tag(Some(&paragraph), Tag::new(Role::Span))?;
+            doc.close_tag(&child)?;
+        }
+        for _ in 0..3 {
+            let mut page = doc.start_page(100., 100.)?;
+            page.begin_tag(&paragraph)?;
+            page.end_mark()?;
+            for i in 0..1024 {
+                let span = page.tag(&paragraph, Tag::new(Role::Span))?;
+                if i < 512 {
+                    let nested = page.tag(&span, Tag::new(Role::Span))?;
+                    page.close_tag(&nested)?;
+                }
+                page.close_tag(&span)?;
+            }
+            page.begin_tag(&paragraph)?;
+            page.end_mark()?;
+            page.finish()?;
+        }
+        let bytes = doc.stats().open_tag_child_bytes;
+        assert!(bytes < 1024, "retained {bytes} bytes");
+        doc.close_tag(&paragraph)?;
+        assert_eq!(doc.stats().open_tag_child_bytes, 0);
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(doc.finish()?),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let children = pdf
+            .root_handle()?
+            .try_get_key(b"/StructTreeRoot")?
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?
+            .try_get_key(b"/K")?;
+        assert_eq!(children.try_get_array_n_items()?, prefix + 3 * 1026);
+        let mut prev = 0;
+        for p in 0..3 {
+            let base = (prefix + p * 1026) as i64;
+            for (index, mcid) in [(base, 0), (base + 1025, 1)] {
+                assert_eq!(
+                    children
+                        .try_get_array_item(index)?
+                        .try_get_key(b"/MCID")?
+                        .try_get_int_value()?,
+                    mcid
+                );
+            }
+            for i in 1..=1024 {
+                let item = children.try_get_array_item(base + i)?;
+                let number = item.object_ref().unwrap().number;
+                assert!(number > prev);
+                if i > 1 {
+                    assert_eq!(number - prev, if i <= 513 { 2 } else { 1 });
+                }
+                prev = number;
+            }
+        }
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

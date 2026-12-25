@@ -264,7 +264,9 @@ fn check_tags(data: &[u8]) -> Result<()> {
 
 impl<W: Write> Document<W> {
     /// Embed a gray, RGB or CMYK ICC profile once. The source buffer can be
-    /// released after registration. Checks header fields, tag bounds,
+    /// released after registration. Large profiles stream directly to the
+    /// output during registration, including in ASCII mode.
+    /// Checks header fields, tag bounds,
     /// signature uniqueness and overlapping data ranges,
     /// leaving the validity of the color transforms to the profile provider.
     pub fn register_icc_profile(&mut self, data: &[u8]) -> Result<IccProfileId> {
@@ -288,12 +290,11 @@ impl<W: Write> Document<W> {
             return Ok(key);
         }
         check_tags(data)?;
-        let stream = self.writer.stream_data(data)?;
+        i32::try_from(data.len()).map_err(|_| invalid("stream too long"))?;
         let id = self.reserve()?;
-        self.object(id, |chunk| {
-            let mut profile = chunk.icc_profile(id, stream.bytes());
-            profile.n(channels.into());
-            stream.filters(&mut profile, None);
+        self.writer.write_payload(id, data, false, |dict, ascii| {
+            dict.pair(Name(b"N"), i32::from(channels));
+            crate::stream_data::filters(dict, ascii, None);
         })?;
         self.profiles.entries.insert(key, (id, output));
         Ok(key)

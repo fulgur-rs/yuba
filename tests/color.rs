@@ -211,23 +211,38 @@ fn cmyk_output_and_icc_references() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     let path = std::env::var("YUBA_TEST_CMYK")
         .unwrap_or_else(|_| "/usr/share/ghostscript/iccprofiles/default_cmyk.icc".into());
-    let bytes = std::fs::read(&path)?;
-    let mut doc = Document::new(Vec::new())?;
-    let id = doc.register_icc_profile(&bytes)?;
-    drop(bytes);
-    assert_eq!(id.channels(), 4);
-    doc.set_default_profile(id)?;
-    doc.set_output_intent(id, OutputIntentSubtype::PDFX, "Custom", Some("CMYK"))?;
-    let image = doc.register_pixels(1, 1, PixelFormat::Cmyk, &[0, 255, 255, 0])?;
-    let mut page = doc.start_page(50., 50.)?;
-    page.draw_image(image, PageBox::new(0., 0., 50., 50.))?;
-    page.finish()?;
-    let bytes = doc.finish()?;
-    let text = String::from_utf8_lossy(&bytes);
-    check_profiles(&bytes, 1, &[(b"/DefaultCMYK", 4, &std::fs::read(path)?)])?;
-    assert!(!text.contains("/DeviceCMYK"));
+    let cmyk = |ascii| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(&path)?;
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        let id = doc.register_icc_profile(&bytes)?;
+        drop(bytes);
+        assert_eq!(id.channels(), 4);
+        doc.set_default_profile(id)?;
+        doc.set_output_intent(id, OutputIntentSubtype::PDFX, "Custom", Some("CMYK"))?;
+        let image = doc.register_pixels(1, 1, PixelFormat::Cmyk, &[0, 255, 255, 0])?;
+        let mut page = doc.start_page(50., 50.)?;
+        page.draw_image(image, PageBox::new(0., 0., 50., 50.))?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        let text = String::from_utf8_lossy(&bytes);
+        check_profiles(&bytes, 1, &[(b"/DefaultCMYK", 4, &std::fs::read(&path)?)])?;
+        assert!(!text.contains("/DeviceCMYK"));
+        if ascii {
+            assert!(bytes.is_ascii());
+        }
+        Ok(bytes)
+    };
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("managed.pdf");
-    for bytes in [bytes, managed(1, true)?, managed(1, false)?] {
+    for bytes in [
+        cmyk(false)?,
+        cmyk(true)?,
+        managed(1, true)?,
+        managed(1, false)?,
+    ] {
         std::fs::write(&path, bytes)?;
         let output = Command::new("qpdf")
             .args(["--suppress-recovery", "--check"])
@@ -461,5 +476,52 @@ fn rendering_intents_are_scoped_without_declaring_an_output_condition()
             "Q"
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn large_profiles_stream_in_bounded_writes() -> Result<(), Box<dyn std::error::Error>> {
+    struct Sink(Vec<u8>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(bytes.len() <= 64 * 1024, "write of {} bytes", bytes.len());
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Pad a fixture to exercise transfer and decoding, independent of system profiles.
+    let mut bytes = SRGB.to_vec();
+    let size = 256_u32 * 1024;
+    bytes.resize(size as usize, 0xab);
+    bytes[..4].copy_from_slice(&size.to_be_bytes());
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(Sink(Vec::new()), (1, 7))?
+        } else {
+            Document::new(Sink(Vec::new()))?
+        };
+        let id = doc.register_icc_profile(&bytes)?;
+        let objects = doc.stats().objects;
+        assert_eq!(doc.register_icc_profile(&bytes)?, id);
+        assert_eq!(doc.stats().objects, objects);
+        doc.set_default_profile(id)?;
+        doc.set_output_intent(id, OutputIntentSubtype::PDFA, "Custom", None)?;
+        doc.start_page(50., 50.)?.finish()?;
+        let pdf = doc.finish()?.0;
+        if ascii {
+            assert!(pdf.is_ascii());
+        }
+        check_profiles(&pdf, 1, &[(b"/DefaultRGB", 3, &bytes)])?;
+    }
+    let mut short = vec![0; 20 * 1024];
+    let mut doc = Document::new(short.as_mut_slice())?;
+    let err = doc.register_icc_profile(&bytes).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    assert!(doc.finish().is_err());
     Ok(())
 }

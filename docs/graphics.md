@@ -114,7 +114,7 @@ Call `Transparency::mask` with a group and either `MaskType::Alpha` or `MaskType
 
 Call `doc.use_srgb()?` before drawing or registering images to use built-in ICC profiles for RGB and gray. Pages, forms and patterns share profiles. Alpha stays outside color conversion.
 
-Register custom Gray, RGB or CMYK profiles with `let id = doc.register_icc_profile(&bytes)?;`. Yuba checks header and tag bounds and rejects duplicate signatures and partial overlaps. Tags may share identical data ranges. Verify color transform accuracy with the profile provider. Release the buffer after registration.
+Register custom Gray, RGB or CMYK profiles with `let id = doc.register_icc_profile(&bytes)?;`. Yuba checks header and tag bounds and rejects duplicate signatures and partial overlaps. Tags may share identical data ranges. Verify color transform accuracy with the profile provider. Large profiles stream to the output in blocks during registration, including in ASCII mode. You can release the buffer once registration returns.
 
 Assigning a profile leaves pixel values unchanged. Labeling Adobe RGB data as sRGB can change its appearance. For sRGB delivery, convert the pixels before registration and assign the destination profile. Output intents also leave pixel values unchanged.
 

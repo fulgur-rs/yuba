@@ -351,14 +351,15 @@ pub struct Surface<'a> {
     stack: Vec<Transform>,
 }
 impl<'a> Surface<'a> {
-    pub(crate) fn new(content: &'a mut Content, media: Rect) -> Self {
-        let ctm = Transform::from_row(1., 0., 0., -1., media.x1, media.y2);
-        content.save_state().transform(matrix(ctm));
+    pub(crate) fn new(content: &'a mut Content, media: Rect, parent: Transform) -> Self {
+        let local = Transform::from_row(1., 0., 0., -1., media.x1, media.y2);
+        // The enclosing scope has already emitted its transform.
+        content.save_state().transform(matrix(local));
         Self {
             content,
             fill: Some(Color::Gray(0).into()),
             stroke: None,
-            ctm,
+            ctm: parent.pre_concat(local),
             stack: Vec::new(),
         }
     }
@@ -394,6 +395,10 @@ impl<'a> Surface<'a> {
         draw_rects(self.content, rects, self.fill, self.stroke.as_ref());
         Ok(())
     }
+    /// Map surface coordinates into the current page or group. Includes
+    /// enclosing [page transforms](crate::Page::with_transform), the top-left
+    /// origin and active surface transforms. Excludes raw content operators,
+    /// page rotation and any later placement of the group.
     pub fn ctm(&self) -> Transform {
         self.ctm
     }

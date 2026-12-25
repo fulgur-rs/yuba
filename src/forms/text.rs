@@ -6,15 +6,16 @@ use pdf_writer::{
     writers::Field,
 };
 use std::{
+    borrow::Cow,
     io::{Result, Write},
     sync::Arc,
 };
 
-/// Single-line field with one or more widgets.
+/// Text field with one or more widgets.
 #[derive(Clone, Debug)]
 pub struct TextField(Handle, Arc<Spec>);
 
-/// Single-line field values and editing policy. The widget initially
+/// Text field values and editing policy. The widget initially
 /// displays `value`. Borrowed strings are needed only during registration.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextFieldOptions<'a> {
@@ -45,6 +46,33 @@ pub enum FieldFont {
 }
 
 impl FieldFont {
+    pub(super) fn resource(self, doc: &mut Document<impl Write>) -> Result<Ref> {
+        match self {
+            Self::Standard(face) => doc.standard_font(face),
+            #[cfg(feature = "text")]
+            Self::Embedded(id) => doc.fonts[id.slot].resource(&mut doc.writer),
+        }
+    }
+
+    pub(super) fn draw_line(
+        self,
+        page: &mut Page<'_, impl Write>,
+        size: f32,
+        y: f32,
+        line: &str,
+    ) -> Result<()> {
+        if !line.is_empty() {
+            match self {
+                Self::Standard(face) => page.draw_standard_text(face, size, [2., y], line)?,
+                #[cfg(feature = "text")]
+                Self::Embedded(id) => {
+                    page.draw_text(id, size, [2., y], line)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_active(self, _doc: &Document<impl Write>) -> Result<()> {
         #[cfg(feature = "text")]
         if let Self::Embedded(id) = self
@@ -59,6 +87,7 @@ impl FieldFont {
 #[derive(Debug)]
 struct Spec {
     value: Box<str>,
+    multiline: bool,
     size: f32,
     font: FieldFont,
     key: String,
@@ -86,6 +115,7 @@ impl Spec {
             f.text_max_len(len as i32);
         }
         let mut flags = FieldFlags::empty();
+        flags.set(FieldFlags::MULTILINE, self.multiline);
         flags.set(FieldFlags::READ_ONLY, options.read_only);
         flags.set(FieldFlags::REQUIRED, options.required);
         flags.set(FieldFlags::NO_EXPORT, options.no_export);
@@ -99,6 +129,23 @@ impl Spec {
             f.field_flags(flags);
         }
     }
+}
+
+// A CRLF pair is one field character. Keep canonical input borrowed.
+fn normalize(value: &str) -> Cow<'_, str> {
+    if !value.contains('\n') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut parts = value.split('\n');
+    let mut prev = parts.next().unwrap();
+    for next in parts {
+        out.push_str(prev.strip_suffix('\r').unwrap_or(prev));
+        out.push('\r');
+        prev = next;
+    }
+    out.push_str(prev);
+    Cow::Owned(out)
 }
 
 impl<W: Write> Document<W> {
@@ -137,7 +184,34 @@ impl<W: Write> Document<W> {
         size: f32,
         options: TextFieldOptions<'_>,
     ) -> Result<TextField> {
-        let value = options.value;
+        self.define_text_field(parent, name, label, (font, size), options, false)
+    }
+
+    /// Define a top-aligned text field with explicit line breaks. CR, LF and
+    /// CRLF each count as one character and are stored as CR. The initial
+    /// appearance uses 1.25 times the font size as line spacing and clips
+    /// long lines without wrapping. Use [Page::text_field] for placement.
+    pub fn multiline_text_field(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        label: &str,
+        font: FieldFont,
+        size: f32,
+        options: TextFieldOptions<'_>,
+    ) -> Result<TextField> {
+        self.define_text_field(parent, name, label, (font, size), options, true)
+    }
+
+    fn define_text_field(
+        &mut self,
+        parent: Option<&FieldGroup>,
+        name: &str,
+        label: &str,
+        (font, size): (FieldFont, f32),
+        options: TextFieldOptions<'_>,
+        multiline: bool,
+    ) -> Result<TextField> {
         if label.trim().is_empty()
             || !crate::writer::encodable_coordinate(size)
             || size <= 0.
@@ -145,20 +219,35 @@ impl<W: Write> Document<W> {
                 .max_len
                 .is_some_and(|n| n == 0 || n > i32::MAX as u32)
         {
-            return Err(invalid("invalid single-line field"));
+            return Err(invalid("invalid text field"));
         }
-        for line in std::iter::once(value).chain(options.default_value) {
-            if line
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-                || options
-                    .max_len
-                    .is_some_and(|n| line.chars().count() > n as usize)
+        let canonical = |s| {
+            if multiline {
+                normalize(s)
+            } else {
+                Cow::Borrowed(s)
+            }
+        };
+        let value = canonical(options.value);
+        let reset = options.default_value.map(canonical);
+        let options = TextFieldOptions {
+            default_value: reset.as_deref(),
+            ..options
+        };
+        for line in std::iter::once(value.as_ref()).chain(options.default_value) {
+            if line.chars().any(|c| {
+                (c.is_control() && !(multiline && c == '\r'))
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+            }) || options
+                .max_len
+                .is_some_and(|n| line.chars().count() > n as usize)
             {
-                return Err(invalid("invalid single-line value"));
+                return Err(invalid("invalid text field value"));
             }
             if matches!(font, FieldFont::Standard(_))
-                && line.chars().any(|c| crate::standard::encode(c).is_none())
+                && line
+                    .chars()
+                    .any(|c| c != '\r' && crate::standard::encode(c).is_none())
             {
                 return Err(invalid("editable field requires WinAnsi text"));
             }
@@ -190,18 +279,26 @@ impl<W: Write> Document<W> {
                 if face.bitmap_only() {
                     return Err(invalid("field requires an outline font"));
                 }
-                run = Some(crate::text::ShapedRun::new(
-                    &self.plans,
-                    face,
-                    size,
-                    value,
-                    Default::default(),
-                )?);
+                for line in value.split('\r').filter(|line| !line.is_empty()) {
+                    let shaped = crate::text::ShapedRun::new(
+                        &self.plans,
+                        face,
+                        size,
+                        line,
+                        Default::default(),
+                    )?;
+                    // Retain the single-line fast path. Multi-line appearances
+                    // shape only the visible rows again at placement time.
+                    if !multiline {
+                        run = Some(shaped);
+                    }
+                }
                 face.key.clone()
             }
         };
         let spec = Spec {
-            value: value.into(),
+            value: value.into_owned().into_boxed_str(),
+            multiline,
             font,
             size,
             key,
@@ -226,6 +323,17 @@ impl<W: Write> Page<'_, W> {
         spec.font.check_active(self.doc)?;
         self.variable_widget(&field.0, area, tag, &spec.key, |form, [_, h]| {
             let (size, font, value) = (spec.size, spec.font, spec.value.as_ref());
+            if spec.multiline {
+                let resource = font.resource(form.doc)?;
+                for (index, line) in value.split('\r').enumerate() {
+                    let top = h - index as f32 * (size * 1.25);
+                    if top <= 0. {
+                        break;
+                    }
+                    font.draw_line(form, size, top - size, line)?;
+                }
+                return Ok(resource);
+            }
             let origin = [2., (h - size * 0.7) * 0.5];
             let resource = match font {
                 FieldFont::Standard(face) => {

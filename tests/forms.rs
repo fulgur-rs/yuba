@@ -413,6 +413,19 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
         16.,
         options,
     )?;
+    let address = doc.multiline_text_field(
+        None,
+        "address",
+        "住所",
+        FieldFont::Embedded(font),
+        14.,
+        yuba::TextFieldOptions {
+            value: "大阪府\r\n堺市",
+            default_value: Some("大阪府\n堺市"),
+            max_len: Some(6),
+            ..Default::default()
+        },
+    )?;
     let items = [
         yuba::ChoiceItem::new("東京都").export("13"),
         yuba::ChoiceItem::new("北海道").export("01"),
@@ -440,6 +453,17 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     page.choice_field(&choice, PageBox::new(10., 50., 180., 80.), Some(&region))?;
     page.text_field(&field, PageBox::new(10., 10., 180., 40.), Some(&tag))?;
     page.finish()?;
+    doc.flush()?;
+    let mut address_tag = Tag::new(Role::Form);
+    address_tag.alt = Some("住所".into());
+    let address_tag = doc.tag(Some(&root), address_tag)?;
+    let mut page = doc.start_page(200., 100.)?;
+    page.text_field(
+        &address,
+        PageBox::new(10., 10., 180., 80.),
+        Some(&address_tag),
+    )?;
+    page.finish()?;
     doc.finish_fonts()?;
     assert_eq!(doc.stats().fonts, 0);
     let (pdf, errors) = doc.finish_checked(
@@ -455,6 +479,7 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains("/Ff 1"));
     assert!(text.contains("/Ff 3"));
+    assert!(text.contains("/Ff 4097"));
     let file = tempfile::NamedTempFile::new()?;
     std::fs::write(file.path(), pdf)?;
     assert!(
@@ -471,7 +496,9 @@ fn tagged_japanese_text_field() -> Result<(), Box<dyn std::error::Error>> {
     assert!(result.status.success());
     let extracted = String::from_utf8(result.stdout)?;
     assert!(
-        extracted.contains("京都") && extracted.contains("北海道"),
+        extracted.contains("京都")
+            && extracted.contains("北海道")
+            && extracted.contains("大阪府\n堺市"),
         "{extracted}"
     );
     Ok(())
@@ -840,6 +867,123 @@ fn operand_boundary_in_widget_rect() -> std::io::Result<()> {
     page.checkbox(&field, area(), None)?;
     page.finish()?;
     assert_eq!(doc.stats().widgets, 1);
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn multiline_values_and_visible_rows() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldFont, StandardFont, TextFieldOptions};
+    let mut doc = Document::new(Vec::new())?;
+    let font = FieldFont::Standard(StandardFont::Helvetica);
+    let options = TextFieldOptions {
+        value: "One\r\n\nTwo\rLast",
+        default_value: Some("Reset\nHere"),
+        max_len: Some(13),
+        required: true,
+        ..Default::default()
+    };
+    let before = doc.stats().bytes_written;
+    for bad in [
+        TextFieldOptions {
+            max_len: Some(12),
+            ..options
+        },
+        TextFieldOptions {
+            default_value: Some("bad\n\t"),
+            ..options
+        },
+        TextFieldOptions {
+            value: "ok\n水",
+            ..options
+        },
+    ] {
+        assert!(
+            doc.multiline_text_field(None, "notes", "Notes", font, 10., bad)
+                .is_err()
+        );
+        assert_eq!(doc.stats().bytes_written, before);
+    }
+    let field = doc.multiline_text_field(None, "notes", "Notes", font, 10., options)?;
+    for h in [25., 25., 36., 60.] {
+        let mut page = doc.start_page(200., 100.)?;
+        page.text_field(&field, PageBox::new(0., 0., 140., h), None)?;
+        page.finish()?;
+        doc.flush()?;
+    }
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let field = pdf
+        .root_handle()?
+        .try_get_key(b"/AcroForm")?
+        .try_get_key(b"/Fields")?
+        .try_get_array_item(0)?;
+    assert_eq!(field.try_get_key(b"/Ff")?.try_get_int_value()?, 4096 | 2);
+    assert_eq!(
+        field.try_get_key(b"/V")?.try_get_utf8_value()?,
+        b"One\r\rTwo\rLast"
+    );
+    assert_eq!(
+        field.try_get_key(b"/DV")?.try_get_utf8_value()?,
+        b"Reset\rHere"
+    );
+    let kids = field.try_get_key(b"/Kids")?;
+    let mut first = None;
+    for i in 0..4 {
+        let ap = kids
+            .try_get_array_item(i)?
+            .try_get_key(b"/AP")?
+            .try_get_key(b"/N")?;
+        let id = ap.object_ref().unwrap();
+        assert_eq!(id == *first.get_or_insert(id), i < 2);
+        let data = ap.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+        let text = std::str::from_utf8(&data)?;
+        assert!(text.contains("(One)"), "{text}");
+        assert_eq!(text.contains("(Two)"), i >= 2, "{text}");
+        assert_eq!(text.contains("(Last)"), i == 3, "{text}");
+    }
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[cfg(feature = "text")]
+#[test]
+#[ignore = "requires Noto Sans CJK"]
+fn multiline_subset_tracks_only_placed_rows() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{FieldFont, TextFieldOptions};
+    let mut doc = Document::new(Vec::new())?;
+    let data = std::sync::Arc::new(std::fs::read(
+        std::env::var_os("YUBA_TEST_FONT")
+            .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
+    )?);
+    let font = FieldFont::Embedded(doc.register_font(data, 0, &[])?);
+    let mut define = |value| {
+        doc.multiline_text_field(
+            None,
+            "notes",
+            "備考",
+            font,
+            12.,
+            TextFieldOptions {
+                value,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(define("東\n\u{10fffd}").is_err());
+    let field = define("\n東\n京\n都")?;
+    for (height, count) in [(15., 0), (30., 1), (45., 2)] {
+        let mut page = doc.start_page(200., 100.)?;
+        page.text_field(&field, PageBox::new(0., 0., 120., height), None)?;
+        page.finish()?;
+        doc.flush()?;
+        assert_eq!(doc.stats().glyphs, count);
+    }
     doc.finish()?;
     Ok(())
 }

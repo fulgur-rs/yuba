@@ -438,29 +438,12 @@ impl<W: Write> Page<'_, W> {
         spec.font.check_active(self.doc)?;
         let size = spec.size;
         self.variable_widget(&field.0, area, tag, &spec.key, |form, [w, h]| {
-            let resource = match spec.font {
-                FieldFont::Standard(face) => form.doc.standard_font(face)?,
-                #[cfg(feature = "text")]
-                FieldFont::Embedded(id) => {
-                    form.doc.fonts[id.slot].resource(&mut form.doc.writer)?
-                }
-            };
-            let draw = |page: &mut Page<'_, W>, line: &str, y: f32| -> Result<()> {
-                if !line.is_empty() {
-                    match spec.font {
-                        FieldFont::Standard(face) => {
-                            page.draw_standard_text(face, size, [2., y], line)?;
-                        }
-                        #[cfg(feature = "text")]
-                        FieldFont::Embedded(id) => {
-                            page.draw_text(id, size, [2., y], line)?;
-                        }
-                    }
-                }
-                Ok(())
-            };
+            let resource = spec.font.resource(form.doc)?;
             match &spec.display {
-                Display::Combo(label) => draw(form, label, (h - size * 0.7) * 0.5)?,
+                Display::Combo(label) => {
+                    spec.font
+                        .draw_line(form, size, (h - size * 0.7) * 0.5, label)?
+                }
                 Display::List(items, top, indices) => {
                     let height = size * 1.25;
                     for (i, item) in items.iter().enumerate() {
@@ -475,7 +458,7 @@ impl<W: Write> Page<'_, W> {
                                 .fill_nonzero()
                                 .set_fill_gray(0.);
                         }
-                        draw(form, item.label, upper - size)?;
+                        spec.font.draw_line(form, size, upper - size, item.label)?;
                     }
                 }
             }

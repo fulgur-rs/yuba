@@ -103,6 +103,17 @@ impl<W: Write> Page<'_, W> {
 }
 
 impl Defaults {
+    // Luminosity masks blend in the document RGB space. Match that space
+    // when color management could remap a gray sample's tone response.
+    // Unmanaged masks can keep the compact single-channel shading.
+    pub(crate) fn mask_sample(self, alpha: u8) -> Color {
+        if self.gray.is_some() || self.rgb.is_some() {
+            Color::Rgb(alpha, alpha, alpha)
+        } else {
+            Color::Gray(alpha)
+        }
+    }
+
     pub fn resources(
         self,
         resources: &mut Resources<'_>,

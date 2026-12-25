@@ -67,6 +67,8 @@ let fade = page.create_gradient_group(
 page.draw_group(&fade)?;
 ```
 
+For a specific ICC color space, pass its registered profile before the same arguments to `page.create_icc_gradient_group`. For a single printing ink, call `page.create_spot_gradient_group(&ink, shape, &stops, spread, bounds)` with `(position, tint, opacity)` stops. Tint and opacity are independent bytes. A zero tint paints the paper color and a zero opacity reveals the background.
+
 A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
 
 ### Paint caches

@@ -25,8 +25,14 @@ enum Paint {
 
 fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
     let args = value.strip_prefix("var(")?.strip_suffix(')')?;
-    let (key, fallback) = args.split_once(',').unwrap_or((args, ""));
-    let index = key.trim().strip_prefix("--color")?;
+    // Comments around the custom property can themselves contain commas.
+    let mut input = ParserInput::new(args);
+    let mut css = Parser::new(&mut input);
+    let key = css.expect_ident_cloned().ok()?;
+    let index = key.strip_prefix("--color")?;
+    if !css.is_exhausted() {
+        css.expect_comma().ok()?;
+    }
     if (index == "0" || !index.starts_with('0'))
         && index.bytes().all(|b| b.is_ascii_digit())
         && let Ok(i) = index.parse::<usize>()
@@ -39,12 +45,29 @@ fn color(value: &str, colors: &[ColorRecord]) -> Option<Paint> {
             c.alpha(),
         )));
     }
-    let fallback = fallback.trim();
+    // Accept one color token or function, excluding surrounding comments.
+    css.skip_whitespace();
+    let start = css.position();
+    if matches!(css.next().ok()?, Token::Function(_)) {
+        consume_arguments(&mut css).ok()?;
+    }
+    let fallback = css.slice_from(start);
+    css.expect_exhausted().ok()?;
     if fallback.eq_ignore_ascii_case("currentColor") {
         Some(Paint::Current)
     } else {
         svgtypes::Color::from_str(fallback).ok().map(Paint::Rgba)
     }
+}
+
+// Include nested functions when slicing out a var() or rgb() value.
+fn consume_arguments<'i>(
+    css: &mut Parser<'i, '_>,
+) -> std::result::Result<(), cssparser::ParseError<'i, ()>> {
+    css.parse_nested_block(|args| {
+        while args.next().is_ok() {}
+        Ok(())
+    })
 }
 
 fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Range<usize>)) {
@@ -57,11 +80,7 @@ fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Ran
             d.skip_whitespace();
             let start = d.position();
             d.expect_function_matching("var")?;
-            // Consume the entire function, including nested fallback functions.
-            d.parse_nested_block(|args| {
-                while args.next().is_ok() {}
-                Ok(())
-            })?;
+            consume_arguments(d)?;
             let end = d.position();
             let _ = d.try_parse(parse_important);
             Ok(start.byte_index()..end.byte_index())
@@ -253,5 +272,21 @@ fn merged_text_and_cdata_are_replaced_once() {
     assert_eq!(
         result,
         r##"<svg><style><![CDATA[.a{fill:#ff0000ff}]]><!-- keep --><![CDATA[.b{stroke:#0000ffff}]]></style></svg>"##
+    );
+}
+
+#[test]
+fn comments_in_palette_arguments() {
+    let colors = [ColorRecord {
+        blue: 3,
+        green: 2,
+        red: 1,
+        alpha: 255,
+    }];
+    let xml =
+        r#"<svg fill="var(/*a,b*/--color0/**/,red)" style="stroke:var(--color1,/**/blue/**/)"/>"#;
+    assert_eq!(
+        resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
+        r##"<svg fill="#010203ff" style="stroke:#0000ffff"/>"##
     );
 }

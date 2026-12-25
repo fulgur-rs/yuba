@@ -111,7 +111,28 @@ impl<'a> Face<'a> {
     }
 
     pub(super) fn glyph_index(&self, ch: char) -> Option<u16> {
-        self.font.charmap().map(ch)?.to_u32().try_into().ok()
+        self.nominal(&self.font.charmap(), ch)?
+            .to_u32()
+            .try_into()
+            .ok()
+    }
+
+    // Skrifa selects format 4 or 12. Older fonts may have only a
+    // trimmed format 6 or another Unicode subtable.
+    pub(super) fn nominal(&self, cmap: &skrifa::charmap::Charmap<'_>, ch: char) -> Option<GlyphId> {
+        cmap.map(ch).or_else(|| {
+            use read_fonts::{TableProvider, tables::cmap::PlatformId};
+            let table = self.font.cmap().ok()?;
+            table
+                .encoding_records()
+                .iter()
+                .filter(|r| match r.platform_id() {
+                    PlatformId::Unicode => true,
+                    PlatformId::Windows => matches!(r.encoding_id(), 1 | 10),
+                    _ => false,
+                })
+                .find_map(|r| r.subtable(table.offset_data()).ok()?.map_codepoint(ch))
+        })
     }
 
     fn draw(&self, id: u16, pen: &mut impl OutlinePen) -> Option<f32> {

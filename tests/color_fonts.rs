@@ -1473,3 +1473,38 @@ fn rectangular_strike_pixels_scale_each_axis_independently() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn bitmap_space_in_trimmed_unicode_cmap_needs_no_strike() -> Test {
+    // Only glyph 1 has pixels. A format 6 subtable maps U+0020 to glyph 2.
+    let bitmap = cbdt_fixture(1, false)?;
+    let source = skrifa::FontRef::new(&bitmap)?;
+    let table = |tag| {
+        source
+            .table_data(skrifa::Tag::new(tag))
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    let data = test_font::without_outlines(fixture(vec![
+        (b"CBDT", table(b"CBDT")),
+        (b"CBLC", table(b"CBLC")),
+        (b"cmap", words(&[0, 1, 3, 1, 0, 12, 6, 12, 0, 32, 1, 2])),
+    ]));
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(
+        font,
+        10.,
+        &[Glyph {
+            id: 2,
+            text: " ",
+            ..GLYPH
+        }],
+    )?;
+    page.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    doc.finish()?;
+    Ok(())
+}

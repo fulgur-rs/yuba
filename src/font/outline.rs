@@ -4,35 +4,38 @@ use crate::geom::{PathBuilder, Transform};
 use skrifa::outline::OutlinePen;
 
 #[derive(Default)]
-pub(super) struct Outline(PathBuilder, pub(super) f32);
+pub(super) struct Outline {
+    path: PathBuilder,
+    pub(super) x_shift: f32,
+}
 impl Outline {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.path.is_empty()
     }
     pub(super) fn finish(&mut self) -> Option<crate::geom::Path> {
-        let path = std::mem::take(&mut self.0).finish()?;
-        if self.1 == 0. {
+        let path = std::mem::take(&mut self.path).finish()?;
+        if self.x_shift == 0. {
             Some(path)
         } else {
-            path.transform(Transform::from_translate(self.1, 0.))
+            path.transform(Transform::from_translate(self.x_shift, 0.))
         }
     }
 }
 impl OutlinePen for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(x, y);
+        self.path.move_to(x, y);
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(x, y);
+        self.path.line_to(x, y);
     }
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.0.quad_to(x1, y1, x, y);
+        self.path.quad_to(x1, y1, x, y);
     }
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.0.cubic_to(x1, y1, x2, y2, x, y);
+        self.path.cubic_to(x1, y1, x2, y2, x, y);
     }
     fn close(&mut self) {
-        self.0.close();
+        self.path.close();
     }
 }
 
@@ -261,7 +264,7 @@ impl<W: Write> Page<'_, W> {
                 continue;
             }
             if face.outline_glyph(g.id, &mut outline).is_none() {
-                outline.0.clear();
+                outline.path.clear();
                 continue;
             }
             let matrix = Transform::from_row(scale, 0., 0., scale, g.x, g.y);
@@ -276,7 +279,7 @@ impl<W: Write> Page<'_, W> {
                     || ink.bottom() < clip.top()
                     || ink.top() > clip.bottom()
                 {
-                    outline.0 = path.clear();
+                    outline.path = path.clear();
                     continue;
                 }
             }
@@ -296,7 +299,7 @@ impl<W: Write> Page<'_, W> {
             } else {
                 self.drawing.content.fill_nonzero();
             }
-            outline.0 = path.clear();
+            outline.path = path.clear();
         }
         if matches!(paint, OutlinePaint::Stroke(_)) {
             self.drawing.content.restore_state();

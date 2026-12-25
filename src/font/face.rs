@@ -2,7 +2,7 @@
 use read_fonts::{
     FontRef, TableProvider,
     model::pen::ControlBoundsPen,
-    types::{GlyphId, Tag},
+    types::{GlyphId, Tag, Version16Dot16},
 };
 use skrifa::{
     MetadataProvider,
@@ -32,9 +32,17 @@ impl<'a> Face<'a> {
     pub(crate) fn parse(data: &'a [u8], index: u32) -> Result<Self, read_fonts::ReadError> {
         let font = FontRef::from_index(data, index)?;
         let head = font.head()?;
-        let count = font.maxp()?.num_glyphs();
+        let maxp = font.maxp()?;
+        let count = maxp.num_glyphs();
         font.hhea()?;
-        if !(16..=16384).contains(&head.units_per_em()) || count == 0 {
+        if !(16..=16384).contains(&head.units_per_em())
+            || count == 0
+            || !matches!(head.index_to_loc_format(), 0 | 1)
+            || !matches!(
+                maxp.version(),
+                Version16Dot16::VERSION_0_5 | Version16Dot16::VERSION_1_0
+            )
+        {
             return Err(read_fonts::ReadError::MalformedData("invalid font metrics"));
         }
         let hmtx = font.hmtx().ok();
@@ -56,6 +64,18 @@ impl<'a> Face<'a> {
         let Ok(table) = self.font.os2() else {
             return false;
         };
+        // read-fonts only requires the common prefix. Reject incomplete
+        // version-specific records before accepting embedding permissions.
+        let min_len = match table.version() {
+            0 => 78,
+            1 => 86,
+            2..=4 => 96,
+            5 => 100,
+            _ => return false,
+        };
+        if table.offset_data().len() < min_len {
+            return false;
+        }
         let flags = table.fs_type();
         // OS/2 v0 and v1 predate the no-subsetting and bitmap-only flags.
         if table.version() >= 2 && flags & 0x300 != 0 {
@@ -68,12 +88,15 @@ impl<'a> Face<'a> {
             matches!(flags & 15, 0 | 4 | 8)
         }
     }
+
     pub(crate) fn units_per_em(&self) -> u16 {
         self.head.units_per_em()
     }
+
     pub(super) fn number_of_glyphs(&self) -> u16 {
         self.count
     }
+
     pub(super) fn global_bounding_box(&self) -> Bounds {
         Bounds {
             x_min: self.head.x_min(),
@@ -82,12 +105,15 @@ impl<'a> Face<'a> {
             y_max: self.head.y_max(),
         }
     }
+
     pub(super) fn glyph_hor_advance(&self, id: u16) -> Option<u16> {
         self.hmtx.as_ref()?.advance(GlyphId::new(id.into()))
     }
+
     pub(super) fn glyph_index(&self, ch: char) -> Option<u16> {
         self.font.charmap().map(ch)?.to_u32().try_into().ok()
     }
+
     fn draw(&self, id: u16, pen: &mut impl OutlinePen) -> Option<f32> {
         let outlines = self.outlines.get_or_init(|| self.font.outline_glyphs());
         let glyph = outlines.get(GlyphId::new(id.into()))?;
@@ -101,10 +127,12 @@ impl<'a> Face<'a> {
         // COLR layers and sbix origins use the original design coordinates.
         Some(metrics.lsb.unwrap_or_default())
     }
+
     pub(super) fn outline_glyph(&self, id: u16, pen: &mut super::outline::Outline) -> Option<()> {
-        pen.1 = self.draw(id, pen)?;
+        pen.x_shift = self.draw(id, pen)?;
         (!pen.is_empty()).then_some(())
     }
+
     pub(super) fn glyph_bounding_box(&self, id: u16) -> Option<Bounds> {
         let mut pen = ControlBoundsPen::new();
         let shift = self.draw(id, &mut pen)?;

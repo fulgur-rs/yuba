@@ -50,6 +50,8 @@ Add a bookmark before writing its target with `doc.bookmark_named(1, "Chapter 2"
 
 For large attachments, call `doc.attach_reader(yuba::Attachment::new("input.bin"), reader)?`. The `reader` can be a file or pipe implementing `std::io::Read`. Yuba embeds data as it reads and finalizes the original size and encoded length at EOF. Compression and ASCII85 operate in chunks. Each length is limited to 2,147,483,647 bytes. Discard output on read or write failure.
 
+Use `doc.set_attachment_byte_limit(Some(16 * 1024 * 1024))` to allow a total of 16 MiB of attachment input across `attach` and `attach_reader`. This counts source bytes before compression or ASCII85 encoding, including files already embedded. A slice that exceeds the remaining budget is rejected before writing. A reader at the limit must reach EOF. Yuba probes one more byte and fails the document if more data arrives. Discard partial output on failure. Pass `None` to remove the budget.
+
 ```sh
 cargo run --release --example attach -- --compress < input.bin > report.pdf
 ```
@@ -101,7 +103,8 @@ When pages share indirect resource or transparency group dictionaries, the impor
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
 It buffers small forms and replays larger ones through the output filters.
-For unfiltered segments, parsed inputs borrow the original bytes. With flpdf, Yuba checks each unfiltered segment's declared length against the remaining `Limits::max_decoded_bytes` budget before requesting its payload. Once the form contains data, each subsequent segment costs one additional byte for a newline separator. For filtered segments, set `StreamLimits::max_encoded_bytes` separately to bound the input payload.
+For unfiltered segments, parsed inputs borrow the original bytes. With flpdf, Yuba checks each unfiltered segment's declared length against the remaining `Limits::max_decoded_bytes` budget before requesting its payload. For unfiltered segments of at least 64 KiB, Yuba hashes the bytes during validation and pipes them through the output filters during replay without retaining a second copy. flpdf 0.11 still buffers one such segment per transfer. Keep the source stable until import finishes. A changed segment can be detected after some output has been written, in which case the destination must be discarded.
+Once the form contains data, each subsequent segment costs one additional byte for a newline separator. For filtered segments, set `StreamLimits::max_encoded_bytes` separately to bound the input payload.
 When the last filter is ASCIIHex, ASCII85 or RunLength, Yuba decodes up to 64 KiB at a time and resumes at a packet boundary.
 For a final Brotli filter, Yuba decodes up to 64 KiB per block and retains the decoder window between blocks. It accepts standard Brotli streams and rejects trailing bytes.
 When the last filter is Flate or LZW, Yuba decodes in blocks of up to 64 KiB, aligned to complete predictor rows. A wider row is processed on its own. PNG prediction retains one previous row across blocks. Large segments are decoded once for validation and again for output. Small decoded segments can be reused for repeated references.

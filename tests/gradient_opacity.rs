@@ -71,7 +71,13 @@ fn uniform_opacity_skips_mask() -> std::io::Result<()> {
 #[test]
 #[ignore = "requires Poppler and Ghostscript"]
 fn vector_alpha_tracks_geometry() -> Result<(), Box<dyn std::error::Error>> {
+    check_vector_alpha(false)?;
+    check_vector_alpha(true)
+}
+
+fn check_vector_alpha(anti_alias: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = Document::new(Vec::new())?;
+    doc.set_gradient_anti_alias(anti_alias);
     let mut page = doc.start_page(120., 160.)?;
     page.content()
         .set_fill_rgb(0., 0., 1.)
@@ -96,8 +102,15 @@ fn vector_alpha_tracks_geometry() -> Result<(), Box<dyn std::error::Error>> {
         p.with_transparency(Transparency::opacity(0.5), |p| p.draw_group(&group))
     })?;
     page.finish()?;
+    let bytes = doc.finish()?;
+    // Four gradients, each with a separate luminosity mask.
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(
+        pdf.matches("/AntiAlias true").count(),
+        if anti_alias { 8 } else { 0 }
+    );
     common::check_pixels(
-        doc.finish()?,
+        bytes,
         120,
         160,
         &[
@@ -298,5 +311,153 @@ fn profiled_groups_in_tagged_archive() -> Result<(), Box<dyn std::error::Error>>
     };
     let (_, errors) = doc.finish_checked(&meta, Mode::Strict, |_| {})?;
     assert!(errors.is_empty());
+    Ok(())
+}
+
+#[test]
+fn explicit_interval_shares_profiled_color_and_masks() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let profile = doc.register_icc_profile(yuba::SRGB)?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Red Ink"), RED)?;
+    let shape = Gradient::Sweep([60., 20., 0.]);
+    let arc = shape.interval(0.125..0.375);
+    let spread = GradientSpread::Reflect;
+    let bounds = row(0.);
+    doc.register_icc_gradient_with_spread(profile, arc, &[(0., RED), (1., RED)], spread, bounds)?;
+    doc.register_spot_gradient_with_spread(&ink, arc, &[(0., 255), (1., 255)], spread, bounds)?;
+    let mut page = doc.start_page(120., 40.)?;
+    let a = page.create_icc_gradient_group(profile, arc, &FADE, spread, bounds)?;
+    page.draw_group(&a)?;
+    page.flush_content()?;
+    let b = page.create_spot_gradient_group(
+        &ink,
+        arc,
+        &[(0., 255, 0), (1., 255, 255)],
+        spread,
+        bounds,
+    )?;
+    page.draw_group(&b)?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/ShadingType 1").count(), 3);
+    assert_eq!(pdf.matches("/ColorSpace /DeviceGray").count(), 1);
+    assert_eq!(pdf.matches("/Subtype /Form").count(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn sweep_interval_controls_color_and_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(200., 200.)?;
+    page.content()
+        .set_fill_rgb(0., 0., 1.)
+        .rect(0., 0., 200., 200.)
+        .fill_nonzero();
+    let group = page.create_gradient_group(
+        Gradient::Sweep([100., 100., 0.]).interval(0.125..0.375),
+        &[(0., RED, 0), (1., Color::Rgb(0, 255, 0), 255)],
+        GradientSpread::Pad,
+        Rect::from_xywh(0., 0., 200., 200.).unwrap(),
+    )?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        200,
+        200,
+        &[
+            (180, 80, [0, 0, 255]),
+            (100, 20, [64, 64, 128]),
+            (20, 100, [0, 255, 0]),
+        ],
+        9,
+    )
+}
+
+#[test]
+fn dense_groups_reuse_both_borrowed_ramps() -> std::io::Result<()> {
+    let mut doc = Document::new(std::io::sink())?;
+    let ink = doc.register_spot(yuba::Colorant::Named("Blue"), Color::Rgb(0, 0, 255))?;
+    let stops: Vec<_> = (0..=1024)
+        .map(|i| (i as f32 / 1024., i as u8, (i * 31) as u8))
+        .collect();
+    for shape in [AXIS, Gradient::Sweep([60., 20., 0.])] {
+        let colors: Vec<_> = stops.iter().map(|&(x, t, _)| (x, t)).collect();
+        let mask: Vec<_> = stops.iter().map(|&(x, _, a)| (x, Color::Gray(a))).collect();
+        doc.register_spot_gradient(&ink, shape, &colors)?;
+        doc.register_gradient(shape, &mask)?;
+        let before = doc.stats().cached_gradients;
+        let mut page = doc.start_page(120., 40.)?;
+        let group =
+            page.create_spot_gradient_group(&ink, shape, &stops, GradientSpread::Pad, row(0.))?;
+        page.draw_group(&group)?;
+        page.finish()?;
+        assert_eq!(doc.stats().cached_gradients, before);
+    }
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn rgba_layers_share_regular_shadings_and_respect_bounds() -> std::io::Result<()> {
+    use yuba::{RgbaStop, geom::NormalizedF32};
+    let mut doc = Document::new(Vec::new())?;
+    let mut stops = [
+        RgbaStop {
+            offset: NormalizedF32::ZERO,
+            color: [255, 0, 0, 255],
+        },
+        RgbaStop {
+            offset: NormalizedF32::ONE,
+            color: [0, 0, 255, 255],
+        },
+    ];
+    assert_eq!(std::mem::size_of::<RgbaStop>(), 8);
+    let before = doc.stats().objects;
+    assert!(
+        doc.register_rgba_gradient(AXIS, &stops, GradientSpread::Repeat, None)
+            .is_err()
+    );
+    assert!(
+        doc.register_rgba_gradient(AXIS, &[], GradientSpread::Pad, None)
+            .is_err()
+    );
+    assert_eq!(doc.stats().objects, before);
+    let colors = [(0., RED), (1., Color::Rgb(0, 0, 255))];
+    let expected = doc.register_gradient(AXIS, &colors)?;
+    assert_eq!(
+        doc.register_rgba_gradient(AXIS, &stops, GradientSpread::Pad, None)?,
+        (expected, None)
+    );
+    let mut page = doc.start_page(120., 40.)?;
+    stops[0].color[3] = 37;
+    let mask = [(0., Color::Gray(37)), (1., Color::Gray(255))];
+    let expected_mask = page.register_gradient(AXIS, &mask)?;
+    assert_eq!(
+        page.register_rgba_gradient(AXIS, &stops, GradientSpread::Pad, None)?,
+        (expected, Some(expected_mask))
+    );
+    let repeat = GradientSpread::Repeat;
+    let interval = 0.0..0.25;
+    let (color, coverage) =
+        page.register_rgba_gradient(AXIS.interval(interval.clone()), &stops, repeat, None)?;
+    assert_eq!(
+        color,
+        page.register_repeating_gradient(AXIS, interval.clone(), &colors)?
+    );
+    assert_eq!(
+        coverage,
+        Some(page.register_repeating_gradient(AXIS, interval, &mask)?)
+    );
+    let bounds = row(0.);
+    let (color, _) = page.register_rgba_gradient(AXIS, &stops, repeat, Some(bounds))?;
+    assert_eq!(
+        color,
+        page.register_gradient_with_spread(AXIS, &colors, repeat, bounds)?
+    );
+    page.finish()?;
+    doc.finish()?;
     Ok(())
 }

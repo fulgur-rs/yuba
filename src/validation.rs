@@ -282,7 +282,7 @@ impl Targets {
         self,
         tags: Option<crate::tagging::TagChecks>,
         display_title: bool,
-        files: crate::attachment::Associations,
+        files: crate::attachment::Checks,
         metadata: &Metadata<'_>,
         emit: &mut Emit<'_>,
     ) {
@@ -300,33 +300,38 @@ impl Targets {
             if tags.is_none() && profile.requires_tagging() {
                 report("yuba.structure", "missing document structure tree", None);
             }
-            use crate::attachment::Associations;
             use PdfA::*;
-            match (profile, files) {
+            match profile {
                 // PDF 1.4 rejects relationships at attachment creation.
-                (Profile::Archive(A1a | A1b), Associations::Missing(site)) => {
+                Profile::Archive(A1a | A1b) if !files.empty => {
                     report(
                         "yuba.no-attachments",
                         "PDF/A-1 prohibits embedded files",
-                        Some(site),
+                        files.missing_relationship,
                     );
                 }
-                (Profile::Archive(A4f), Associations::Empty) => {
+                Profile::Archive(A4f) if files.empty => {
                     report(
                         "yuba.embedded-files",
                         "PDF/A-4f requires an EmbeddedFiles name tree",
                         None,
                     );
                 }
-                (
-                    Profile::Archive(A3a | A3b | A3u | A4 | A4e | A4f),
-                    Associations::Missing(site),
-                ) => {
-                    report(
-                        "yuba.relationship",
-                        "missing AFRelationship on an embedded file",
-                        Some(site),
-                    );
+                Profile::Archive(A3a | A3b | A3u | A4 | A4e | A4f) => {
+                    if let Some(site) = files.missing_relationship {
+                        report(
+                            "yuba.relationship",
+                            "missing AFRelationship on an embedded file",
+                            Some(site),
+                        );
+                    }
+                    if let Some(site) = files.missing_mime {
+                        report(
+                            "yuba.attachment-mime",
+                            "missing MIME type on an embedded file stream",
+                            Some(site),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -655,7 +660,7 @@ impl<W: Write, V: Verifier> Document<CheckedWriter<W, V>> {
             .destinations
             .first_colored_link
             .filter(|_| !self.profiles.rgb_archive_intent);
-        let files = self.files.associations();
+        let files = self.files.checks();
         let mut ua_checks = self.ua_checks.take();
         if let Some(checks) = &mut ua_checks {
             checks.content.resolve(|id| self.writer.form_coverage(id));

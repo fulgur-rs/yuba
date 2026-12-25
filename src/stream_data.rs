@@ -8,6 +8,49 @@ use std::{
 
 pub(crate) struct StreamData<'a>(Cow<'a, [u8]>);
 
+impl<W: Write> crate::Document<W> {
+    /// Define a [reserved object](Self::reserve) from a reader of unknown length.
+    /// Reads to EOF without seeking or buffering the whole payload. Set
+    /// `compress` for Flate compression. ASCII documents also apply ASCII85.
+    ///
+    /// Supply only the additional dictionary entries. Yuba owns `Length`,
+    /// `Filter` and `DecodeParms`. As with [Self::object], the caller is
+    /// responsible for the validity of the payload and any references.
+    /// Discard the partial document on error.
+    ///
+    /// ```
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut doc = yuba::Document::new(Vec::new())?;
+    /// let body = doc.reserve()?;
+    /// doc.write_page(|page| {
+    ///     page.media_box(yuba::PageBox::new(0., 0., 100., 100.))
+    ///         .contents(body).resources();
+    /// })?;
+    /// doc.write_stream(body, true, |_| {}, &b"10 10 80 80 re f\n"[..])?;
+    /// let pdf = doc.finish()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn write_stream(
+        &mut self,
+        id: pdf_writer::Ref,
+        compress: bool,
+        dict: impl FnOnce(&mut pdf_writer::Dict<'_>),
+        mut input: impl Read,
+    ) -> Result<()> {
+        let ascii = self.writer.ascii;
+        self.writer.stream_at(
+            id,
+            |d| {
+                filters(d, ascii, compress.then_some(Name(b"FlateDecode")));
+                dict(d);
+            },
+            |out| copy(&mut input, out, ascii, compress),
+        )?;
+        self.form_dependencies.resolved(id);
+        Ok(())
+    }
+}
+
 impl<W: Write> Writer<W> {
     /// Keep small streams in the object batch. For larger payloads, write
     /// the filters directly to the sink and resolve Length afterwards.
@@ -131,7 +174,12 @@ pub(crate) fn encode(
     };
     if compress {
         let mut z = flate2::write::ZlibEncoder::new(&mut sink, flate2::Compression::fast());
-        generate(&mut z)?;
+        if let Err(error) = generate(&mut z) {
+            // Drop may finish the zlib stream. Disconnect the pipe first,
+            // even if the error came from the input rather than the sink.
+            z.get_mut().out = None;
+            return Err(error);
+        }
         z.finish()?;
     } else {
         generate(&mut sink)?;

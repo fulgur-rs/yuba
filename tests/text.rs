@@ -211,17 +211,20 @@ with pymupdf.open(sys.argv[1]) as doc:
             String::from_utf8_lossy(&check.stderr)
         );
     }
-    let extracted = Command::new("pdftotext")
-        .arg("-layout")
-        .arg(&path)
-        .arg("-")
-        .output()?;
+    for flags in [&[][..], &["-layout"]] {
+        let extracted = Command::new("pdftotext")
+            .args(flags)
+            .arg(&path)
+            .arg("-")
+            .output()?;
+        assert!(extracted.status.success());
+        assert_eq!(
+            String::from_utf8(extracted.stdout).unwrap().trim(),
+            "朝に花が咲く。\n小鳥が歌う。\n「春」ですね。",
+            "{flags:?}"
+        );
+    }
     std::fs::remove_file(path)?;
-    assert!(extracted.status.success());
-    assert_eq!(
-        String::from_utf8(extracted.stdout).unwrap().trim(),
-        "朝に花が咲く。\n小鳥が歌う。\n「春」ですね。"
-    );
     assert!(pdf.windows(11).any(|w| w == b"/Identity-V"));
     Ok(())
 }

@@ -143,10 +143,11 @@ fn parse(
     {
         return Err(failure());
     }
-    let details = report
-        .children()
-        .find(|n| n.has_tag_name("details"))
-        .ok_or_else(failure)?;
+    let mut sections = report.children().filter(|n| n.has_tag_name("details"));
+    let details = sections.next().ok_or_else(failure)?;
+    if sections.next().is_some() {
+        return Err(failure());
+    }
     let count = details
         .attribute("failedRules")
         .and_then(|s| s.parse::<usize>().ok())
@@ -155,6 +156,45 @@ fn parse(
         (Some(0), Some("true"), 0) => {}
         (Some(1), Some("false"), 1..) => {}
         _ => return Err(failure()),
+    }
+    // A rule may fail on many objects, but each failed rule must
+    // account for at least one failed check.
+    if let Some(raw) = details.attribute("failedChecks") {
+        let checks = raw.parse::<usize>().map_err(|_| failure())?;
+        if checks < count || (count == 0 && checks != 0) {
+            return Err(failure());
+        }
+    }
+    // The CLI receives exactly one candidate and one profile. A standalone
+    // validationReport has no batch summary, but a supplied summary must agree.
+    let mut summaries = doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("batchSummary"));
+    if let Some(batch) = summaries.next() {
+        let mut totals = batch
+            .children()
+            .filter(|n| n.has_tag_name("validationReports"));
+        let total = totals.next().ok_or_else(failure)?;
+        let (passed, failed) = if count == 0 { ("1", "0") } else { ("0", "1") };
+        if summaries.next().is_some()
+            || totals.next().is_some()
+            || batch.attribute("totalJobs") != Some("1")
+            || [
+                "failedToParse",
+                "encrypted",
+                "outOfMemory",
+                "veraExceptions",
+            ]
+            .iter()
+            .any(|&key| batch.attribute(key).is_some_and(|n| n != "0"))
+            || total.attribute("failedJobs") != Some("0")
+            || total.attribute("compliant") != Some(passed)
+            || total.attribute("nonCompliant") != Some(failed)
+            || total.text().map(str::trim) != Some("1")
+        {
+            return Err(failure());
+        }
     }
     let mut errors = Vec::new();
     for node in details
@@ -195,5 +235,34 @@ mod tests {
         assert!(parse(xml, Profile::Ua1, "PDF/UA-1", None).is_err());
         assert!(parse(xml, Profile::Ua1, "PDF/UA-1", Some(1)).is_err());
         assert!(parse("<error/>", Profile::Ua1, "PDF/UA-1", Some(0)).is_err());
+    }
+
+    #[test]
+    fn rejects_contradictory_success_reports() {
+        let ok = r#"<details failedRules="0" failedChecks="0"/>"#;
+        let check = |body: &str, summary: &str| {
+            let xml = format!(
+                r#"<report><validationReport jobEndStatus="normal" profileName="PDF/UA-1 validation profile" isCompliant="true">{body}</validationReport>{summary}</report>"#
+            );
+            parse(&xml, Profile::Ua1, "PDF/UA-1", Some(0))
+        };
+        let summary = r#"<batchSummary totalJobs="1" failedToParse="0" encrypted="0" outOfMemory="0" veraExceptions="0"><validationReports compliant="1" nonCompliant="0" failedJobs="0">1</validationReports></batchSummary>"#;
+        assert!(check(ok, summary).unwrap().is_empty());
+        for bad in [
+            ok.replace("failedChecks=\"0", "failedChecks=\"1"),
+            ok.replace("failedChecks=\"0", "failedChecks=\"unknown"),
+            format!("{ok}<details failedRules=\"1\"/>"),
+        ] {
+            assert!(check(&bad, summary).is_err(), "{bad}");
+        }
+        for bad in [
+            summary.replace("totalJobs=\"1", "totalJobs=\"2"),
+            summary.replace("failedJobs=\"0", "failedJobs=\"1"),
+            summary.replace("veraExceptions=\"0", "veraExceptions=\"1"),
+            summary.replace("compliant=\"1", "compliant=\"0"),
+            summary.repeat(2),
+        ] {
+            assert!(check(ok, &bad).is_err(), "{bad}");
+        }
     }
 }

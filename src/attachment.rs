@@ -15,6 +15,8 @@ use std::{
 #[derive(Clone, Copy, Debug)]
 pub struct Attachment<'a> {
     pub name: &'a str,
+    /// Required for PDF/A-3 and PDF/A-4. Use `application/octet-stream`
+    /// when the media type is unknown.
     pub mime_type: Option<&'a str>,
     pub description: Option<&'a str>,
     pub modified: Option<Timestamp>,
@@ -73,15 +75,37 @@ impl<'a> Attachment<'a> {
 #[derive(Default)]
 pub(crate) struct Files {
     entries: BTreeMap<Vec<u8>, Ref>,
+    byte_limit: Option<u64>,
+    used: u64,
     associated: Vec<Ref>,
     first_unassociated: Option<crate::validation::Site>,
+    first_without_mime: Option<crate::validation::Site>,
 }
 impl<W: Write> Document<W> {
+    /// Limit the total uncompressed bytes supplied to [Self::attach] and
+    /// [Self::attach_reader]. Previously embedded files count toward the limit.
+    /// Changing it only affects subsequent calls. The default is no budget.
+    /// PDF integer limits on individual files still apply.
+    pub fn set_attachment_byte_limit(&mut self, limit: Option<u64>) {
+        self.files.byte_limit = limit;
+    }
+
+    fn remaining_attachment_bytes(&self) -> Result<u64> {
+        self.files
+            .byte_limit
+            .unwrap_or(u64::MAX)
+            .checked_sub(self.files.used)
+            .ok_or_else(|| invalid("attachment byte limit exceeded"))
+    }
+
     /// Embed the bytes now and return the file specification. The catalog
     /// entries Names and AF are managed by Yuba when files are present.
     /// In PDF 1.7, associations are intended for PDF/A-3.
     pub fn attach(&mut self, file: Attachment<'_>, bytes: &[u8]) -> Result<Ref> {
         let size = i32::try_from(bytes.len()).map_err(|_| invalid("attachment too large"))?;
+        if size as u64 > self.remaining_attachment_bytes()? {
+            return Err(invalid("attachment byte limit exceeded"));
+        }
         if bytes.len() >= crate::writer::BATCH_BYTES {
             return self.attach_reader(file, bytes);
         }
@@ -109,14 +133,17 @@ impl<W: Write> Document<W> {
                 params.pair(Name(b"ModDate"), Str(t.pdf_date().as_bytes()));
             }
         })?;
+        self.files.used += size as u64;
         self.file_spec(file, key, data)
     }
 
     /// Read an attachment to EOF without buffering its entire payload. Both
     /// uncompressed size and encoded length must fit a PDF signed integer.
-    /// A read or write failure invalidates the partial PDF.
+    /// Reads one extra byte to detect an exceeded limit. Discard the partial
+    /// PDF on overflow or a read or write failure.
     pub fn attach_reader(&mut self, file: Attachment<'_>, input: impl Read) -> Result<Ref> {
         let key = self.attachment_key(file)?;
+        let limit = self.remaining_attachment_bytes()?.min(i32::MAX as u64);
         let size = self.reserve()?;
         let ascii = self.writer.ascii;
         let (data, bytes) = self.writer.stream(
@@ -137,12 +164,27 @@ impl<W: Write> Document<W> {
                 }
             },
             |out| {
-                const LIMIT: u64 = i32::MAX as u64 + 1;
-                let mut input = input.take(LIMIT);
+                let mut input = input.take(limit);
                 crate::stream_data::copy(&mut input, out, ascii, file.compress)?;
-                i32::try_from(LIMIT - input.limit()).map_err(|_| invalid("attachment too large"))
+                if input.limit() == 0 {
+                    // Keep the probe byte out of the output, even on a pipe.
+                    let mut probe = [0];
+                    loop {
+                        match input.get_mut().read(&mut probe) {
+                            Ok(0) => break,
+                            Ok(_) if limit == i32::MAX as u64 => {
+                                return Err(invalid("attachment too large"));
+                            }
+                            Ok(_) => return Err(invalid("attachment byte limit exceeded")),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok((limit - input.limit()) as i32)
             },
         )?;
+        self.files.used += bytes as u64;
         self.object(size, |c| c.indirect(size).primitive(bytes))?;
         self.file_spec(file, key, data)
     }
@@ -180,6 +222,14 @@ impl<W: Write> Document<W> {
             }
         })?;
         self.files.entries.insert(key, id);
+        if file.mime_type.is_none() {
+            self.files
+                .first_without_mime
+                .get_or_insert(crate::validation::Site {
+                    id: data,
+                    source: self.source,
+                });
+        }
         if file.relationship.is_some() {
             self.files.associated.push(id);
         } else {
@@ -215,20 +265,18 @@ impl Index {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) enum Associations {
-    Empty,
-    Complete,
-    Missing(crate::validation::Site),
+pub(crate) struct Checks {
+    pub empty: bool,
+    pub missing_relationship: Option<crate::validation::Site>,
+    pub missing_mime: Option<crate::validation::Site>,
 }
 
 impl Files {
-    pub(crate) fn associations(&self) -> Associations {
-        if self.entries.is_empty() {
-            Associations::Empty
-        } else if let Some(site) = self.first_unassociated {
-            Associations::Missing(site)
-        } else {
-            Associations::Complete
+    pub(crate) fn checks(&self) -> Checks {
+        Checks {
+            empty: self.entries.is_empty(),
+            missing_relationship: self.first_unassociated,
+            missing_mime: self.first_without_mime,
         }
     }
 

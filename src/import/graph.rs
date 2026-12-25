@@ -218,39 +218,41 @@ impl Graph<'_> {
         ascii: bool,
     ) -> Result<()> {
         for key in FILTERS {
-            if let Ok(v) = stream.dict.get(key) {
-                // When prepending ASCII85, the inner array becomes direct.
-                // Reserve its children before serializing the current stream.
-                let deref = page::resolve(self.input, v)?;
-                let value = if ascii && matches!(deref, Object::Array(_)) {
-                    deref
-                } else {
-                    v
-                };
-                self.collect(doc, value, queue, 0)?;
-            }
-        }
-        if let Ok(f) = stream.dict.get(b"Filter") {
-            let filter = page::resolve(self.input, f)?;
-            let list = if let Object::Array(a) = filter {
-                a.as_slice()
-            } else {
-                std::slice::from_ref(filter)
+            let Some((original, resolved)) = filter_entry(self.input, stream, key)? else {
+                continue;
             };
-            for v in list {
-                if page::resolve(self.input, v)?.as_name().map_err(malformed)? == b"Crypt" {
-                    return Err(invalid("encrypted PDF stream"));
+            if key == b"Filter" {
+                let list = match resolved {
+                    Object::Array(items) => items.as_slice(),
+                    _ => std::slice::from_ref(resolved),
+                };
+                for item in list {
+                    if page::resolve(self.input, item)?
+                        .as_name()
+                        .map_err(malformed)?
+                        == b"Crypt"
+                    {
+                        return Err(invalid("encrypted PDF stream"));
+                    }
                 }
             }
+            // When prepending ASCII85, the inner array becomes direct.
+            // Reserve its children before serializing the current stream.
+            let value = if ascii && matches!(resolved, Object::Array(_)) {
+                resolved
+            } else {
+                original
+            };
+            self.collect(doc, value, queue, 0)?;
         }
         Ok(())
     }
     // A new outer ASCII85 filter requires a corresponding null parameter.
     pub(super) fn filters(&self, out: &mut Dict<'_>, stream: &Stream, ascii: bool) {
         for k in FILTERS {
-            let value = stream.dict.get(k).ok();
+            let value = filter_entry(self.input, stream, k).expect("validated filter");
             if !ascii {
-                if let Some(v) = value {
+                if let Some((v, _)) = value {
                     self.value(out.insert(Name(k)), v)
                 }
                 continue;
@@ -264,8 +266,8 @@ impl Graph<'_> {
             } else {
                 array.item(Null);
             }
-            if let Some(v) = value {
-                match page::resolve(self.input, v).expect("validated filter") {
+            if let Some((v, resolved)) = value {
+                match resolved {
                     Object::Array(items) => {
                         for item in items {
                             self.value(array.push(), item);

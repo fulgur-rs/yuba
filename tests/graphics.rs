@@ -654,3 +654,62 @@ fn extreme_paths_keep_encodable_controls_and_pdf14_limits() -> std::io::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn surface_ctm_maps_through_the_enclosing_page_or_group_scope() -> std::io::Result<()> {
+    use yuba::{Document, GroupOptions, PageBox, PageSettings, geom::Transform};
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(PageSettings::new(PageBox::new(3., 4., 103., 54.)))?;
+    let scale = Transform::from_scale(2., 3.);
+    page.with_transform(scale, |p| {
+        p.with_transform(Transform::from_translate(10., 5.), |p| {
+            let mut s = p.surface();
+            let base = Transform::from_row(2., 0., 0., -3., 26., 177.);
+            assert_eq!(s.ctm(), base);
+            s.push_transform(Transform::from_translate(4., 7.))?;
+            assert_eq!(s.ctm(), Transform::from_row(2., 0., 0., -3., 34., 156.));
+            s.pop()?;
+            assert_eq!(s.ctm(), base);
+            s.finish()?;
+            p.begin_group(PageBox::new(1., 2., 10., 20.))?;
+            assert_eq!(
+                p.surface().ctm(),
+                Transform::from_row(1., 0., 0., -1., 1., 20.)
+            );
+            let group = p.end_group(GroupOptions::default())?;
+            assert_eq!(p.surface().ctm(), base);
+            p.draw_group(&group)
+        })
+    })?;
+    assert_eq!(
+        page.surface().ctm(),
+        Transform::from_row(1., 0., 0., -1., 3., 54.)
+    );
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn surface_ctm_applies_parent_translation_once() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::{
+        Document, PageBox, PageSettings,
+        geom::{Rect, Transform},
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(PageSettings::new(PageBox::new(3., 4., 103., 54.)))?;
+    page.with_transform(Transform::from_translate(10., -5.), |p| {
+        let mut s = p.surface();
+        s.draw_rects(&[Rect::from_xywh(5., 5., 10., 10.).unwrap()])?;
+        s.finish()
+    })?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        50,
+        &[(20, 15, [0; 3]), (10, 10, [255; 3]), (30, 20, [255; 3])],
+        0,
+    )
+}

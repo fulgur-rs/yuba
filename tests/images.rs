@@ -1119,8 +1119,12 @@ fn rendering_intent_pixels() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn jpeg_with_profile(source: &[u8], profile: &[u8]) -> Vec<u8> {
+    split_jpeg_profile(source, profile, 32_000)
+}
+
+fn split_jpeg_profile(source: &[u8], profile: &[u8], chunk: usize) -> Vec<u8> {
     let mut bytes = source.to_vec();
-    let parts = profile.chunks(32_000);
+    let parts = profile.chunks(chunk);
     let count = parts.len() as u8;
     // Insert at the same offset to test out-of-order APP2 segments.
     for (i, part) in parts.enumerate() {
@@ -1132,6 +1136,67 @@ fn jpeg_with_profile(source: &[u8], profile: &[u8]) -> Vec<u8> {
         bytes.splice(2..2, marker);
     }
     bytes
+}
+
+#[test]
+fn jpeg_icc_numbering_and_reuse() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut data = split_jpeg_profile(RGB_JPEG, yuba::SRGB, 600);
+    let second = 20 + yuba::SRGB.len() - 600;
+    data.splice(second..second, [255, 254, 0, 3, 42]);
+    let first = doc
+        .register_direct_jpeg(&data, Default::default(), Default::default())?
+        .unwrap();
+    let count = doc.stats().objects;
+    let profile = doc.register_icc_profile(yuba::SRGB)?;
+    assert_eq!(doc.stats().objects, count);
+    for pair in [[0, 2], [1, 2], [3, 2], [2, 0], [2, 3]] {
+        let mut broken = data.clone();
+        broken[18..20].copy_from_slice(&pair);
+        assert!(
+            doc.register_direct_jpeg(&broken, Default::default(), Default::default())
+                .is_err()
+        );
+        assert_eq!(doc.stats().objects, count);
+    }
+    let mut missing = data.clone();
+    missing.drain(2..second);
+    assert!(
+        doc.register_direct_jpeg(&missing, Default::default(), Default::default())
+            .is_err()
+    );
+    assert_eq!(doc.stats().objects, count);
+    let opts = yuba::ImageOptions {
+        profile: Some(profile),
+        ..Default::default()
+    };
+    assert!(
+        doc.register_direct_jpeg(&missing, Default::default(), opts)?
+            .is_some()
+    );
+    let mut large = data.clone();
+    large.splice(
+        2..2,
+        [255, 254, 255, 255]
+            .into_iter()
+            .chain(std::iter::repeat_n(0, 65533)),
+    );
+    assert!(
+        doc.register_direct_jpeg(&large, Default::default(), Default::default())?
+            .is_some()
+    );
+    let mut page = doc.start_page(32., 32.)?;
+    page.draw_image(first.0, PageBox::new(0., 0., 32., 32.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    assert!(pdf.windows(data.len()).any(|w| w == data));
+    assert_eq!(
+        pdf.windows(yuba::SRGB.len())
+            .filter(|w| *w == yuba::SRGB)
+            .count(),
+        1
+    );
+    Ok(())
 }
 
 #[test]
@@ -1999,5 +2064,193 @@ fn operand_boundary_in_derived_image_matrix() -> std::io::Result<()> {
             .count(),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn direct_jpeg_cache_respects_policy_and_eviction() -> std::io::Result<()> {
+    let bytes = jpeg_with_profile(RGB_JPEG, yuba::SRGB);
+    let mut doc = Document::new(Vec::new())?;
+    let first = doc.register_sized_image(&bytes, Default::default(), Default::default())?;
+    assert_eq!(
+        doc.register_direct_jpeg(&bytes, Default::default(), Default::default())?,
+        Some(first)
+    );
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_alloc = Some(yuba::SRGB.len() as u64 - 1);
+    assert!(
+        doc.register_direct_jpeg(&bytes, limits, Default::default())
+            .is_err()
+    );
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_width = Some(first.1 - 1);
+    assert!(doc.register_image(&bytes, limits).is_err());
+    let mut damaged = bytes.clone();
+    damaged[18] = 0;
+    assert!(doc.register_image(&damaged, Default::default()).is_err());
+    let options = yuba::ImageOptions {
+        profile: Some(doc.register_icc_profile(yuba::SGRAY)?),
+        interpolate: false,
+    };
+    assert!(
+        doc.register_direct_jpeg(&bytes, Default::default(), options)
+            .is_err()
+    );
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    doc.set_image_cache_limit(Some(1));
+    doc.register_pixels(1, 1, PixelFormat::Gray, &[1])?;
+    let new = doc
+        .register_direct_jpeg(&bytes, Default::default(), Default::default())?
+        .unwrap();
+    assert_ne!(new.0, first.0);
+    assert_eq!(doc.register_image(&bytes, Default::default())?, new.0);
+    assert_eq!(doc.stats().image_decode_cache_hits, 2);
+    doc.set_image_cache_limit(Some(0));
+    assert_ne!(
+        doc.register_image(&bytes, Default::default())?,
+        doc.register_image(&bytes, Default::default())?
+    );
+    Ok(())
+}
+
+#[test]
+fn decoded_jpeg_hit_cannot_be_returned_as_direct() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    doc.use_srgb()?;
+    let id = doc.register_image(INKS[0], Default::default())?;
+    assert!(
+        doc.register_direct_jpeg(INKS[0], Default::default(), Default::default())?
+            .is_none()
+    );
+    assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
+    assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    Ok(())
+}
+
+fn delayed_height_jpeg(source: &[u8]) -> Vec<u8> {
+    let mut jpeg = source.to_vec();
+    let frame = jpeg.windows(2).position(|p| p == [0xff, 0xc0]).unwrap();
+    jpeg[frame + 5..frame + 7].fill(0);
+    jpeg.splice(jpeg.len() - 2..jpeg.len() - 2, [0xff, 0xdc, 0, 4, 0, 16]);
+    jpeg
+}
+
+#[test]
+fn jpeg_dnl_checked_before_writing() -> std::io::Result<()> {
+    let jpeg = delayed_height_jpeg(RGB_JPEG);
+    let mut doc = Document::new(Vec::new())?;
+    let n = doc.stats().objects;
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_height = Some(15);
+    assert!(doc.register_image(&jpeg, limits).is_err());
+    for replacement in [
+        &[][..],
+        &[255, 220, 0, 4, 0, 0],
+        &[255, 220, 0, 3, 0, 16],
+        &[255, 218, 0, 4, 0, 16],
+    ] {
+        let mut broken = jpeg.clone();
+        broken.splice(jpeg.len() - 8..jpeg.len() - 2, replacement.iter().copied());
+        let tagged = jpeg_with_profile(&broken, yuba::SRGB);
+        assert!(
+            doc.register_direct_jpeg(&tagged, Default::default(), Default::default())
+                .is_err()
+        );
+        assert_eq!(doc.stats().objects, n);
+    }
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_height = Some(16);
+    limits.max_alloc = Some(0);
+    let (id, w, h) = doc.register_sized_image(&jpeg, limits, Default::default())?;
+    assert_eq!((w, h), (64, 16));
+    let mut page = doc.start_page(64., 16.)?;
+    page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    assert!(bytes.windows(RGB_JPEG.len()).any(|b| b == RGB_JPEG));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn jpeg_dnl_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    for ascii in [true, false] {
+        let mut jpeg = delayed_height_jpeg(RGB_JPEG);
+        // Exercise APP14 insertion and an unrelated marker containing fake DNL bytes.
+        jpeg.drain(2..18);
+        jpeg.splice(2..2, [255, 254, 0, 8, 255, 220, 0, 4, 0, 1]);
+        let mut doc = if ascii {
+            Document::new_ascii(Vec::new(), (1, 7))?
+        } else {
+            Document::new(Vec::new())?
+        };
+        let (id, w, h) = doc
+            .register_direct_jpeg(&jpeg, Default::default(), Default::default())?
+            .unwrap();
+        assert_eq!((w, h), (64, 16));
+        let mut page = doc.start_page(64., 16.)?;
+        page.draw_image(id, PageBox::new(0., 0., 64., 16.))?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        assert!(!ascii || bytes.is_ascii());
+        common::check_pixels(
+            bytes,
+            64,
+            16,
+            &[
+                (8, 8, [220, 33, 55]),
+                (24, 8, [12, 180, 80]),
+                (40, 8, [47, 94, 230]),
+                (56, 8, [168, 122, 71]),
+            ],
+            1,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn jpeg_dnl_conversion_matches_known_height() -> std::io::Result<()> {
+    for source in INKS {
+        let jpeg = delayed_height_jpeg(source);
+        let mut doc = Document::new(Vec::new())?;
+        doc.use_srgb()?;
+        let before = doc.stats().objects;
+        assert!(
+            doc.register_direct_jpeg(&jpeg, Default::default(), Default::default())?
+                .is_none()
+        );
+        assert_eq!(doc.stats().objects, before);
+        let expected = doc.register_image(source, Default::default())?;
+        assert_eq!(
+            doc.register_sized_image(&jpeg, Default::default(), Default::default())?,
+            (expected, 256, 16)
+        );
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_alloc = Some(10);
+        assert!(doc.register_image(&jpeg, limits).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn jpeg_line_count_skips_escaped_bytes_and_restarts() -> std::io::Result<()> {
+    let mut jpeg = delayed_height_jpeg(RGB_JPEG);
+    // This probes marker framing only. The direct API does not decode entropy.
+    let scan_tail = [0xff, 0, 0xdc, 0, 4, 0, 1, 0xff, 0xd0, 0xff, 0xff, 0xd7];
+    let pos = jpeg.len() - 8;
+    jpeg.splice(pos..pos, scan_tail.into_iter().chain([0xff]));
+    let mut doc = Document::new(Vec::new())?;
+    let (_, width, height) = doc
+        .register_direct_jpeg(&jpeg, Default::default(), Default::default())?
+        .unwrap();
+    assert_eq!((width, height), (64, 16));
+    doc.start_page(64., 16.)?.finish()?;
+    let bytes = doc.finish()?;
+    let mut expected = RGB_JPEG.to_vec();
+    let end = expected.len() - 2;
+    expected.splice(end..end, scan_tail);
+    assert!(bytes.windows(expected.len()).any(|w| w == expected));
     Ok(())
 }

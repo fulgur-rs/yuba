@@ -168,6 +168,9 @@ impl<W: Write> Writer<W> {
     pub(crate) fn is_reserved(&self, id: Ref) -> bool {
         self.offsets.get(id) == Some(0)
     }
+    pub(crate) fn is_defined(&self, id: Ref) -> bool {
+        self.offsets.get(id).is_some_and(|v| v != 0)
+    }
     pub fn is_page(&self, id: Ref) -> bool {
         self.offsets.get(id).is_some_and(|v| v & PAGE != 0)
     }

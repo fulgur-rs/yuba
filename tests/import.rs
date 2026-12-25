@@ -1647,6 +1647,7 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
         Vec::new(),
         b"% comment without an end of line".to_vec(),
         b"0 0 0 rg 10 20".to_vec(),
+        b"%padding\n".repeat(10000),
         // Only the final chunk requires ASCII encoding.
         [b"40 40 re f %\n".repeat(6000), b"%\x80\xff\n".to_vec()].concat(),
         Vec::new(),
@@ -1656,8 +1657,12 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
     let mut objects = Vec::new();
     for (i, data) in parts.iter().enumerate() {
         let mut stream = Stream::new(dictionary! {}, data.clone());
-        if i == 3 || i == 5 {
+        if i == 4 || i == 6 {
             stream.compress()?;
+        }
+        if i == 3 {
+            // A large explicitly unfiltered segment must still take the raw path.
+            stream.dict.set("Filter", Object::Null);
         }
         objects.push(Object::Reference(input.add_object(stream)));
     }
@@ -1876,12 +1881,32 @@ fn split_form_stops_reading_payloads_at_the_decode_budget() -> Test {
 #[cfg(feature = "flpdf")]
 #[test]
 fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
-    use std::io::{self, Read, Seek, SeekFrom};
+    use std::{
+        cell::Cell,
+        io::{self, Read, Seek, SeekFrom},
+        rc::Rc,
+    };
+
+    struct Pipe(Rc<Cell<bool>>);
+    impl io::Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(
+                !self.0.get(),
+                "wrote {} bytes after source failure",
+                buf.len()
+            );
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
     struct Changing {
         input: Cursor<Vec<u8>>,
         offset: u64,
         seen: bool,
         fail: bool,
+        failed: Rc<Cell<bool>>,
     }
     impl Read for Changing {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1890,6 +1915,7 @@ fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
             if (pos..self.input.position()).contains(&self.offset) {
                 if self.seen {
                     if self.fail {
+                        self.failed.set(true);
                         return Err(io::Error::other("segment read failed"));
                     }
                     buf[(self.offset - pos) as usize] = b'Q';
@@ -1914,17 +1940,27 @@ fn split_form_replay_rejects_changed_or_unreadable_input() -> Test {
     let mut bytes = Vec::new();
     input.save_to(&mut bytes)?;
     for (fail, message) in [(false, "content changed"), (true, "segment read failed")] {
-        let mut doc = Document::new(Vec::new())?;
-        let reader = Changing {
-            input: Cursor::new(bytes.clone()),
-            offset: 128 * 1024,
-            seen: false,
-            fail,
-        };
-        let mut src = doc.open_pdf_source(reader, Limits::default())?;
-        let err = doc.import_page(&mut src, 0).err().unwrap();
-        assert!(err.to_string().contains(message), "{err}");
-        assert!(doc.finish().is_err());
+        for (ascii, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            let failed = Rc::new(Cell::new(false));
+            let pipe = Pipe(failed.clone());
+            let mut doc = if ascii {
+                Document::new_ascii(pipe, (1, 7))?
+            } else {
+                Document::new(pipe)?
+            };
+            doc.compress_content(compress);
+            let reader = Changing {
+                input: Cursor::new(bytes.clone()),
+                offset: 128 * 1024,
+                seen: false,
+                fail,
+                failed,
+            };
+            let mut src = doc.open_pdf_source(reader, Limits::default())?;
+            let err = doc.import_page(&mut src, 0).err().unwrap();
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(doc.finish().is_err());
+        }
     }
     Ok(())
 }
@@ -2403,5 +2439,108 @@ fn import_number_derived_placement() -> Test {
     page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
     page.finish()?;
     doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn null_filter_preserves_split_content() -> Test {
+    let mut input = source();
+    let first = input
+        .get_dictionary(input.get_pages()[&2])?
+        .get(b"Contents")?
+        .as_reference()?;
+    let stream = input.get_object_mut(first)?.as_stream_mut()?;
+    stream.dict.set("Filter", Object::Null);
+    stream.dict.set("DecodeParms", Object::Null);
+    check_merged_instructions(
+        input,
+        b"1 0 0 rg 10 20 40 40 re f \n40 0 0 40 50 20 cm /Im Do",
+    )
+}
+
+#[test]
+fn null_filter_is_absent_when_adding_ascii85() -> Test {
+    let mut input = source();
+    let page = input.get_pages()[&2];
+    let first = input
+        .get_dictionary(page)?
+        .get(b"Contents")?
+        .as_reference()?;
+    input
+        .get_dictionary_mut(page)?
+        .set("Resources", dictionary! {});
+    let stream = input.get_object_mut(first)?.as_stream_mut()?;
+    let bytes = b"%\x80\nq Q";
+    *stream = Stream::new(
+        dictionary! {"Filter"=>Object::Null, "DecodeParms"=>Object::Null},
+        bytes.to_vec(),
+    );
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        let mut doc = Document::new_ascii(Vec::new(), (1, 7))?;
+        let mut src = match file {
+            #[cfg(feature = "flpdf")]
+            true => {
+                let mut data = Vec::new();
+                input.clone().save_to(&mut data)?;
+                doc.open_pdf_source(Cursor::new(data), Limits::default())?
+            }
+            _ => doc.pdf_source(&input, Limits::default())?,
+        };
+        src.set_stream_limits(yuba::import::StreamLimits {
+            max_filters: Some(0),
+            ..Default::default()
+        });
+        doc.import_page(&mut src, 1)?;
+        doc.append_pdf_page(&mut src, 1)?;
+        let pdf = doc.finish()?;
+        assert!(pdf.is_ascii());
+        let parsed = lopdf::Document::load_mem(&pdf)?;
+        let mut count = 0;
+        for s in parsed.objects.values().filter_map(|o| o.as_stream().ok()) {
+            assert_eq!(s.filters()?, vec![b"ASCII85Decode".as_slice()]);
+            assert!(!s.dict.has(b"DecodeParms"));
+            assert_eq!(s.get_plain_content()?, bytes);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn null_filter_is_distinct_from_invalid_references_and_array_entries() -> Test {
+    let mut input = source();
+    let first = input
+        .get_dictionary(input.get_pages()[&2])?
+        .get(b"Contents")?
+        .as_reference()?;
+    let null = input.add_object(Object::Null);
+    for (entry, valid) in [
+        (Object::Reference((9999, 0)), false),
+        (Object::Array(vec![Object::Null]), false),
+        (Object::Name(b"Crypt".to_vec()), false),
+        (Object::Reference(null), true),
+    ] {
+        input
+            .get_object_mut(first)?
+            .as_stream_mut()?
+            .dict
+            .set("Filter", entry);
+        for index in [0, 1] {
+            let mut doc = Document::new(Vec::new())?;
+            let mut src = doc.pdf_source(&input, Limits::default())?;
+            let result = doc.import_page(&mut src, index);
+            if valid {
+                result?;
+                doc.start_page(10., 10.)?.finish()?;
+                doc.finish()?;
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
     Ok(())
 }

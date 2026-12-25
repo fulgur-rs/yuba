@@ -962,3 +962,25 @@ fn svg_stop_opacity_is_independent_of_gray_profile() -> Result<(), Box<dyn std::
         5,
     )
 }
+
+#[test]
+fn svg_interior_stops_extend_both_ends_and_skip_rounded_opaque_mask()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><linearGradient id="g"><stop offset=".25" stop-color="red" stop-opacity=".9999"/>
+        <stop offset=".75" stop-color="blue"/></linearGradient></defs>
+        <rect width="100" height="100" fill="url(#g)"/></svg>"#,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 100., 100.), &Options::default())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert!(pdf.contains("/Bounds [0.25 0.75]"));
+    assert!(!pdf.contains("/SMask"));
+    assert_eq!(pdf.matches("/ShadingType 2").count(), 1);
+    Ok(())
+}

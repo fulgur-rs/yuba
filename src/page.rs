@@ -332,6 +332,7 @@ pub(crate) struct Drawing {
     pub(crate) color_spaces: crate::color::ColorSpaces,
     pub(crate) patterns: std::collections::BTreeSet<Ref>,
     pub(crate) shadings: std::collections::BTreeSet<Ref>,
+    pub(crate) composite_sweeps: bool,
     pub(crate) states: std::collections::BTreeSet<Ref>,
     xobjects: std::collections::BTreeMap<String, XObject>,
     pub(crate) auxiliary_fonts: std::collections::BTreeSet<Ref>,
@@ -369,6 +370,7 @@ impl Drawing {
             color_spaces: Default::default(),
             patterns: Default::default(),
             shadings: Default::default(),
+            composite_sweeps: false,
             states: Default::default(),
             xobjects: Default::default(),
         }
@@ -504,7 +506,12 @@ impl<'a, W: Write> Page<'a, W> {
 
     /// A scoped drawing surface with the origin at the media box top left.
     pub fn surface(&mut self) -> crate::paint::Surface<'_> {
-        crate::paint::Surface::new(&mut self.drawing.content, self.drawing.settings.media)
+        let parent = self.scope_transform();
+        crate::paint::Surface::new(
+            &mut self.drawing.content,
+            self.drawing.settings.media,
+            parent,
+        )
     }
     pub fn content(&mut self) -> &mut Content {
         &mut self.drawing.content

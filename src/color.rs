@@ -284,6 +284,31 @@ impl<W: Write> Document<W> {
         self.register_profile(data, None)
     }
 
+    pub(crate) fn register_profile_parts(
+        &mut self,
+        parts: &[&[u8]],
+        channels: u8,
+    ) -> Result<IccProfileId> {
+        if let [data] = parts {
+            return self.register_profile(data, Some(channels));
+        }
+        // Reuse an already validated profile without joining its fragments.
+        if !self.profiles.entries.is_empty() {
+            let mut hash = blake3::Hasher::new();
+            for part in parts {
+                hash.update(part);
+            }
+            let key = IccProfileId {
+                channels,
+                digest: hash.finalize().into(),
+            };
+            if self.profiles.entries.contains_key(&key) {
+                return Ok(key);
+            }
+        }
+        self.register_profile(&parts.concat(), Some(channels))
+    }
+
     pub(crate) fn register_profile(
         &mut self,
         data: &[u8],

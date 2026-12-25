@@ -325,12 +325,7 @@ impl Brush<'_> {
                     .ok_or_else(|| invalid("invalid COLR bounds"))?;
                 let register = |page: &mut Page<'_, W>, colors: &[(f32, Color)]| {
                     if let Some(range) = period.clone() {
-                        page.doc.register_periodic_gradient(
-                            shape,
-                            range,
-                            colors,
-                            spread == GradientSpread::Reflect,
-                        )
+                        page.register_gradient_interval(shape, range, colors, spread)
                     } else {
                         page.doc
                             .register_gradient_with_spread(shape, colors, spread, rect)

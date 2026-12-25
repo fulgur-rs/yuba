@@ -367,7 +367,7 @@ fn outside_crop(area: pdf_writer::Rect, crop: pdf_writer::Rect) -> bool {
 }
 
 mod children;
-use children::{Child, Children};
+use children::{Child, Children, ElementIds};
 
 struct Element {
     source: Option<SourceId>,
@@ -377,6 +377,7 @@ struct Element {
     table: Option<Ref>,
     tag: Tag,
     layout: Option<Ref>,
+    summary: Option<Ref>,
     children: Children,
     trailing_annotations: usize,
 }
@@ -471,6 +472,7 @@ impl Element {
                 || self.tag.col_span != 1
                 || self.tag.row_span != 1;
             if self.layout.is_some()
+                || self.summary.is_some()
                 || self.tag.numbering.is_some()
                 || self.tag.print_field.is_some()
                 || has_cell
@@ -478,6 +480,9 @@ impl Element {
                 let mut attrs = node.insert(Name(b"A")).array();
                 if let Some(layout) = self.layout {
                     attrs.item(layout);
+                }
+                if let Some(summary) = self.summary {
+                    attrs.item(summary);
                 }
                 if let Some(numbering) = self.tag.numbering {
                     attrs
@@ -593,6 +598,49 @@ fn note_id(id: Ref) -> [u8; 20] {
     key
 }
 
+// Most notes are attached in object order. A deferred annotation may
+// arrive late, but it need not force earlier runs back into a flat list.
+#[derive(Default)]
+pub(crate) struct NoteIds {
+    ordered: ElementIds,
+    last: Option<Ref>,
+    late: Vec<Ref>,
+    count: usize,
+}
+
+impl NoteIds {
+    fn push(&mut self, id: Ref) {
+        if self.last.is_some_and(|last| id < last) {
+            self.late.push(id);
+        } else {
+            self.ordered.push(id);
+            self.last = Some(id);
+        }
+        self.count += 1;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.ordered.bytes() + self.late.capacity() * size_of::<Ref>()
+    }
+
+    fn sorted(&mut self) -> impl ExactSizeIterator<Item = Ref> + '_ {
+        self.late.sort_unstable();
+        let mut ordered = self.ordered.iter().peekable();
+        let mut late = self.late.iter().copied().peekable();
+        // The name tree needs the exact leaf count before writing any keys.
+        // Each push contributes one reference to exactly one of these lists.
+        (0..self.count).map(move |_| match (ordered.peek(), late.peek()) {
+            (Some(a), Some(b)) if b < a => late.next().unwrap(),
+            (Some(_), _) => ordered.next().unwrap(),
+            _ => late.next().unwrap(),
+        })
+    }
+}
+
 // Move keys into each leaf without copying shared identifiers or allocating
 // a byte vector per generated note.
 #[derive(Clone)]
@@ -622,7 +670,7 @@ pub(crate) struct Structure {
     headers: HeaderIndex,
     identifiers: BTreeMap<StructureId, Ref>,
     pub(crate) identifier_bytes: usize,
-    pub(crate) notes: Vec<Ref>,
+    pub(crate) notes: NoteIds,
     parents: NumberTree,
     pending: BTreeMap<(Ref, Option<Ref>), PendingPage>,
     // A form belongs to one page, shared by all its MCIDs. Keeping this
@@ -687,8 +735,6 @@ impl Structure {
         if self.headers.pending != 0 {
             return Err(invalid("unresolved table header"));
         }
-        // Deferred tags can be attached in a different order than reserved.
-        self.notes.sort_unstable();
         let headers = self
             .headers
             .entries
@@ -698,11 +744,9 @@ impl Structure {
             .identifiers
             .into_iter()
             .map(|(key, id)| (IdKey::Explicit(key), id));
-        let notes = self
-            .notes
-            .into_iter()
-            .map(|id| (IdKey::Note(note_id(id)), id));
+        let notes = self.notes.sorted().map(|id| (IdKey::Note(note_id(id)), id));
         let ids = crate::name_tree::write_sorted(w, headers.chain(explicit).chain(notes))?;
+        drop(self.notes);
         for (id, element) in self.open {
             element.write(w, id, compact, self.namespace)?;
         }
@@ -771,6 +815,34 @@ impl<W: Write> Document<W> {
     /// children in reading order even when their paint order differs.
     pub fn tag(&mut self, parent: Option<&TagId>, tag: Tag) -> Result<TagId> {
         self.create_tag(parent, tag, None)
+    }
+
+    /// Describe the purpose or organization of an open Table element (PDF 1.7+).
+    /// Writes a Table attribute dictionary once and retains only its reference.
+    /// This is independent of captions and header associations.
+    pub fn set_table_summary(&mut self, table: &TagId, summary: &str) -> Result<()> {
+        let Some(id) = self.check_tag(table)? else {
+            return Ok(());
+        };
+        if self.version() < (1, 7) {
+            return Err(invalid("table summary requires PDF 1.7"));
+        }
+        let element = self.tags.as_mut().unwrap().open.get_mut(&id).unwrap();
+        if element.tag.role != Role::Table {
+            return Err(invalid("summary requires a table"));
+        }
+        if element.summary.is_some() {
+            return Err(invalid("table already has a summary"));
+        }
+        let attr = self.writer.reserve()?;
+        self.writer.object(attr, |c| {
+            c.indirect(attr)
+                .start::<Attributes>()
+                .table()
+                .summary(TextStr(summary));
+        })?;
+        element.summary = Some(attr);
+        Ok(())
     }
 
     fn assign_layout(
@@ -950,7 +1022,7 @@ impl<W: Write> Document<W> {
                 headers: Default::default(),
                 identifiers: Default::default(),
                 identifier_bytes: 0,
-                notes: Vec::new(),
+                notes: NoteIds::default(),
                 parents: Default::default(),
                 pending: Default::default(),
                 form_pages: Default::default(),
@@ -1024,6 +1096,7 @@ impl<W: Write> Document<W> {
                 table,
                 tag,
                 layout: None,
+                summary: None,
                 trailing_annotations: children.entry_count(),
                 children,
             },
@@ -1259,6 +1332,12 @@ impl<W: Write> Page<'_, W> {
         self.check_mark()?;
         self.doc.tag(Some(parent), tag)
     }
+    /// See [Document::set_table_summary].
+    pub fn set_table_summary(&mut self, table: &TagId, summary: &str) -> Result<()> {
+        self.check_mark()?;
+        self.doc.set_table_summary(table, summary)
+    }
+
     /// See [Document::set_tag_layout].
     pub fn set_tag_layout(
         &mut self,

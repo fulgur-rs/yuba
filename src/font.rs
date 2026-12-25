@@ -1538,8 +1538,9 @@ impl Font {
             },
         );
         for (id, text) in self.text.into_entries() {
-            if !text.value.is_empty() {
-                cmap.pair_with_multiple(id, text.value.chars());
+            let value = text.value();
+            if !value.is_empty() {
+                cmap.pair_with_multiple(id, value.chars());
             }
         }
         write_font_stream(w, unicode, &cmap.finish(), compress, |_| {})?;

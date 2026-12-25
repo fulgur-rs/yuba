@@ -3,6 +3,7 @@
 //!        measure PAGES VALUE_BYTES OUTPUT.pdf forms
 //!        measure PAGES MARKS_PER_PAGE OUTPUT.pdf tagged|deferred
 //!        measure PAGES PARAGRAPHS_PER_PAGE OUTPUT.pdf paragraphs
+//!        measure PAGES SPANS_PER_PAGE OUTPUT.pdf mixed
 use std::{
     env,
     fs::{self, File},
@@ -41,13 +42,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = args.next();
     let deferred = mode.as_deref() == Some("deferred");
     let paragraphs = mode.as_deref() == Some("paragraphs");
-    let tagged = paragraphs || deferred || mode.as_deref() == Some("tagged");
+    let mixed = mode.as_deref() == Some("mixed");
+    let tagged = mixed || paragraphs || deferred || mode.as_deref() == Some("tagged");
     if tagged && marks == 0 {
         return Err("expected at least one mark per page".into());
     }
     let form_value = match mode.as_deref() {
         Some("forms") => Some("x".repeat(marks)),
-        None | Some("tagged" | "deferred" | "paragraphs") => None,
+        None | Some("tagged" | "deferred" | "paragraphs" | "mixed") => None,
         _ => return Err("unknown workload".into()),
     };
     let file = File::create(path)?;
@@ -66,6 +68,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = tagged
         .then(|| doc.tag(None, yuba::Tag::new(yuba::Role::Document)))
         .transpose()?;
+    let paragraph = mixed
+        .then(|| doc.tag(root.as_ref(), yuba::Tag::new(yuba::Role::P)))
+        .transpose()?;
     let mut ids = Vec::new();
     let mut pending = 0;
     for page in 0..pages {
@@ -83,11 +88,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             p.draw_standard_text(StandardFont::Helvetica, 12., [20., 750.], "Review page")?;
             p.text_field(&field, PageBox::new(20., 680., 580., 705.), None)?;
             p.finish()?;
-        } else if paragraphs {
-            let root = root.as_ref().unwrap();
+        } else if paragraphs || mixed {
+            let parent = paragraph.as_ref().or(root.as_ref()).unwrap();
             let mut p = doc.start_page(600., 800.)?;
+            if mixed {
+                p.begin_tag(parent)?;
+                p.content().rect(20., 10., 5., 5.).fill_nonzero();
+                p.end_mark()?;
+            }
             for i in 0..marks {
-                let tag = p.tag(root, yuba::Tag::new(yuba::Role::P))?;
+                let role = if mixed {
+                    yuba::Role::Span
+                } else {
+                    yuba::Role::P
+                };
+                let tag = p.tag(parent, yuba::Tag::new(role))?;
                 p.begin_tag(&tag)?;
                 p.content().rect(50., i as f32 * 6., 5., 5.).fill_nonzero();
                 p.end_mark()?;
@@ -145,6 +160,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         assert_eq!(doc.stats().pending_tag_pages, 0);
         child_bytes = doc.stats().open_tag_child_bytes;
+        if let Some(paragraph) = paragraph {
+            doc.close_tag(&paragraph)?;
+        }
         doc.close_tag(&root)?;
         assert_eq!(doc.stats().open_tag_child_bytes, 0);
     }
@@ -157,7 +175,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find(|s| s.starts_with("VmHWM:"))
         .and_then(|s| s.split_whitespace().nth(1))
         .unwrap_or("n/a");
-    if paragraphs {
+    if mixed {
+        eprintln!("paragraph child capacity {child_bytes} bytes");
+    } else if paragraphs {
         eprintln!("root child capacity {child_bytes} bytes");
     } else if tagged {
         eprintln!(

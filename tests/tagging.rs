@@ -346,6 +346,86 @@ fn incremental_structure_release() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn table_summary_is_versioned_and_scoped_to_an_open_table() -> std::io::Result<()> {
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::new_ascii(Vec::new(), version)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+        let mut other = Document::new(Vec::new())?;
+        assert!(other.set_table_summary(&table, "foreign").is_err());
+        let before = doc.stats().objects;
+        assert!(doc.set_table_summary(&root, "wrong role").is_err());
+        if version < (1, 7) {
+            assert!(doc.set_table_summary(&table, "too early").is_err());
+            assert_eq!(before, doc.stats().objects);
+        } else {
+            doc.set_table_summary(&table, "Rows by city")?;
+            doc.flush()?;
+            assert_eq!(doc.stats().objects, before + 1);
+            assert!(doc.set_table_summary(&table, "duplicate").is_err());
+        }
+        doc.close_tag(&table)?;
+        assert!(doc.set_table_summary(&table, "closed").is_err());
+        doc.start_page(100., 100.)?.finish()?;
+        let bytes = doc.finish()?;
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).matches("/Summary ").count(),
+            usize::from(version >= (1, 7))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn table_summary_and_layout_survive_page_closure() -> Result<(), Box<dyn std::error::Error>> {
+    for version in [(1, 7), (2, 0)] {
+        let mut doc = Document::new_ascii(Vec::new(), version)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+        let mut page = doc.start_page(200., 100.)?;
+        let summary = "行は都道府県、列は年度別の人口。";
+        page.set_table_summary(&table, summary)?;
+        page.set_tag_layout(
+            &table,
+            &yuba::layout::Layout {
+                start_indent: Some(8.),
+                ..Default::default()
+            },
+        )?;
+        if version == (1, 7) {
+            page.close_tag(&table)?;
+        }
+        page.finish()?;
+        let data = doc.finish()?;
+        assert!(data.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(data),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let attrs = pdf
+            .root_handle()?
+            .try_get_key(b"/StructTreeRoot")?
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?
+            .try_get_key(b"/A")?
+            .try_get_array_as_vector()?;
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].try_get_key(b"/O")?.try_get_name()?, b"/Layout");
+        assert_eq!(attrs[1].try_get_key(b"/O")?.try_get_name()?, b"/Table");
+        assert_eq!(
+            attrs[1].try_get_key(b"/Summary")?.try_get_utf8_value()?,
+            summary.as_bytes()
+        );
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
 fn table_and_list_attributes() {
     use yuba::{ListNumbering, TableHeaderScope};
     let mut doc = Document::new(Vec::new()).unwrap();
@@ -946,6 +1026,7 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
     doc.compact_tag_references(true);
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+    doc.set_table_summary(&table, "1ページ目は列見出し、2ページ目は各列の値。")?;
     let mut shared = None;
     for is_header in [true, false] {
         let row = doc.tag(Some(&table), Tag::new(Role::TR))?;
@@ -1986,6 +2067,78 @@ fn strided_children_count_toward_pdf14_array_limits() -> std::io::Result<()> {
             );
             assert!(doc.finish().is_err());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_tag_runs_keep_page_marks_and_child_order() -> Result<(), Box<dyn std::error::Error>> {
+    for prefix in [0, 3] {
+        let mut doc = Document::new(Vec::new())?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let paragraph = doc.tag(Some(&root), Tag::new(Role::P))?;
+        for _ in 0..prefix {
+            let child = doc.tag(Some(&paragraph), Tag::new(Role::Span))?;
+            doc.close_tag(&child)?;
+        }
+        for _ in 0..3 {
+            let mut page = doc.start_page(100., 100.)?;
+            page.begin_tag(&paragraph)?;
+            page.end_mark()?;
+            for i in 0..1024 {
+                let span = page.tag(&paragraph, Tag::new(Role::Span))?;
+                if i < 512 {
+                    let nested = page.tag(&span, Tag::new(Role::Span))?;
+                    page.close_tag(&nested)?;
+                }
+                page.close_tag(&span)?;
+            }
+            page.begin_tag(&paragraph)?;
+            page.end_mark()?;
+            page.finish()?;
+        }
+        let bytes = doc.stats().open_tag_child_bytes;
+        assert!(bytes < 1024, "retained {bytes} bytes");
+        doc.close_tag(&paragraph)?;
+        assert_eq!(doc.stats().open_tag_child_bytes, 0);
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(doc.finish()?),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let children = pdf
+            .root_handle()?
+            .try_get_key(b"/StructTreeRoot")?
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?
+            .try_get_key(b"/K")?;
+        assert_eq!(children.try_get_array_n_items()?, prefix + 3 * 1026);
+        let mut prev = 0;
+        for p in 0..3 {
+            let base = (prefix + p * 1026) as i64;
+            for (index, mcid) in [(base, 0), (base + 1025, 1)] {
+                assert_eq!(
+                    children
+                        .try_get_array_item(index)?
+                        .try_get_key(b"/MCID")?
+                        .try_get_int_value()?,
+                    mcid
+                );
+            }
+            for i in 1..=1024 {
+                let item = children.try_get_array_item(base + i)?;
+                let number = item.object_ref().unwrap().number;
+                assert!(number > prev);
+                if i > 1 {
+                    assert_eq!(number - prev, if i <= 513 { 2 } else { 1 });
+                }
+                prev = number;
+            }
+        }
+        assert!(!pdf.any_warnings());
     }
     Ok(())
 }

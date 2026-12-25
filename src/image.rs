@@ -1,8 +1,14 @@
+mod canvas;
+mod gif_source;
 mod png_source;
+mod webp_source;
+
 mod stencil;
+mod streams;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};
+pub use streams::{AlphaStream, PixelStreams};
 
 /// Interleaved color channels in top-to-bottom row order. Alpha is unassociated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +41,7 @@ pub struct ImageId {
 // nor its raster. A change of decoder limits must re-run all admission checks.
 struct EncodedImage {
     digest: blake3::Hash,
+    direct_jpeg: bool,
     len: usize,
     options: ImageOptions,
     limits: crate::ImageLimits,
@@ -231,17 +238,41 @@ fn exif_orientation(tiff: &[u8]) -> Option<crate::ImageOrientation> {
 /// Inspect JPEG marker headers without allocating or reading entropy data.
 /// This does not establish that the JPEG can be decoded or embedded directly.
 pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
+    Ok(jpeg_header(data)?.metadata)
+}
+
+struct JpegHeader<'a> {
+    metadata: JpegMetadata,
+    height_offset: Option<usize>,
+    // Starts at the length field of the first SOS marker.
+    sos: &'a [u8],
+}
+
+fn jpeg_header(data: &[u8]) -> Result<JpegHeader<'_>> {
+    scan_jpeg(data, |_, _| {})
+}
+
+fn scan_jpeg<'a>(
+    data: &'a [u8],
+    mut icc: impl FnMut(std::ops::Range<usize>, &'a [u8]),
+) -> Result<JpegHeader<'a>> {
+    let mut height_offset = None;
     let bad = || invalid("invalid JPEG marker");
     let mut remaining = data.strip_prefix(&[0xff, 0xd8]).ok_or_else(bad)?;
     let mut meta = JpegMetadata::default();
     loop {
+        let start = data.len() - remaining.len();
         remaining = remaining.strip_prefix(&[0xff]).ok_or_else(bad)?;
         while let Some(rest) = remaining.strip_prefix(&[0xff]) {
             remaining = rest;
         }
         let (&marker, tail) = remaining.split_first().ok_or_else(bad)?;
         if marker == 0xda {
-            return Ok(meta);
+            return Ok(JpegHeader {
+                metadata: meta,
+                height_offset,
+                sos: tail,
+            });
         }
         if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
             remaining = tail;
@@ -249,6 +280,10 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
         }
         let length = u16::from_be_bytes(*tail.first_chunk().ok_or_else(bad)?) as usize;
         let body = tail.get(2..length).ok_or_else(bad)?;
+        if matches!(marker, 0xc0..=0xc3) && body.get(1..3) == Some(&[0, 0]) {
+            // Skip the segment length and sample precision.
+            height_offset = Some(data.len() - tail.len() + 3);
+        }
         if marker == 0xee {
             // Four channels alone do not establish sample polarity.
             meta.adobe = if !meta.has_app14 && body.len() == 12 && body.starts_with(b"Adobe") {
@@ -262,6 +297,7 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
                 return Err(invalid("empty JPEG ICC segment"));
             }
             meta.icc_bytes += body.len() - 14;
+            icc(start..data.len() - tail.len() + length, &body[12..]);
         } else if marker == 0xe1 {
             meta.orientation = if meta.has_app1 {
                 None
@@ -276,6 +312,101 @@ pub fn jpeg_metadata(data: &[u8]) -> Result<JpegMetadata> {
     }
 }
 
+// zune copies each ICC fragment even when only decoding headers. Give it
+// a bounded copy through SOS without those markers. PDF output and image
+// identity always use the original input.
+struct JpegIcc<'a> {
+    header: Vec<u8>,
+    parts: Vec<&'a [u8]>,
+}
+
+impl<'a> JpegIcc<'a> {
+    fn read(data: &'a [u8], header: &JpegHeader<'_>) -> Option<Self> {
+        let size = header.metadata.icc_bytes;
+        if size == 0 {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes(*header.sos.first_chunk()?));
+        let end = (data.len() - header.sos.len()).checked_add(length)?;
+        if length < 2 || end > data.len() || end - size > crate::writer::BATCH_BYTES {
+            return None;
+        }
+        let mut compact = Vec::with_capacity(end - size);
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        scan_jpeg(data, |range, part| {
+            compact.extend_from_slice(&data[offset..range.start]);
+            offset = range.end;
+            // One-byte segment count. Keep one extra to detect overflow.
+            if parts.len() <= usize::from(u8::MAX) {
+                parts.push(part);
+            }
+        })
+        .ok()?;
+        compact.extend_from_slice(&data[offset..end]);
+        Some(Self {
+            header: compact,
+            parts,
+        })
+    }
+
+    fn order(parts: &mut [&'a [u8]]) -> Result<()> {
+        parts.sort_unstable_by_key(|part| part[0]);
+        let count = parts.len();
+        for (index, part) in parts.iter_mut().enumerate() {
+            if usize::from(part[0]) != index + 1 || usize::from(part[1]) != count {
+                return Err(invalid("incomplete or inconsistent JPEG ICC profile"));
+            }
+            *part = &part[2..];
+        }
+        Ok(())
+    }
+}
+
+// A JPEG may leave the SOF line count zero and define it immediately
+// after the first scan. PDF readers need that height up front. Move the
+// two line-count bytes into the frame header without copying the scan.
+struct DelayedHeight<'a> {
+    prefix: &'a [u8],
+    lines: [u8; 2],
+    scan: &'a [u8],
+    suffix: &'a [u8],
+}
+
+impl<'a> DelayedHeight<'a> {
+    fn read(data: &'a [u8], header: &JpegHeader<'a>) -> Result<Self> {
+        let bad = || invalid("missing or malformed JPEG line count");
+        let offset = header.height_offset.ok_or_else(bad)?;
+        let length = usize::from(u16::from_be_bytes(
+            *header.sos.first_chunk().ok_or_else(bad)?,
+        ));
+        let mut rest = header.sos.get(length..).ok_or_else(bad)?;
+        loop {
+            let marker = rest.iter().position(|&b| b == 0xff).ok_or_else(bad)?;
+            rest = &rest[marker + 1..];
+            let end = data.len() - rest.len() - 1;
+            while let Some(next) = rest.strip_prefix(&[0xff]) {
+                rest = next;
+            }
+            match rest.split_first() {
+                // Byte stuffing and restart markers remain in the scan.
+                Some((0 | 0xd0..=0xd7, tail)) => rest = tail,
+                Some((0xdc, [0, 4, hi, lo, suffix @ ..]))
+                    if (*hi, *lo) != (0, 0) && suffix.starts_with(&[0xff]) =>
+                {
+                    return Ok(Self {
+                        prefix: &data[..offset],
+                        lines: [*hi, *lo],
+                        scan: data.get(offset + 2..end).ok_or_else(bad)?,
+                        suffix,
+                    });
+                }
+                _ => return Err(bad()),
+            }
+        }
+    }
+}
+
 const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 
 // SOI and Adobe APP14 (version 100, zero flags, no color transform).
@@ -283,10 +414,19 @@ const INVERT_INKS: [f32; 8] = [1., 0., 1., 0., 1., 0., 1., 0.];
 const RGB_HEADER: &[u8] = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\0\0\0\0\0";
 
 enum PlaneData<'a> {
-    UnmarkedRgb(&'a [u8]),
+    JpegStream {
+        samples: &'a mut dyn Read,
+        rgb: bool,
+    },
     Jpeg {
         bytes: &'a [u8],
         rgb: bool,
+    },
+    Indexed {
+        bits: u8,
+        samples: &'a mut dyn Read,
+        palette: &'a [u8],
+        transparent: Option<u8>,
     },
     Png {
         samples: &'a mut dyn Read,
@@ -470,14 +610,15 @@ impl ImagePlane {
         let ascii = writer.ascii;
         let rgb = matches!(
             data,
-            PlaneData::Jpeg { rgb: true, .. } | PlaneData::UnmarkedRgb(_)
+            PlaneData::Jpeg { rgb: true, .. } | PlaneData::JpegStream { rgb: true, .. }
         );
         let no_conversion = |mut d: pdf_writer::Dict<'_>| {
             d.pair(Name(b"ColorTransform"), 0);
         };
-        let inverted = matches!(data, PlaneData::Jpeg { .. }) && space.channels == 4;
+        let inverted = matches!(data, PlaneData::Jpeg { .. } | PlaneData::JpegStream { .. })
+            && space.channels == 4;
         let filter = match data {
-            PlaneData::Jpeg { .. } | PlaneData::UnmarkedRgb(_) => Name(b"DCTDecode"),
+            PlaneData::Jpeg { .. } | PlaneData::JpegStream { .. } => Name(b"DCTDecode"),
             _ => Name(b"FlateDecode"),
         };
         // Preserve batching for small images and icon grids.
@@ -520,12 +661,18 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
-        let (bits, predictor, palette) = match data {
+        let (bits, predictor, palette, transparent) = match data {
             PlaneData::Png { bits, palette, .. } => {
                 let channels = if palette.is_some() { 1 } else { space.channels };
-                (i32::from(bits), Some(channels), palette)
+                (i32::from(bits), Some(channels), palette, None)
             }
-            _ => (self.depth as i32, None, None),
+            PlaneData::Indexed {
+                bits,
+                palette,
+                transparent,
+                ..
+            } => (i32::from(bits), None, Some(palette), transparent),
+            _ => (self.depth as i32, None, None, None),
         };
         let (id, ()) = writer.stream(
             |dict| {
@@ -557,6 +704,11 @@ impl ImagePlane {
                     }
                     None => {}
                 }
+                if let Some(index) = transparent {
+                    dict.insert(Name(b"Mask"))
+                        .array()
+                        .items([i32::from(index); 2]);
+                }
                 crate::stream_data::filters(dict, ascii, Some(filter));
                 if inverted {
                     dict.insert(Name(b"Decode")).array().items(INVERT_INKS);
@@ -576,9 +728,8 @@ impl ImagePlane {
                 }
             },
             |out| match data {
-                PlaneData::UnmarkedRgb(bytes) => {
-                    let mut input = RGB_HEADER.chain(&bytes[2..]);
-                    crate::stream_data::copy(&mut input, out, ascii, false)
+                PlaneData::JpegStream { samples, .. } => {
+                    crate::stream_data::copy(samples, out, ascii, false)
                 }
                 PlaneData::Jpeg { bytes, .. } if !ascii => {
                     for block in bytes.chunks(crate::writer::BATCH_BYTES) {
@@ -592,7 +743,9 @@ impl ImagePlane {
                 PlaneData::Png { samples, .. } => {
                     crate::stream_data::copy(samples, out, ascii, false)
                 }
-                PlaneData::Samples(samples) => crate::stream_data::copy(samples, out, ascii, true),
+                PlaneData::Indexed { samples, .. } | PlaneData::Samples(samples) => {
+                    crate::stream_data::copy(samples, out, ascii, true)
+                }
                 PlaneData::Deflated(_) => unreachable!(),
             },
         )?;
@@ -1014,8 +1167,9 @@ impl<W: Write> Document<W> {
     /// channels. Supported JPEGs retain their compressed payloads. Static,
     /// non-interlaced PNGs without transparency retain their compression for
     /// RGB and grayscale at all supported depths, including packed grayscale.
-    /// Palette PNGs also retain their compressed indices when interpolation
-    /// is off. The decoded budget counts three bytes per indexed pixel.
+    /// With interpolation off, static palette PNGs keep their packed indices.
+    /// Adam7 images require a packed canvas and recompression. The decoded
+    /// budget counts three bytes per indexed pixel or four with transparency.
     /// Adobe CMYK and YCCK JPEGs retain four channels with an embedded CMYK
     /// profile, even with RGB-only document defaults. A caller-supplied RGB
     /// profile selects RGB decoding. Decoding is not an ICC transform.
@@ -1036,6 +1190,8 @@ impl<W: Write> Document<W> {
     /// Returns the image ID and dimensions, or `None` without writing anything
     /// when decoding is needed. This lets callers reuse existing decoded pixels.
     /// Checks the header, dimension limits and end marker, not entropy data.
+    /// A zero frame height requires a DNL marker after the first scan.
+    /// Yuba moves the line count into the frame header during output.
     /// RGB JPEGs identified by component IDs alone receive an Adobe APP14
     /// marker in the PDF stream. Compressed samples are unchanged.
     /// A JPEG ICC profile takes precedence over document defaults unless
@@ -1044,28 +1200,49 @@ impl<W: Write> Document<W> {
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
+        self.register_encoded(data, limits, options, true)
+    }
+
+    fn direct_jpeg(
+        &mut self,
+        data: &[u8],
+        header: JpegHeader<'_>,
+        delayed: Option<&DelayedHeight<'_>>,
+        limits: &crate::ImageLimits,
         mut options: ImageOptions,
+        digest: &mut Option<blake3::Hash>,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         use zune_jpeg::{
             JpegDecoder,
             zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
         };
-        options.interpolate &= !self.archival;
+        let metadata = header.metadata;
         if !data.ends_with(&[0xff, 0xd9]) {
             return Err(invalid("missing JPEG end marker"));
         }
-        let metadata = jpeg_metadata(data)?;
         if limits
             .max_alloc
             .is_some_and(|max| metadata.icc_bytes as u64 > max)
         {
             return Err(invalid("JPEG ICC profile exceeds image allocation budget"));
         }
-        let mut jpeg = JpegDecoder::new(ZCursor::new(data));
+        let mut icc = JpegIcc::read(data, &header);
+        let (input, parts) = match &mut icc {
+            Some(icc) => (icc.header.as_slice(), Some(&mut icc.parts)),
+            None => (data, None),
+        };
+        let mut jpeg = JpegDecoder::new(ZCursor::new(input));
         jpeg.decode_headers()
             .map_err(|_| invalid("invalid JPEG header"))?;
         let info = jpeg.info().ok_or_else(|| invalid("missing JPEG header"))?;
-        let (w, h) = (u32::from(info.width), u32::from(info.height));
+        let height = match (info.height, delayed) {
+            (0, Some(d)) => u16::from_be_bytes(d.lines),
+            (0, None) | (_, Some(_)) => return Err(invalid("inconsistent JPEG frame height")),
+            (h, None) => h,
+        };
+        let (w, h) = (u32::from(info.width), u32::from(height));
         limits
             .check_dimensions(w, h)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1101,11 +1278,16 @@ impl<W: Write> Document<W> {
                 return Err(invalid("stream too long"));
             }
             if options.profile.is_none() && metadata.icc_bytes != 0 {
-                let icc = jpeg
-                    .icc_profile()
-                    .filter(|bytes| bytes.len() == metadata.icc_bytes)
-                    .ok_or_else(|| invalid("incomplete or inconsistent JPEG ICC profile"))?;
-                options.profile = Some(self.register_profile(&icc, Some(channels))?);
+                options.profile = Some(if let Some(parts) = parts {
+                    JpegIcc::order(parts)?;
+                    self.register_profile_parts(parts, channels)?
+                } else {
+                    let bytes = jpeg
+                        .icc_profile()
+                        .filter(|bytes| bytes.len() == metadata.icc_bytes)
+                        .ok_or_else(|| invalid("incomplete or inconsistent JPEG ICC profile"))?;
+                    self.register_profile(&bytes, Some(channels))?
+                });
             }
             drop(jpeg);
             let mut hash = self.images.hasher();
@@ -1113,7 +1295,7 @@ impl<W: Write> Document<W> {
             let key = hash.as_mut().map(|hash| {
                 hash.update(b"JPEG")
                     .update(&[options.interpolate as u8])
-                    .update(data)
+                    .update(digest.get_or_insert_with(|| blake3::hash(data)).as_bytes())
                     .finalize()
             });
             let image = if let Some(id) = self.images.lookup(key) {
@@ -1125,16 +1307,27 @@ impl<W: Write> Document<W> {
                     height: h,
                     interpolate: options.interpolate,
                 };
-                let id = plane.write(
-                    &mut self.writer,
-                    space,
-                    None,
-                    if add_marker {
-                        PlaneData::UnmarkedRgb(data)
-                    } else {
-                        PlaneData::Jpeg { bytes: data, rgb }
-                    },
-                )?;
+                let write = |input| plane.write(&mut self.writer, space, None, input);
+                let id = if let Some(d) = delayed {
+                    let soi = if add_marker { RGB_HEADER } else { &data[..2] };
+                    let mut input = soi
+                        .chain(&d.prefix[2..])
+                        .chain(d.lines.as_slice())
+                        .chain(d.scan)
+                        .chain(d.suffix);
+                    write(PlaneData::JpegStream {
+                        samples: &mut input,
+                        rgb,
+                    })?
+                } else if add_marker {
+                    let mut input = RGB_HEADER.chain(&data[2..]);
+                    write(PlaneData::JpegStream {
+                        samples: &mut input,
+                        rgb,
+                    })?
+                } else {
+                    write(PlaneData::Jpeg { bytes: data, rgb })?
+                };
                 self.images.record(key, id)
             };
             return Ok(Some((image, w, h)));
@@ -1148,21 +1341,27 @@ impl<W: Write> Document<W> {
         &mut self,
         data: &[u8],
         limits: crate::ImageLimits,
-        mut options: ImageOptions,
+        options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
+        self.register_encoded(data, limits, options, false)?
+            .ok_or_else(|| invalid("unsupported image format"))
+    }
+
+    fn register_encoded(
+        &mut self,
+        data: &[u8],
+        limits: crate::ImageLimits,
+        mut options: ImageOptions,
+        direct_only: bool,
+    ) -> Result<Option<(ImageId, u32, u32)>> {
         use ::image::{ImageFormat, ImageReader};
         options.interpolate &= !self.archival;
         let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        match reader.format() {
-            Some(ImageFormat::Jpeg) => {
-                // Direct JPEG already hashes the original payload for its index.
-                if let Some(image) = self.register_direct_jpeg(data, limits.clone(), options)? {
-                    return Ok(image);
-                }
-            }
-            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
+        let jpeg = match reader.format() {
+            Some(ImageFormat::Jpeg) => true,
+            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) if !direct_only => false,
             _ => return Err(invalid("unsupported image format")),
-        }
+        };
         let mut digest = None;
         if let Some(last) = &self.images.last_encoded
             && last.len == data.len()
@@ -1170,10 +1369,58 @@ impl<W: Write> Document<W> {
             && last.options == options
             && *digest.get_or_insert_with(|| blake3::hash(data)) == last.digest
         {
+            // A decoded JPEG must still decline direct embedding.
+            if direct_only && !last.direct_jpeg {
+                return Ok(None);
+            }
             self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
-            return Ok(last.result);
+            return Ok(Some(last.result));
         }
-        let result = if reader.format() == Some(ImageFormat::Png)
+        let mut delayed = None;
+        let direct = if jpeg {
+            let header = jpeg_header(data)?;
+            if header.height_offset.is_some() {
+                delayed = Some(DelayedHeight::read(data, &header)?);
+            }
+            self.direct_jpeg(
+                data,
+                header,
+                delayed.as_ref(),
+                &limits,
+                options,
+                &mut digest,
+            )?
+        } else {
+            None
+        };
+        let result = if let Some(image) = direct {
+            image
+        } else if direct_only {
+            return Ok(None);
+        } else if let Some(d) = delayed {
+            // The fallback decoder needs contiguous input with known dimensions.
+            // Charge its normalized source to the same budget as decoded pixels.
+            let mut budget = limits.clone();
+            let size = d.prefix.len() + d.lines.len() + d.scan.len() + d.suffix.len();
+            budget
+                .reserve_usize(size)
+                .map_err(|_| invalid("JPEG exceeds image allocation budget"))?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(std::io::Error::other)?;
+            bytes.extend_from_slice(d.prefix);
+            bytes.extend_from_slice(&d.lines);
+            bytes.extend_from_slice(d.scan);
+            bytes.extend_from_slice(d.suffix);
+            let reader =
+                ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), ImageFormat::Jpeg);
+            self.decode_image(&bytes, reader, budget, options)?
+        } else if reader.format() == Some(ImageFormat::Gif)
+            && let Some(image) = self.stream_gif(data, &limits, options)?
+        {
+            image
+        } else if reader.format() == Some(ImageFormat::Png)
             && let Some(image) = self.direct_png(data, &limits, options)?
         {
             image
@@ -1183,13 +1430,14 @@ impl<W: Write> Document<W> {
         if self.images.index.enabled() {
             self.images.last_encoded = Some(EncodedImage {
                 digest: digest.unwrap_or_else(|| blake3::hash(data)),
+                direct_jpeg: direct.is_some(),
                 len: data.len(),
                 options,
                 limits,
                 result,
             });
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn decode_image(
@@ -1247,6 +1495,12 @@ impl<W: Write> Document<W> {
             budget.reserve_usize(bytes.len()).map_err(error)?;
         }
         decoder.set_limits(budget).map_err(error)?;
+        if encoded == Some(ImageFormat::WebP)
+            && data.get(12..16) == Some(b"VP8X")
+            && data.get(20).is_some_and(|flags| flags & 2 != 0)
+        {
+            return self.webp_frame(data, decoder.dimensions(), icc.as_deref(), options);
+        }
         // DynamicImage stores 16-bit channels in native order. Normalize
         // in the decoder's buffer so alpha and color share one allocation.
         let mut image = DynamicImage::from_decoder(decoder).map_err(error)?;
@@ -1293,6 +1547,18 @@ impl<W: Write> Document<W> {
 // Borrow WebP metadata from the input. Do not allocate a second buffer
 // based on a RIFF chunk length before checking that it fits the file.
 fn webp_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>> {
+    let mut rest = webp_payload(data)?;
+    let mut found = None;
+    while !rest.is_empty() {
+        let (tag, payload) = webp_part(&mut rest)?;
+        if tag == name && found.replace(payload).is_some() {
+            return Err(invalid("duplicate WebP metadata chunk"));
+        }
+    }
+    Ok(found)
+}
+
+fn webp_payload(data: &[u8]) -> Result<&[u8]> {
     let bad = || invalid("invalid WebP chunk");
     let size = u32::from_le_bytes(
         *data
@@ -1301,21 +1567,18 @@ fn webp_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>> {
             .ok_or_else(bad)?,
     ) as usize;
     let riff = data[8..].get(..size).ok_or_else(bad)?;
-    let mut rest = riff.get(4..).ok_or_else(bad)?;
-    let mut found = None;
-    while !rest.is_empty() {
-        let header = rest.first_chunk::<8>().ok_or_else(bad)?;
-        let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-        let payload = &rest[8..];
-        if &header[..4] == name {
-            if found.is_some() {
-                return Err(invalid("duplicate WebP metadata chunk"));
-            }
-            found = Some(payload.get(..n).ok_or_else(bad)?);
-        }
-        rest = payload.get(n.saturating_add(n % 2)..).ok_or_else(bad)?;
-    }
-    Ok(found)
+    riff.get(4..).ok_or_else(bad)
+}
+
+fn webp_part<'a>(rest: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+    let bad = || invalid("invalid WebP chunk");
+    let header = rest.first_chunk::<8>().ok_or_else(bad)?;
+    let n = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    let payload = &rest[8..];
+    *rest = payload
+        .get(n.checked_add(n % 2).ok_or_else(bad)?..)
+        .ok_or_else(bad)?;
+    Ok((&header[..4], payload.get(..n).ok_or_else(bad)?))
 }
 
 /// Read Exif orientation from a JPEG, PNG or WebP without decoding pixels.

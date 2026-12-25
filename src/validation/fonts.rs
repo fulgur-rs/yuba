@@ -22,12 +22,13 @@ impl Issues {
             // Empty entries track text operators without a mapping. Never emit
             // them as empty destination strings in a ToUnicode CMap.
             for (code, mapping) in font.text.iter() {
+                let (source, vertical) = mapping.origin();
                 let locate = || Location {
-                    source: mapping.source,
-                    object: font.object_for_code(code, mapping.vertical),
+                    source,
+                    object: font.object_for_code(code, vertical),
                     page: None,
                 };
-                let text = &mapping.value;
+                let text = mapping.value();
                 if text.is_empty() {
                     self.missing.get_or_insert_with(|| {
                         let location = locate();

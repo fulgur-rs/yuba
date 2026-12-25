@@ -8,6 +8,8 @@ For PDF 1.6 and later, `PageSettings::with_user_unit(2.0)` makes each user unit 
 
 Set print boxes with `start_page_with`. `PageSettings::with_rotation(Some(90))` rotates viewing and printing 90 degrees clockwise. Use any multiple of 90, including negative values. Drawing coordinates and boxes stay unchanged. `PageBox` and `page.content()` use PDF coordinates with positive Y pointing up. `page.surface()` starts at the top left of the MediaBox, with positive axes pointing right and down. It supports fills, strokes, curves, clipping and transforms. Propagate errors with `surface.draw_path(&path)?`, `surface.draw_rects(&rects)?` and `surface.push_clip_path(&path, rule)?`. Invalid path operands leave the current graphics state unchanged. Undo transforms and clips with `pop()` and check balance with `surface.finish()?`.
 
+For shapes drawn on a surface, use `surface.ctm()` to map points into the current page or group. It includes the enclosing `page.with_transform` calls, the top-left origin and the active surface transforms. A child group has its own coordinate system. Placement on the parent, page rotation and raw content operators are excluded.
+
 Use `page.with_transform` and `page.with_clip_path` to apply the same graphics state to text, images, paths and forms. Both use PDF coordinates. You can flush complete operators inside a page callback. Returning an error restores the previous graphics state while keeping marks already drawn. Close any groups you open before leaving the callback.
 
 ```rust
@@ -43,15 +45,21 @@ When one generated form references another, Yuba keeps only unresolved dependenc
 
 ## Gradients
 
+Call `let previous = doc.set_gradient_anti_alias(true);` before registering a gradient to request antialiasing from the PDF viewer. Restore the setting with `doc.set_gradient_anti_alias(previous);`. The same setter on a page affects the whole document, including subsequent pages. Existing gradient handles keep their setting. The default omits the PDF hint. Viewers may ignore it.
+
 Call `doc.compress_content(true)` before registering gradients to compress new sweep meshes and calculator functions with Flate. This trades generation time for smaller files. Changing the setting leaves previously registered resources and cache entries intact.
 
 Call `Document::register_gradient` with `Gradient::Linear([x0, y0, x1, y1])` or `Gradient::Radial([x0, y0, r0, x1, y1, r1])` and a list of position/color pairs. Order stops from 0 to 1 in a single color space. Multiple stops at the same interior position create a hard transition from the first to the last color. Endpoint colors extend beyond the range. Dense linear and radial ramps stream as a single calculator function, keeping the number of PDF objects independent of the interval count and avoiding oversized PDF 1.4 arrays. `Page::fill_gradient` paints inside a path in current PDF coordinates. Reuse definitions across pages. Even after sending part of a page, you can register document-wide gradients with `Page::register_gradient`, `Page::register_gradient_with_spread` or `Page::register_repeating_gradient`.
 
 Use `Document::register_gradient_with_spread(shape, stops, spread, bounds)` for repeating linear or radial gradients. `GradientSpread::Repeat` repeats in the same direction and `Reflect` reverses each cycle. Give `bounds` in gradient coordinates, including stroke width. Radial radii must be nonnegative. Equal radii require distinct centers and a positive radius. The last circle passing through a point determines its color. The focus may lie inside, on or outside the end circle. Internally tangent circles paint only the swept half-plane. PDF calculator functions compute colors without storing definitions per cycle.
 
-Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle. Large ramps stream during registration. Yuba groups intervals to bound conditional nesting and the number of procedures in the PDF calculator. Very dense ramps still cost more work per pixel in the reader.
+Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. For small sweeps with solid sectors, Yuba writes the sector boundaries as a vector mesh so readers can locate sharp transitions. Dense repeats and continuous ramps use a PDF function storing one cycle. Large ramps stream during registration. Yuba groups intervals to bound conditional nesting and the number of procedures in the PDF calculator. Very dense ramps still cost more work per pixel in the reader.
 
-Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path. Large meshes stream in blocks during registration, including in ASCII mode. You can release the stops after registration.
+Use `doc.register_gradient_interval(Gradient::Sweep([100., 100., 0.]), 0.125..0.375, &stops, GradientSpread::Pad)?` to interpolate from 45° to 135°. The first color covers 0° to 45° and the last covers 135° to 360°. Angles increase counterclockwise from the starting ray. Choose `Reflect` to reverse the ramp every 90° or `Repeat` to restart it. The same method on a page shares the document cache.
+
+For ICC, spot and opacity gradients, pass `Gradient::Sweep([100., 100., 0.]).interval(0.125..0.375)` as the shape to the corresponding `register_*_gradient_with_spread` or `create_*_gradient_group` method. The group clips to its bounds and applies the same interval and spread to color and opacity. With an explicit interval the axis or circles stay fixed even when the bounds are larger.
+
+Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path. Large meshes stream in blocks during registration, including in ASCII mode. You can release the stops after registration. Inside `with_transparency`, `fill_gradient` composites the sweep as a group so opacity applies only once along shared patch edges.
 
 ### Gradients with opacity
 
@@ -70,6 +78,8 @@ page.draw_group(&fade)?;
 ```
 
 For a specific ICC color space, pass its registered profile before the same arguments to `page.create_icc_gradient_group`. For a single printing ink, call `page.create_spot_gradient_group(&ink, shape, &stops, spread, bounds)` with `(position, tint, opacity)` stops. Tint and opacity are independent bytes. A zero tint paints the paper color and a zero opacity reveals the background.
+
+For custom clipping or pattern placement, `register_rgba_gradient` reads a borrowed slice of `RgbaStop` values. Each value holds a normalized offset and four straight RGBA bytes. The method returns a color shading and an optional coverage shading. Paint the coverage shading into a luminosity mask with the same transform as the color. Fully opaque inputs omit the mask. Pass `Some(bounds)` in local coordinates for Repeat and Reflect, or `None` for Pad or an explicit interval.
 
 A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
 

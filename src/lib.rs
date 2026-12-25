@@ -17,10 +17,10 @@ mod image;
 pub mod import;
 mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
-pub use gradient::{Gradient, GradientId, GradientSpread};
+pub use gradient::{Gradient, GradientGeometry, GradientId, GradientSpread, RgbaStop};
 pub use image::{
-    ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, SampleDepth, gif_icc_bytes,
-    image_orientation, jpeg_metadata,
+    AlphaStream, ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, PixelStreams,
+    SampleDepth, gif_icc_bytes, image_orientation, jpeg_metadata,
 };
 mod labels;
 pub mod layout;
@@ -177,7 +177,7 @@ pub struct DocumentStats {
     pub images: usize,
     /// Image identities currently available for content deduplication.
     pub cached_images: usize,
-    /// Encoded image registrations that skipped decoding via the last-image cache.
+    /// Encoded registrations that reused a validated image, including direct JPEGs.
     pub image_decode_cache_hits: u64,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,
@@ -202,6 +202,8 @@ pub struct DocumentStats {
     pub structure_id_bytes: usize,
     /// Automatically generated note references retained for the structure ID tree.
     pub note_ids: usize,
+    /// Heap capacity in bytes for automatically generated note references.
+    pub note_id_bytes: usize,
     /// Distinct explicit table header IDs, including unresolved references.
     pub table_header_ids: usize,
     /// Retained ID key bytes, excluding map overhead and open tag attributes.
@@ -264,7 +266,9 @@ pub struct Document<W: Write> {
     owner: std::sync::Arc<()>,
     serial: u64,
     states: cache::Index<transparency::StateKey, Ref>,
-    gradients: cache::Index<blake3::Hash, Ref>,
+    gradients: cache::Index<blake3::Hash, (Ref, bool)>,
+    gradient_anti_alias: bool,
+    last_sweep_group: Option<(Ref, Ref)>,
     gradient_patterns: cache::Index<Ref, (geom::Transform, Ref)>,
     gradient_functions: gradient::Functions,
     images: image::Images,
@@ -342,6 +346,8 @@ impl<W: Write> Document<W> {
             owner: Default::default(),
             states: Default::default(),
             gradients: Default::default(),
+            gradient_anti_alias: false,
+            last_sweep_group: None,
             gradient_functions: Default::default(),
             serial,
             images: image::Images::new(serial),
@@ -428,6 +434,7 @@ impl<W: Write> Document<W> {
             structure_ids: self.tags.as_ref().map_or(0, |tree| tree.identifier_count()),
             structure_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.identifier_bytes),
             table_header_ids,
+            note_id_bytes: self.tags.as_ref().map_or(0, |tree| tree.notes.bytes()),
             note_ids: self.tags.as_ref().map_or(0, |tree| tree.notes.len()),
             table_header_id_bytes,
             pending_table_headers,
@@ -480,7 +487,9 @@ impl<W: Write> Document<W> {
         self.finish_with(None, |_| {})
     }
     /// Attach document-level entries after all page references are known.
-    /// A raw Info reference cannot be combined with managed document properties.
+    /// A raw Info reference must already be defined in this document and
+    /// cannot be combined with managed document properties. The caller is
+    /// responsible for supplying a valid document information dictionary.
     /// With managed properties and no raw Info, this also emits XMP.
     pub fn finish_with(self, info: Option<Ref>, extra: impl FnOnce(&mut Catalog<'_>)) -> Result<W> {
         if self.properties.is_some() {
@@ -490,6 +499,13 @@ impl<W: Write> Document<W> {
                 ));
             }
             return self.finish_with_metadata(&Metadata::default(), true, extra);
+        }
+        // Check before finalization allocates new object numbers, which
+        // could otherwise make a dangling reference point to another object.
+        if let Some(id) = info
+            && (!self.writer.is_defined(id) || self.writer.is_page(id))
+        {
+            return Err(invalid("invalid Info reference"));
         }
         let root = self.catalog;
         self.prepare_catalog(extra)?.finish(root, info)

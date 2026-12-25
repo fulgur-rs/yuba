@@ -274,7 +274,10 @@ fn dict(h: &Handle, depth: usize, stream: bool) -> Result<Dictionary> {
         let key = name(&k)?;
         let obj = match key {
             b"Length" if stream => continue,
-            b"Filter" | b"DecodeParms" if stream => array(&v)?,
+            b"Filter" | b"DecodeParms" if stream => match array(&v)? {
+                Object::Null => continue,
+                entry => entry,
+            },
             b"Type" if v.type_name().map_err(malformed)? == "name" => value(&v, depth + 1, true)?,
             _ => value(&v, depth + 1, false)?,
         };
@@ -329,7 +332,9 @@ fn stream(h: &Handle, fetch: Fetch, limits: StreamLimits) -> Result<Stream> {
     if dict.has(b"F") {
         return Err(invalid("external PDF stream"));
     }
-    if matches!(fetch, Fetch::Copy) && length >= crate::writer::BATCH_BYTES as i64 {
+    if encoded >= crate::writer::BATCH_BYTES
+        && (matches!(fetch, Fetch::Copy) || !dict.has(b"Filter"))
+    {
         // Keep the source length with the dictionary for Raw::new.
         i32::try_from(length).map_err(malformed)?;
         let mut stream = Stream::new(dict, Vec::new());

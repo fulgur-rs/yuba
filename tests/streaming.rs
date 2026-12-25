@@ -729,3 +729,234 @@ fn deferred_form_chain_accepts_shared_dependencies_and_aliases() -> io::Result<(
     strict(doc.finish()?).unwrap();
     Ok(())
 }
+
+#[test]
+fn raw_info_requires_a_defined_non_page_object() -> io::Result<()> {
+    for stream in [false, true] {
+        for case in 0..4 {
+            let mut pipe = Pipe::default();
+            let mut doc = Document::new(&mut pipe)?;
+            if stream {
+                doc.use_xref_stream()?;
+            }
+            let page = doc.start_page(20., 20.)?.finish_with(|_| {})?;
+            let info = match case {
+                0 => pdf_writer::Ref::new(i32::MAX),
+                1 => page,
+                2 => doc.reserve()?,
+                _ => pdf_writer::Ref::new(1), // pending catalog
+            };
+            let err = doc.finish_with(Some(info), |_| {}).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(!String::from_utf8_lossy(&pipe.data.borrow()).contains("startxref"));
+        }
+        let mut doc = Document::new(Vec::new())?;
+        if stream {
+            doc.use_xref_stream()?;
+        }
+        let info = doc.reserve()?;
+        doc.object(info, |c| {
+            c.indirect(info)
+                .dict()
+                .pair(pdf_writer::Name(b"Title"), pdf_writer::Str(b"Hello"));
+        })?;
+        doc.start_page(20., 20.)?.finish()?;
+        let bytes = doc.finish_with(Some(info), |_| {})?;
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!("/Info {} 0 R", info.get())));
+        assert!(!strict(bytes).unwrap().any_warnings());
+    }
+    Ok(())
+}
+
+fn deferred_stream_pdf(ascii: bool, compress: bool) -> io::Result<Vec<u8>> {
+    let pipe = Pipe::default();
+    let bytes = pipe.data.clone();
+    let mut doc = if ascii {
+        Document::new_ascii(pipe, (1, 7))?
+    } else {
+        Document::new(pipe)?
+    };
+    let id = doc.reserve()?;
+    doc.write_page(|page| {
+        page.media_box(pdf_writer::Rect::new(0., 0., 20., 20.))
+            .contents(id)
+            .resources();
+    })?;
+    let mut body = &b"1 2 3 4 re f\n% \xff\n"[..];
+    doc.write_stream(id, compress, |_| {}, &mut body)?;
+    assert!(body.is_empty());
+    assert!(doc.pending_bytes() < 1024);
+    doc.finish()?;
+    Ok(bytes.take())
+}
+
+#[test]
+fn reserved_stream_filters_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let bytes = deferred_stream_pdf(ascii, compress)?;
+            assert!(!ascii || bytes.is_ascii());
+            let mut pdf = strict(bytes)?;
+            let mut streams = 0;
+            for obj in pdf.get_all_objects()? {
+                if obj.type_name()? == "stream" {
+                    assert_eq!(
+                        obj.get_stream_data(flpdf::DecodeLevel::Generalized)?
+                            .as_slice(),
+                        b"1 2 3 4 re f\n% \xff\n"
+                    );
+                    streams += 1;
+                }
+            }
+            assert_eq!(streams, 1);
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qpdf"]
+fn reserved_stream_qpdf() -> io::Result<()> {
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(&deferred_stream_pdf(ascii, compress)?)?;
+            let result = std::process::Command::new("qpdf")
+                .args(["--suppress-recovery", "--check"])
+                .arg(file.path())
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reserved_stream_delivers_form_before_input_eof() -> io::Result<()> {
+    use std::io::Read;
+    // Use varying PDF comments so Flate has to deliver multiple blocks.
+    let mut payload = Vec::with_capacity(512 * 1024);
+    let mut seed = 7u32;
+    for _ in 0..512 {
+        let start = payload.len();
+        payload.extend_from_slice(b"5 6 7 8 re f\n%");
+        while payload.len() < start + 1023 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            payload.push(32 + (seed >> 26) as u8);
+        }
+        payload.push(b'\n');
+    }
+    struct Eof(Rc<RefCell<Vec<u8>>>, bool);
+    impl Read for Eof {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let output = self.0.borrow();
+            assert!(output.len() > 65536);
+            if self.1 {
+                assert!(output.len() >= 512 * 1024);
+                assert!(String::from_utf8_lossy(&output).contains("5 6 7 8 re f"));
+            }
+            assert!(!output.windows(9).any(|w| w == b"startxref"));
+            Ok(0)
+        }
+    }
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let pipe = Pipe::default();
+            let source = payload
+                .as_slice()
+                .chain(Eof(pipe.data.clone(), !ascii && !compress));
+            let mut doc = if ascii {
+                Document::new_ascii(pipe, (1, 7))?
+            } else {
+                Document::new(pipe)?
+            };
+            let child = doc.reserve()?;
+            let parent = doc.reserve_form()?;
+            let mut page = doc.start_page(20., 20.)?;
+            page.draw_deferred_form("Parent", &parent)?;
+            page.finish()?;
+            let mut form = doc.start_page(20., 20.)?;
+            form.draw_form("Child", child)?;
+            form.finish_deferred_form(parent)?;
+            assert_eq!(doc.stats().pending_form_nodes, 2);
+            doc.write_stream(
+                child,
+                compress,
+                |dict| {
+                    use pdf_writer::Name;
+                    dict.pair(Name(b"Type"), Name(b"XObject"))
+                        .pair(Name(b"Subtype"), Name(b"Form"))
+                        .pair(Name(b"BBox"), pdf_writer::Rect::new(0., 0., 20., 20.));
+                },
+                source,
+            )?;
+            assert_eq!(doc.stats().pending_form_nodes, 0);
+            assert!(doc.pending_bytes() < 1024);
+            let mut pdf = strict(doc.finish()?.data.take()).unwrap();
+            let stream = pdf
+                .get_all_objects()
+                .unwrap()
+                .into_iter()
+                .find(|obj| {
+                    obj.object_ref()
+                        .is_some_and(|id| id.number == child.get() as u32)
+                })
+                .unwrap();
+            assert_eq!(
+                stream
+                    .get_stream_data(flpdf::DecodeLevel::Generalized)
+                    .unwrap()
+                    .as_slice(),
+                payload
+            );
+            assert!(!pdf.any_warnings());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reserved_stream_errors_are_terminal() -> io::Result<()> {
+    use std::io::Read;
+    struct Bad;
+    impl io::Read for Bad {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::UnexpectedEof.into())
+        }
+    }
+    for ascii in [false, true] {
+        for compress in [false, true] {
+            let mut pipe = Pipe::default();
+            let mut doc = if ascii {
+                Document::new_ascii(&mut pipe, (1, 7))?
+            } else {
+                Document::new(&mut pipe)?
+            };
+            doc.start_page(20., 20.)?.finish()?;
+            let id = doc.reserve()?;
+            let err = doc
+                .write_stream(id, compress, |_| {}, io::repeat(0).take(100_000).chain(Bad))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+            assert!(doc.finish().is_err());
+            assert!(!String::from_utf8_lossy(&pipe.data.borrow()).contains("startxref"));
+        }
+    }
+    let mut doc = Document::new(Pipe {
+        limit: Some(2048),
+        ..Default::default()
+    })?;
+    doc.start_page(20., 20.)?.finish()?;
+    let id = doc.reserve()?;
+    let err = doc
+        .write_stream(id, false, |_| {}, io::repeat(42))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert!(doc.finish().is_err());
+    Ok(())
+}

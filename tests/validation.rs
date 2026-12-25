@@ -92,6 +92,41 @@ fn claims_are_gated_by_validation() {
         }
     }
 }
+
+#[cfg(all(feature = "verapdf", unix))]
+#[test]
+fn contradictory_verifier_never_publishes_a_claim_or_trailer() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let program = dir.path().join("verifier");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '<validationReport jobEndStatus="normal" profileName="PDF/UA-1 validation profile" isCompliant="true"><details failedRules="0" failedChecks="1"/></validationReport>'
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    for mode in [Mode::Strict, Mode::Report] {
+        let mut out = Vec::new();
+        let mut doc = Document::new_checked(&mut out, Targets::UA1, VeraPdf::new(&program)?)?;
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+        doc.start_page(100., 100.)?.finish()?;
+        let meta = Metadata {
+            title: Some("Report"),
+            language: Some("en"),
+            ..Default::default()
+        };
+        let error = doc.finish_checked(&meta, mode, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("inconclusive veraPDF result"));
+        assert!(out.starts_with(b"%PDF-"));
+        assert!(!out.ends_with(b"%%EOF\n"));
+        assert!(!String::from_utf8_lossy(&out).contains("pdfuaid:part"));
+    }
+    Ok(())
+}
+
 #[test]
 fn incompatible_targets_fail_before_header() {
     let mut out = vec![];
@@ -701,6 +736,7 @@ fn local_structure_diagnostics_are_profile_specific() {
             if archive == A4f {
                 let mut file = yuba::Attachment::new("report.txt");
                 file.relationship = Some(yuba::AssociationKind::Data);
+                file.mime_type = Some("text/plain");
                 doc.attach(file, b"report").unwrap();
             }
             doc.start_page(50., 50.).unwrap().finish().unwrap();
@@ -782,6 +818,103 @@ fn attachment_requirements_use_all_file_specs() {
     }
 }
 
+fn missing_attachment_mime(archive: PdfA, verifier: impl Verifier) -> io::Result<Vec<Diagnostic>> {
+    let targets = Targets {
+        archive: Some(archive),
+        ua1: false,
+    };
+    let mut doc = Document::new_checked(Vec::new(), targets, verifier)?;
+    doc.start_page(100., 100.)?.finish()?;
+    if targets.requires_tagging() {
+        doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+    }
+    let mut file = yuba::Attachment::new("first.txt");
+    file.mime_type = Some("text/plain");
+    file.modified = Some("2026-02-01".parse()?);
+    file.relationship = Some(yuba::AssociationKind::Data);
+    doc.attach(file, b"ok")?;
+    file.mime_type = None;
+    file.name = "z.txt";
+    doc.set_source(SourceId::new(42));
+    doc.attach_reader(file, &b"streamed"[..])?;
+    doc.set_source(SourceId::new(99));
+    file.name = "a.txt";
+    file.relationship = None;
+    doc.attach(file, b"last")?;
+    let mut site = None;
+    let (bytes, diagnostics) = doc.finish_checked_with_locations(
+        &Metadata::default(),
+        Mode::Report,
+        |_| {},
+        |issue, location| {
+            if issue.rule == "yuba.attachment-mime" {
+                assert_eq!(location.source, SourceId::new(42));
+                assert!(site.replace(location.object.unwrap()).is_none());
+            }
+        },
+    )?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.contains("pdfaid:part"), diagnostics.is_empty());
+    if let Some(id) = site {
+        let start = format!("{} 0 obj", id.get());
+        let object = pdf
+            .split_once(&start)
+            .unwrap()
+            .1
+            .split_once("endobj")
+            .unwrap()
+            .0;
+        assert!(object.contains("/EmbeddedFile") && object.contains("streamed"));
+    }
+    Ok(diagnostics)
+}
+
+#[test]
+fn archive_attachment_mime_is_checked_independently_of_relationship() -> io::Result<()> {
+    use PdfA::*;
+    for archive in [A2a, A2b, A2u, A3a, A3b, A3u, A4, A4e, A4f] {
+        let issues = missing_attachment_mime(archive, Accept(io::sink()))?;
+        if matches!(archive, A2a | A2b | A2u) {
+            assert!(issues.is_empty());
+        } else {
+            assert_eq!(issues.len(), 2, "{archive}: {issues:?}");
+            assert!(issues.iter().any(|d| d.rule == "yuba.relationship"));
+            assert!(issues.iter().any(|d| d.rule == "yuba.attachment-mime"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_mime_alone_blocks_a_strict_archive_claim() -> io::Result<()> {
+    let mut out = Vec::new();
+    let mut doc = Document::new_checked(
+        &mut out,
+        Targets {
+            archive: Some(PdfA::A3b),
+            ua1: true,
+        },
+        Accept(io::sink()),
+    )?;
+    doc.tag(None, yuba::Tag::new(yuba::Role::Document))?;
+    doc.start_page(100., 100.)?.finish()?;
+    let mut file = yuba::Attachment::new("data.bin");
+    file.relationship = Some(yuba::AssociationKind::Data);
+    doc.attach(file, b"data")?;
+    let meta = Metadata {
+        title: Some("Report"),
+        language: Some("en"),
+        ..Default::default()
+    };
+    let error = doc.finish_checked(&meta, Mode::Strict, |_| {}).unwrap_err();
+    let rejected = error.get_ref().unwrap().downcast_ref::<Rejected>().unwrap();
+    assert_eq!(rejected.0.len(), 1);
+    assert_eq!(rejected.0[0].profile, Profile::Archive(PdfA::A3b));
+    assert_eq!(rejected.0[0].rule, "yuba.attachment-mime");
+    assert!(!out.ends_with(b"%%EOF\n"));
+    Ok(())
+}
+
 #[cfg(feature = "verapdf")]
 #[test]
 #[ignore = "requires veraPDF"]
@@ -801,6 +934,13 @@ fn external_attachment_diagnostics() {
             "{diagnostics:?}"
         );
         assert_eq!(diagnostics.last().unwrap().rule, local);
+    }
+    for (archive, rule) in [(A3b, "6.8-1"), (A4f, "6.9-1")] {
+        let verifier =
+            VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
+        let issues = missing_attachment_mime(archive, verifier).unwrap();
+        assert!(issues.iter().any(|d| d.rule == rule), "{issues:?}");
+        assert!(issues.iter().any(|d| d.rule == "yuba.attachment-mime"));
     }
 }
 

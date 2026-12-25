@@ -1151,3 +1151,215 @@ fn compressed_gradients_round_trip_in_both_encodings() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+#[test]
+fn antialias_distinguishes_shadings_but_shares_functions() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let axis = Gradient::Linear([0., 0., 100., 0.]);
+    let plain = doc.register_gradient(axis, &stops)?;
+    assert!(!doc.set_gradient_anti_alias(true));
+    let mut page = doc.start_page(100., 100.)?;
+    let smooth = page.register_gradient(axis, &stops)?;
+    assert_ne!(smooth, plain);
+    assert_eq!(smooth, page.register_gradient(axis, &stops)?);
+    let sweep = Gradient::Sweep([50., 50., 0.]);
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 100.).unwrap());
+    for id in [
+        smooth,
+        page.register_gradient(Gradient::Radial([50., 50., 0., 50., 50., 50.]), &stops)?,
+        page.register_gradient(sweep, &stops)?,
+        page.register_repeating_gradient(sweep, 0.0..0.5, &stops)?,
+    ] {
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    assert!(page.set_gradient_anti_alias(false));
+    page.finish()?;
+    assert_eq!(plain, doc.register_gradient(axis, &stops)?);
+    let bytes = doc.finish()?;
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(pdf.matches("/AntiAlias true").count(), 4);
+    assert_eq!(pdf.matches("/AntiAlias").count(), 4);
+    assert_eq!(pdf.matches("/FunctionType 2").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_intervals_validate_and_cache_spread() -> std::io::Result<()> {
+    use yuba::GradientSpread::*;
+    let mut doc = Document::new(Vec::new())?;
+    let shape = Gradient::Sweep([50., 50., 45.]);
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let n = doc.stats().objects;
+    for spread in [Pad, Repeat, Reflect] {
+        for interval in [0.5..0.5, 0.5..0.25, f32::NAN..1., 0.0..f32::INFINITY] {
+            assert!(
+                doc.register_gradient_interval(shape, interval, &stops, spread)
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(doc.stats().objects, n);
+    let range = 0.125..0.375;
+    let repeat = doc.register_repeating_gradient(shape, range.clone(), &stops)?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert_eq!(
+        repeat,
+        page.register_gradient_interval(shape, range.clone(), &stops, Repeat)?
+    );
+    let mirror = page.register_gradient_interval(shape, range.clone(), &stops, Reflect)?;
+    let pad = page.register_gradient_interval(shape, range, &stops, Pad)?;
+    assert_ne!(mirror, repeat);
+    assert_ne!(pad, repeat);
+    assert_ne!(pad, mirror);
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn partial_sweep_pads_and_reflects() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::GradientSpread::*;
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let mut page = doc.start_page(400., 200.)?;
+    for (x, spread) in [(0., Pad), (200., Reflect)] {
+        let id = page.register_gradient_interval(
+            Gradient::Sweep([x + 100., 100., 0.]),
+            0.125..0.375,
+            &stops,
+            spread,
+        )?;
+        let path = PathBuilder::from_rect(Rect::from_xywh(x, 0., 200., 200.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        400,
+        200,
+        &[
+            (180, 80, [0; 3]),
+            (100, 20, [128; 3]),
+            (20, 100, [255; 3]),
+            (100, 180, [255; 3]),
+            (380, 80, [88; 3]),
+            (300, 20, [128; 3]),
+            (220, 100, [128; 3]),
+            (300, 180, [128; 3]),
+            (240, 160, [0; 3]),
+            (360, 160, [255; 3]),
+        ],
+        9,
+    )
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn alternating_sweep_keeps_both_horizontal_sectors() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let id = doc.register_repeating_gradient(
+        Gradient::Sweep([160., 40., 0.]),
+        -0.125..0.375,
+        &[(0., red), (0.5, red), (0.5, blue), (1., blue)],
+    )?;
+    let mut page = doc.start_page(240., 240.)?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(100., 0., 120., 80.).unwrap());
+    page.fill_gradient(id, &path, FillRule::NonZero)?;
+    page.with_transparency(yuba::Transparency::opacity(0.5), |page| {
+        page.with_transform(yuba::geom::Transform::from_translate(0., 100.), |p| {
+            p.fill_gradient(id, &path, FillRule::NonZero)
+        })
+    })?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    common::check_pixels(
+        pdf,
+        240,
+        240,
+        &[
+            (115, 200, [255, 0, 0]),
+            (205, 200, [255, 0, 0]),
+            (160, 170, [0, 0, 255]),
+            (160, 230, [0, 0, 255]),
+            (160, 130, [127, 127, 255]),
+            (160, 70, [127, 127, 255]),
+            (115, 100, [255, 127, 127]),
+            (205, 100, [255, 127, 127]),
+        ],
+        5,
+    )
+}
+
+#[test]
+fn repeated_sectors_share_the_translucent_fan_across_pages() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let stops = |t| {
+        [
+            (0., Color::Gray(0)),
+            (t, Color::Gray(0)),
+            (t, Color::Gray(255)),
+            (1., Color::Gray(255)),
+        ]
+    };
+    let shape = Gradient::Sweep([40., 40., 90.]);
+    let fan = doc.register_repeating_gradient(shape, -0.125..0.375, &stops(0.5))?;
+    let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 80., 80.).unwrap());
+    for _ in 0..3 {
+        assert_eq!(
+            doc.register_repeating_gradient(shape, -0.125..0.375, &stops(0.5))?,
+            fan
+        );
+        let mut page = doc.start_page(80., 80.)?;
+        page.with_transparency(yuba::Transparency::opacity(0.5), |p| {
+            p.fill_gradient(fan, &path, FillRule::NonZero)
+        })?;
+        page.finish()?;
+    }
+    for (span, edge) in [(0.000001, 0.5), (0.05, 0.5), (0.5, 0.000001)] {
+        doc.register_repeating_gradient(shape, 0.0..span, &stops(edge))?;
+    }
+    let bytes = doc.finish()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches("/ShadingType 6").count(), 1);
+    assert_eq!(raw.matches("/Subtype /Form").count(), 1);
+    assert_eq!(raw.matches("/ShadingType 1").count(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn repeated_sectors_apply_the_luminosity_mask_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(120., 80.)?;
+    let red = Color::Rgb(255, 0, 0);
+    let blue = Color::Rgb(0, 0, 255);
+    let group = page.create_gradient_group(
+        Gradient::Sweep([60., 40., 0.]).interval(-0.125..0.375),
+        &[
+            (0., red, 255),
+            (0.5, red, 255),
+            (0.5, blue, 128),
+            (1., blue, 128),
+        ],
+        yuba::GradientSpread::Repeat,
+        Rect::from_xywh(0., 0., 120., 80.).unwrap(),
+    )?;
+    page.draw_group(&group)?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        120,
+        80,
+        &[
+            (15, 40, [255, 0, 0]),
+            (105, 40, [255, 0, 0]),
+            (60, 10, [127, 127, 255]),
+            (60, 70, [127, 127, 255]),
+        ],
+        5,
+    )
+}

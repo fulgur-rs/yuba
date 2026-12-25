@@ -14,6 +14,20 @@ If the color and opacity buffers are already separate, pass both to `doc.registe
 
 To position an encoded image by pixel dimensions, use `let (id, width, height) = page.register_sized_image(data, limits, options)?;`. Before starting a page, use `doc.register_sized_image`.
 
+### Reading raw pixels from a pipe
+
+Use `Document::register_pixel_streams` or `Page::register_pixel_streams` when the producer can supply separate color and opacity streams. Pass a `PixelStreams` with the dimensions, sample depth, color format and mutable readers. Yuba consumes the optional opacity stream first, then the Gray, RGB or CMYK stream. Each reader stops after exactly the declared number of samples, leaving any following data for the caller. A short plane returns `UnexpectedEof`. Discard partial output after a read or write error.
+
+Readers need no seeking or full image buffer. Yuba compresses samples as they arrive and skips the deduplication index. Reuse the returned `ImageId` to draw the same image again. For opaque images set `alpha: None`. For other images choose the representation before reading the first sample.
+
+| `PixelStreams::alpha` | Input per pixel | PDF representation |
+|---|---|---|
+| `Some(AlphaStream::Soft(&mut input))` | One sample at the color depth | Soft mask, including fully opaque input |
+| `Some(AlphaStream::Binary(&mut input))` | One byte, 0 or 255 | Explicit one-bit mask |
+| `Some(AlphaStream::Packed(&mut input))` | One bit, most significant bit first | Explicit one-bit mask |
+
+Both explicit masks work in PDF/A-1. A zero leaves the background untouched. A set bit or 255 paints the color sample. Binary input rejects intermediate values, even if the color depth is 16 bits. For packed input start each row at a byte boundary. Yuba ignores unused low bits and reads exactly `ceil(width / 8) × height` bytes. To paint a packed stencil in different fill colors, use `doc.register_stencil_stream(width, height, &mut input)?` or the same method on a page.
+
 ## Encoded images
 
 `Document::register_image` accepts JPEG, PNG, GIF and WebP. Yuba preserves 16-bit PNG samples, including alpha, and rejects them in PDF 1.4. Animated images use the first frame.
@@ -21,6 +35,8 @@ To position an encoded image by pixel dimensions, use `let (id, width, height) =
 Yuba reads embedded ICC profiles from JPEG, PNG and WebP and profiles preceding the first GIF frame. `ImageOptions::profile` takes precedence over embedded profiles, followed by document defaults. JPEG profile chunks are reassembled in sequence number order. Profiles incompatible with the component count or PDF version return an error.
 
 Yuba embeds 8-bit gray, RGB and YCbCr JPEGs directly after checking headers and the end marker. It skips full compressed data validation. For RGB samples, Yuba specifies `/ColorTransform 0`. When only the R, G and B component IDs identify RGB, Yuba adds an Adobe APP14 marker while streaming the original compressed samples. This keeps readers from interpreting them as YCbCr. Conflicting JFIF and Adobe transforms or repeated APP14 markers in three-component JPEGs cause `register_direct_jpeg` to return `None`. The general image API then decodes the pixels.
+
+For a JPEG whose frame header declares a zero height, Yuba reads the Define Number of Lines (DNL) marker after the first scan. Missing or malformed line counts return an error before image or profile registration. The height limit applies to the resolved value. Direct embedding streams the JPEG with the height in the frame header and the DNL marker removed. Compressed samples stay intact. If conversion to RGB requires decoding, the normalized copy also counts against the image allocation budget.
 
 Adobe APP14 8-bit CMYK or YCCK JPEGs with a CMYK profile can coexist with an RGB document default. Yuba decodes to RGB if the image explicitly requests an RGB profile or lacks a profile and the document sets only RGB. This decoding performs no ICC conversion.
 
@@ -38,7 +54,19 @@ For static non-interlaced gray-alpha and RGBA PNGs with at least 64 KiB of decod
 
 For static, non-interlaced palette PNGs, Yuba validates the palette and pixel indices, ignoring row padding. It embeds the original compressed indices and uses the RGB palette with the selected color profile. With interpolation enabled, Yuba expands the indices to RGB one row at a time so viewers interpolate colors correctly. A transparency table (`tRNS`) supplies the optional mask. Entries beyond the table are opaque.
 
-The image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers. Other PNGs, GIFs and WebP images require decoded pixel buffers.
+For static Adam7 palette PNGs, the seven passes fill a packed canvas using `ceil(width × bits / 8) × height` bytes at 1, 2, 4 or 8 bits per index. Yuba validates the indices before writing the image. With interpolation off, it recompresses the packed rows directly. With interpolation on, it expands RGB in blocks of up to 8,192 pixels. A separate pass over the same canvas supplies opacity when needed.
+
+For both types of palette PNG, the image budget counts three bytes per pixel for RGB or four with a transparency table. Yuba uses up to 24 KiB or 32 KiB respectively for matching equivalent raw pixels, in addition to the decoder and row buffers.
+
+Yuba streams the first GIF frame when it fits within the canvas, uses non-interlaced storage and the decoded RGBA canvas is at least 64 KiB. It checks all palette indices before emitting image objects. With interpolation off, it compresses the indices into an Indexed RGB image and uses a color key for full frames if the transparent index occurs. With interpolation on, it expands colors and opacity in separate passes so viewers interpolate RGB samples. Embedded profiles apply to the palette or expanded RGB.
+
+For partial frames, Yuba generates transparent black padding as it writes each plane. An opacity mask covers both the padding and any transparent pixels in the frame. PDF/A-1 uses a one-bit stencil. When all 256 palette entries are present and none is black, Yuba streams RGB colors to preserve the padding color during downsampling.
+
+The GIF budget counts four bytes per canvas pixel plus any embedded profile selected for use. Yuba checks 8,192 indices at a time and uses up to 32 KiB of RGBA scratch space for matching raw pixels. The decoder also needs working memory and can retain metadata. Smaller GIFs, interlaced frames, frames extending beyond the canvas, other PNGs and static WebP images use decoded pixel buffers.
+
+For animated WebP, Yuba borrows the compressed data for the first frame and decodes that rectangle once. It checks the frame dimensions against the canvas and the compressed image header. For a partial frame, Yuba generates black margins while hashing and writing the planes. Margins are transparent when the animation declares alpha. Binary coverage in PDF/A-1 uses a one-bit stencil.
+
+The WebP image budget still counts the entire output canvas at three bytes per pixel for RGB or four for RGBA. The decoded frame can use four bytes per pixel even for RGB output. The decoder also needs temporary memory. See the [WebP measurements](performance.md#webp-の先頭フレーム).
 
 ## Image reuse and memory
 
@@ -46,13 +74,13 @@ For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately dur
 
 For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to skip hashing and storing image identities. To deduplicate in batches, pass a positive entry count. After the batch fills, the next distinct image starts a new batch. Use `None` for document-wide deduplication. Call `doc.clear_image_cache()` to release the index between sections. Existing handles remain valid in every mode. Keep handles for recurring images such as logos. Re-registering an evicted image writes another copy.
 
-With deduplication enabled, Yuba remembers the most recent PNG, GIF, WebP or decoded JPEG registration. Repeating the same bytes, effective image options and decoder limits can skip decoding. Only the digest, registration settings, dimensions, length and handle are kept. The original bytes and decoded pixels can be released immediately. Direct JPEGs reuse their compressed-data index. Reusing an `ImageId` also avoids the cost of hashing.
+With deduplication enabled, Yuba remembers the most recent PNG, GIF, WebP or JPEG registration. Repeating the same bytes, effective image options and decoder limits can skip decoding. Only the digest, registration settings, dimensions, length and handle are kept. The original bytes and decoded pixels can be released immediately. For direct JPEGs a hit skips header parsing and ICC reassembly. A previously decoded JPEG still returns `None` from `register_direct_jpeg` when it needs conversion. Reusing an `ImageId` also avoids the cost of hashing.
 
-`doc.stats().image_decode_cache_hits` counts registrations that skipped decoding through this shortcut. `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
+`doc.stats().image_decode_cache_hits` counts registrations that reused a validated image through this shortcut. `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
 ## Transparency in PDF/A-1
 
-For PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque images omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
+For borrowed pixel buffers in PDF/A-1, binary alpha (0 or 255) uses a 1-bit mask. Fully opaque buffers omit the mask. Yuba preserves intermediate alpha values and reports the first soft mask as `yuba.image-soft-mask`. Strict mode aborts output. Report mode completes the PDF without a conformance declaration.
 
 PDF/A-1 diagnostics also cover fill or stroke opacity below 1, non-normal blend modes, transparency groups and graphics state soft masks. Yuba retains only the first emitted object number per category. External validator diagnostics are returned separately.
 

@@ -51,6 +51,24 @@ Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a spe
 
 Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path.
 
+### Gradients with opacity
+
+Use a third component at each stop for opacity, from 0 (transparent) to 255 (opaque). Create the group once and draw it on any page of the document. The bounds clip the gradient in local PDF coordinates.
+
+```rust
+let bounds = yuba::geom::Rect::from_xywh(0., 0., 120., 40.).unwrap();
+let red = yuba::paint::Color::Rgb(255, 0, 0);
+let fade = page.create_gradient_group(
+    yuba::Gradient::Linear([0., 0., 120., 0.]),
+    &[(0., red, 0), (1., red, 255)],
+    yuba::GradientSpread::Pad,
+    bounds,
+)?;
+page.draw_group(&fade)?;
+```
+
+A varying opacity uses a second vector shading as a luminosity mask. Uniform opacity skips the mask. For PDF/A-1, use an opaque shading with `fill_gradient` to avoid transparency groups.
+
 ### Paint caches
 
 Yuba reuses the latest interpolation function in each color space across different axes and radii. On documents with many unique gradients or transparency settings, call `doc.set_paint_cache_limit(Some(256))` to keep up to 256 entries **per index** for gradient definitions, gradient pattern transforms and transparency states. Each index starts a fresh batch at the next distinct entry after it fills. Use `None` for document-wide indexing (default) or `Some(0)` to skip these indexes while retaining the latest functions.

@@ -791,3 +791,85 @@ fn full_pattern_index_updates_one_transform_without_evicting_others() -> std::io
     );
     Ok(())
 }
+
+#[test]
+fn large_sweep_streams_whole_patches_in_both_encodings() -> Result<(), Box<dyn std::error::Error>> {
+    struct Sink(Vec<u8>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(bytes.len() <= 65536, "write of {} bytes", bytes.len());
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let stops: Vec<_> = (0..=4097)
+        .map(|i| (i as f32 / 4097., Color::Rgb(i as u8, 20, 40)))
+        .collect();
+    let shape = Gradient::Sweep([50., 50., 30.]);
+    let mut expected = None;
+    for ascii in [false, true] {
+        let mut doc = if ascii {
+            Document::new_ascii(Sink(Vec::new()), (1, 7))?
+        } else {
+            Document::new(Sink(Vec::new()))?
+        };
+        let id = doc.register_gradient(shape, &stops)?;
+        assert_eq!(id, doc.register_gradient(shape, &stops)?);
+        let mut page = doc.start_page(100., 100.)?;
+        let path = PathBuilder::from_rect(Rect::from_xywh(0., 0., 100., 100.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+        page.finish()?;
+        let pdf = doc.finish()?.0;
+        assert!(!ascii || pdf.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(pdf),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut meshes = 0;
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream"
+                || obj
+                    .try_get_stream_dict()?
+                    .try_get_key(b"/ShadingType")?
+                    .as_integer()
+                    != Some(6)
+            {
+                continue;
+            }
+            meshes += 1;
+            let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+            assert_eq!(data.len(), 4097 * 61);
+            for (i, patch) in data.as_chunks::<61>().0.iter().enumerate() {
+                assert_eq!(patch[0], 0);
+                if i > 0 {
+                    // The end of the previous arc is the start of the next one.
+                    let end = (i - 1) * 61 + 25;
+                    assert_eq!(&patch[13..17], &data[end..end + 4]);
+                }
+                assert_eq!(&patch[49..52], &[i as u8, 20, 40]);
+                assert_eq!(&patch[58..], &[(i + 1) as u8, 20, 40]);
+            }
+            let hash = blake3::hash(&data);
+            assert_eq!(*expected.get_or_insert(hash), hash);
+        }
+        assert_eq!(meshes, 1);
+    }
+    let mut short = vec![0; 80000];
+    let mut doc = Document::new(short.as_mut_slice())?;
+    assert_eq!(
+        doc.register_gradient(shape, &stops).unwrap_err().kind(),
+        std::io::ErrorKind::WriteZero
+    );
+    assert!(doc.finish().is_err());
+    Ok(())
+}

@@ -274,7 +274,10 @@ fn dict(h: &Handle, depth: usize, stream: bool) -> Result<Dictionary> {
         let key = name(&k)?;
         let obj = match key {
             b"Length" if stream => continue,
-            b"Filter" | b"DecodeParms" if stream => array(&v)?,
+            b"Filter" | b"DecodeParms" if stream => match array(&v)? {
+                Object::Null => continue,
+                entry => entry,
+            },
             b"Type" if v.type_name().map_err(malformed)? == "name" => value(&v, depth + 1, true)?,
             _ => value(&v, depth + 1, false)?,
         };

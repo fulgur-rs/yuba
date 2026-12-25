@@ -1660,6 +1660,10 @@ fn large_split_form_preserves_boundaries_and_checks_the_tail_before_writing() ->
         if i == 4 || i == 6 {
             stream.compress()?;
         }
+        if i == 3 {
+            // A large explicitly unfiltered segment must still take the raw path.
+            stream.dict.set("Filter", Object::Null);
+        }
         objects.push(Object::Reference(input.add_object(stream)));
     }
     let last = objects.last().unwrap().as_reference()?;
@@ -2404,5 +2408,108 @@ fn import_number_derived_placement() -> Test {
     page.draw_pdf_page(&form, PageBox::new(0., 0., 40., 80.))?;
     page.finish()?;
     doc.finish()?;
+    Ok(())
+}
+
+#[test]
+fn null_filter_preserves_split_content() -> Test {
+    let mut input = source();
+    let first = input
+        .get_dictionary(input.get_pages()[&2])?
+        .get(b"Contents")?
+        .as_reference()?;
+    let stream = input.get_object_mut(first)?.as_stream_mut()?;
+    stream.dict.set("Filter", Object::Null);
+    stream.dict.set("DecodeParms", Object::Null);
+    check_merged_instructions(
+        input,
+        b"1 0 0 rg 10 20 40 40 re f \n40 0 0 40 50 20 cm /Im Do",
+    )
+}
+
+#[test]
+fn null_filter_is_absent_when_adding_ascii85() -> Test {
+    let mut input = source();
+    let page = input.get_pages()[&2];
+    let first = input
+        .get_dictionary(page)?
+        .get(b"Contents")?
+        .as_reference()?;
+    input
+        .get_dictionary_mut(page)?
+        .set("Resources", dictionary! {});
+    let stream = input.get_object_mut(first)?.as_stream_mut()?;
+    let bytes = b"%\x80\nq Q";
+    *stream = Stream::new(
+        dictionary! {"Filter"=>Object::Null, "DecodeParms"=>Object::Null},
+        bytes.to_vec(),
+    );
+    for file in [false, true] {
+        if file && !cfg!(feature = "flpdf") {
+            continue;
+        }
+        let mut doc = Document::new_ascii(Vec::new(), (1, 7))?;
+        let mut src = match file {
+            #[cfg(feature = "flpdf")]
+            true => {
+                let mut data = Vec::new();
+                input.clone().save_to(&mut data)?;
+                doc.open_pdf_source(Cursor::new(data), Limits::default())?
+            }
+            _ => doc.pdf_source(&input, Limits::default())?,
+        };
+        src.set_stream_limits(yuba::import::StreamLimits {
+            max_filters: Some(0),
+            ..Default::default()
+        });
+        doc.import_page(&mut src, 1)?;
+        doc.append_pdf_page(&mut src, 1)?;
+        let pdf = doc.finish()?;
+        assert!(pdf.is_ascii());
+        let parsed = lopdf::Document::load_mem(&pdf)?;
+        let mut count = 0;
+        for s in parsed.objects.values().filter_map(|o| o.as_stream().ok()) {
+            assert_eq!(s.filters()?, vec![b"ASCII85Decode".as_slice()]);
+            assert!(!s.dict.has(b"DecodeParms"));
+            assert_eq!(s.get_plain_content()?, bytes);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn null_filter_is_distinct_from_invalid_references_and_array_entries() -> Test {
+    let mut input = source();
+    let first = input
+        .get_dictionary(input.get_pages()[&2])?
+        .get(b"Contents")?
+        .as_reference()?;
+    let null = input.add_object(Object::Null);
+    for (entry, valid) in [
+        (Object::Reference((9999, 0)), false),
+        (Object::Array(vec![Object::Null]), false),
+        (Object::Name(b"Crypt".to_vec()), false),
+        (Object::Reference(null), true),
+    ] {
+        input
+            .get_object_mut(first)?
+            .as_stream_mut()?
+            .dict
+            .set("Filter", entry);
+        for index in [0, 1] {
+            let mut doc = Document::new(Vec::new())?;
+            let mut src = doc.pdf_source(&input, Limits::default())?;
+            let result = doc.import_page(&mut src, index);
+            if valid {
+                result?;
+                doc.start_page(10., 10.)?.finish()?;
+                doc.finish()?;
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
     Ok(())
 }

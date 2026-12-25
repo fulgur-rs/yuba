@@ -1,6 +1,8 @@
 //! Write the information dictionary and XMP packet from the same values.
+mod history;
 mod schema;
 use crate::{Document, writer::invalid};
+pub use history::XmpEvent;
 use pdf_writer::{
     Name, Str, TextStr,
     writers::{Catalog, DocumentInfo},
@@ -168,6 +170,7 @@ pub struct Metadata<'a> {
 
 #[derive(Default)]
 pub(crate) struct Properties {
+    events: Vec<XmpEvent>,
     modified: Option<Timestamp>,
     version_id: Option<String>,
     trapped: Option<bool>,
@@ -262,7 +265,9 @@ impl<W: Write> Document<W> {
         if !include_xmp
             && (!metadata.xmp_schemas.is_empty()
                 || self.properties.as_ref().is_some_and(|p| {
-                    p.version_id.is_some() || (p.trapped.is_some() && self.version().0 == 2)
+                    !p.events.is_empty()
+                        || p.version_id.is_some()
+                        || (p.trapped.is_some() && self.version().0 == 2)
                 }))
         {
             return Err(invalid("custom properties require XMP"));
@@ -450,6 +455,7 @@ impl<'a> Metadata<'a> {
             x.element("ModifyDate", Namespace::Xmp).value(date.as_str());
         }
         if let Some(props) = properties {
+            history::write(&mut x, &props.events);
             if let Some(v) = &props.version_id {
                 x.version_id(v);
             }

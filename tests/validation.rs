@@ -38,6 +38,8 @@ fn claims_are_gated_by_validation() {
         let mut doc =
             Document::new_checked(&mut out, Targets::UA1, Probe(&mut candidate, pass)).unwrap();
         doc.set_version_id("release-2").unwrap();
+        doc.add_xmp_event(yuba::XmpEvent::new("saved", "2026-02-01".parse().unwrap()))
+            .unwrap();
         doc.set_trapped(false);
         doc.tag(None, yuba::Tag::new(yuba::Role::Document)).unwrap();
         doc.start_page(100., 100.).unwrap().finish().unwrap();
@@ -86,6 +88,7 @@ fn claims_are_gated_by_validation() {
             let pdf = String::from_utf8_lossy(&out);
             assert!(pdf.contains("<xmpMM:VersionID>release-2</xmpMM:VersionID>"));
             assert!(pdf.contains("<pdf:Trapped>False</pdf:Trapped>"));
+            assert_eq!(pdf.matches("<stEvt:action>saved</stEvt:action>").count(), 1);
         }
     }
 }
@@ -360,8 +363,29 @@ mod external {
                 file.modified = meta.created;
                 doc.attach(file, b"crane")?;
             }
+            let mut event = yuba::XmpEvent::new("converted", meta.created.unwrap());
+            event.software_agent = Some("組版 & PDF".into());
+            event.parameters = Some("from text/html to application/pdf".into());
+            event.instance_id = Some("urn:uuid:6f0ed1da-aa64-410f-aab2-57a93a6b44b5".into());
+            let supports_changed = matches!(archive, A4 | A4e | A4f);
+            event.changed = Some("/".into());
+            if !supports_changed {
+                let err = doc.add_xmp_event(event.clone()).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+                event.changed = None;
+            }
+            doc.add_xmp_event(event)?;
             let (bytes, errors) = doc.finish_checked(&meta, Mode::Report, |_| {})?;
             let xml = String::from_utf8_lossy(&bytes);
+            assert_eq!(
+                xml.matches("<stEvt:action>converted</stEvt:action>")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                xml.contains("<stEvt:changed>/</stEvt:changed>"),
+                supports_changed
+            );
             assert!(xml.contains("<obs:species>鶴 &amp; Crane</obs:species>"));
             if let Some(notes) = notes {
                 assert!(xml.contains(&notes));

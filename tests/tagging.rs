@@ -346,6 +346,86 @@ fn incremental_structure_release() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn table_summary_is_versioned_and_scoped_to_an_open_table() -> std::io::Result<()> {
+    for version in [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0)] {
+        let mut doc = Document::new_ascii(Vec::new(), version)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+        let mut other = Document::new(Vec::new())?;
+        assert!(other.set_table_summary(&table, "foreign").is_err());
+        let before = doc.stats().objects;
+        assert!(doc.set_table_summary(&root, "wrong role").is_err());
+        if version < (1, 7) {
+            assert!(doc.set_table_summary(&table, "too early").is_err());
+            assert_eq!(before, doc.stats().objects);
+        } else {
+            doc.set_table_summary(&table, "Rows by city")?;
+            doc.flush()?;
+            assert_eq!(doc.stats().objects, before + 1);
+            assert!(doc.set_table_summary(&table, "duplicate").is_err());
+        }
+        doc.close_tag(&table)?;
+        assert!(doc.set_table_summary(&table, "closed").is_err());
+        doc.start_page(100., 100.)?.finish()?;
+        let bytes = doc.finish()?;
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).matches("/Summary ").count(),
+            usize::from(version >= (1, 7))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn table_summary_and_layout_survive_page_closure() -> Result<(), Box<dyn std::error::Error>> {
+    for version in [(1, 7), (2, 0)] {
+        let mut doc = Document::new_ascii(Vec::new(), version)?;
+        let root = doc.tag(None, Tag::new(Role::Document))?;
+        let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+        let mut page = doc.start_page(200., 100.)?;
+        let summary = "行は都道府県、列は年度別の人口。";
+        page.set_table_summary(&table, summary)?;
+        page.set_tag_layout(
+            &table,
+            &yuba::layout::Layout {
+                start_indent: Some(8.),
+                ..Default::default()
+            },
+        )?;
+        if version == (1, 7) {
+            page.close_tag(&table)?;
+        }
+        page.finish()?;
+        let data = doc.finish()?;
+        assert!(data.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(data),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let attrs = pdf
+            .root_handle()?
+            .try_get_key(b"/StructTreeRoot")?
+            .try_get_key(b"/K")?
+            .try_get_key(b"/K")?
+            .try_get_array_item(0)?
+            .try_get_key(b"/A")?
+            .try_get_array_as_vector()?;
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].try_get_key(b"/O")?.try_get_name()?, b"/Layout");
+        assert_eq!(attrs[1].try_get_key(b"/O")?.try_get_name()?, b"/Table");
+        assert_eq!(
+            attrs[1].try_get_key(b"/Summary")?.try_get_utf8_value()?,
+            summary.as_bytes()
+        );
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}
+
+#[test]
 fn table_and_list_attributes() {
     use yuba::{ListNumbering, TableHeaderScope};
     let mut doc = Document::new(Vec::new()).unwrap();
@@ -946,6 +1026,7 @@ fn explicit_table_headers_and_notes_pass_ua_without_scope() -> Result<(), Box<dy
     doc.compact_tag_references(true);
     let root = doc.tag(None, Tag::new(Role::Document))?;
     let table = doc.tag(Some(&root), Tag::new(Role::Table))?;
+    doc.set_table_summary(&table, "1ページ目は列見出し、2ページ目は各列の値。")?;
     let mut shared = None;
     for is_header in [true, false] {
         let row = doc.tag(Some(&table), Tag::new(Role::TR))?;

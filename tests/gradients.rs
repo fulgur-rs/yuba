@@ -1183,3 +1183,74 @@ fn antialias_distinguishes_shadings_but_shares_functions() -> std::io::Result<()
     assert_eq!(pdf.matches("/FunctionType 2").count(), 1);
     Ok(())
 }
+
+#[test]
+fn explicit_intervals_validate_and_cache_spread() -> std::io::Result<()> {
+    use yuba::GradientSpread::*;
+    let mut doc = Document::new(Vec::new())?;
+    let shape = Gradient::Sweep([50., 50., 45.]);
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let n = doc.stats().objects;
+    for spread in [Pad, Repeat, Reflect] {
+        for interval in [0.5..0.5, 0.5..0.25, f32::NAN..1., 0.0..f32::INFINITY] {
+            assert!(
+                doc.register_gradient_interval(shape, interval, &stops, spread)
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(doc.stats().objects, n);
+    let range = 0.125..0.375;
+    let repeat = doc.register_repeating_gradient(shape, range.clone(), &stops)?;
+    let mut page = doc.start_page(100., 100.)?;
+    assert_eq!(
+        repeat,
+        page.register_gradient_interval(shape, range.clone(), &stops, Repeat)?
+    );
+    let mirror = page.register_gradient_interval(shape, range.clone(), &stops, Reflect)?;
+    let pad = page.register_gradient_interval(shape, range, &stops, Pad)?;
+    assert_ne!(mirror, repeat);
+    assert_ne!(pad, repeat);
+    assert_ne!(pad, mirror);
+    page.finish()?;
+    doc.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pdftoppm and Ghostscript"]
+fn partial_sweep_pads_and_reflects() -> Result<(), Box<dyn std::error::Error>> {
+    use yuba::GradientSpread::*;
+    let mut doc = Document::new(Vec::new())?;
+    let stops = [(0., Color::Gray(0)), (1., Color::Gray(255))];
+    let mut page = doc.start_page(400., 200.)?;
+    for (x, spread) in [(0., Pad), (200., Reflect)] {
+        let id = page.register_gradient_interval(
+            Gradient::Sweep([x + 100., 100., 0.]),
+            0.125..0.375,
+            &stops,
+            spread,
+        )?;
+        let path = PathBuilder::from_rect(Rect::from_xywh(x, 0., 200., 200.).unwrap());
+        page.fill_gradient(id, &path, FillRule::NonZero)?;
+    }
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        400,
+        200,
+        &[
+            (180, 80, [0; 3]),
+            (100, 20, [128; 3]),
+            (20, 100, [255; 3]),
+            (100, 180, [255; 3]),
+            (380, 80, [88; 3]),
+            (300, 20, [128; 3]),
+            (220, 100, [128; 3]),
+            (300, 180, [128; 3]),
+            (240, 160, [0; 3]),
+            (360, 160, [255; 3]),
+        ],
+        9,
+    )
+}

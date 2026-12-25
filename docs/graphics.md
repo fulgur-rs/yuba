@@ -53,6 +53,8 @@ Use `Document::register_gradient_with_spread(shape, stops, spread, bounds)` for 
 
 Use `doc.register_repeating_gradient(shape, 0.0..0.25, &stops)?` to repeat a specific interval. This example divides the linear axis, radial radius change or full sweep into four cycles. The PDF function stores one cycle. Large ramps stream during registration. Yuba groups intervals to bound conditional nesting and the number of procedures in the PDF calculator. Very dense ramps still cost more work per pixel in the reader.
 
+Use `doc.register_gradient_interval(Gradient::Sweep([100., 100., 0.]), 0.125..0.375, &stops, GradientSpread::Pad)?` to interpolate from 45° to 135°. The first color covers 0° to 45° and the last covers 135° to 360°. Angles increase counterclockwise from the starting ray. Choose `Reflect` to reverse the ramp every 90° or `Repeat` to restart it. The same method on a page shares the document cache.
+
 Define a sweep with `Gradient::Sweep([x, y, start_degrees])`. The start angle runs counterclockwise from the positive X axis in PDF coordinates. Colors interpolate over one turn. Yuba scales a vector mesh with segments of at most 11.25 degrees to cover the path. Large meshes stream in blocks during registration, including in ASCII mode. You can release the stops after registration.
 
 ### Gradients with opacity

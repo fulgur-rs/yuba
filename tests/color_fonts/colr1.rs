@@ -1563,7 +1563,7 @@ fn composite_validation_prioritizes_invalid_siblings() -> Test {
     Ok(())
 }
 
-fn nested_inside(mode: u8, inner: u8) -> Vec<u8> {
+pub(super) fn nested_inside(mode: u8, inner: u8) -> Vec<u8> {
     let mut p = composite(mode);
     p.truncate(19);
     p[16] = 0; // Red source outline.
@@ -1715,4 +1715,77 @@ fn long_transform_prefix_keeps_paint_accounting_and_cycle_checks() -> Test {
     invalid_composite(&[14, 0, 0, 0, 0, 0, 0, 0])?;
     invalid_composite(&[14, 0, 0, 8, 0, 0, 0, 0, 11, 0, 1])?;
     invalid_composite(&[14, 0, 0, 8, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1])
+}
+
+fn nested_gradient(mode: u8, width: u16, alpha: u16) -> Vec<u8> {
+    let mut p = nested_inside(mode, 3);
+    p[3] = 14;
+    p[19 + 3] = (p.len() - 19) as u8;
+    p.extend([4, 0, 0, 16]);
+    p.extend(words(&[0, 0, width, 0, 0, 500]));
+    p.push(0);
+    p.extend(words(&[2, 0, 0, alpha, 0x4000, 1, alpha]));
+    p
+}
+
+#[test]
+fn nested_inside_resolves_empty_gradients_once() -> Test {
+    for mode in [5, 6] {
+        for (width, alpha) in [(500, 0), (0, 0x4000)] {
+            let mut p = nested_gradient(mode, width, alpha);
+            let font = layered(&p);
+            yuba::check_colr_v1(&font, 0, 0, [1], Some(12))?;
+            assert_eq!(
+                yuba::check_colr_v1(&font, 0, 0, [1], Some(11))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            let n = p.len();
+            p[n - 3] = 99;
+            invalid_composite(&p)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn nested_inside_invisible_gradient_preserves_outline() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(layered(&nested_gradient(5, 500, 0)), 0, &[])?;
+    let mut page = doc.start_page(60., 100.)?;
+    page.draw_glyphs(font, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        60,
+        100,
+        &[
+            (10, 50, [255, 127, 127]),
+            (30, 50, [255, 0, 0]),
+            (55, 50, [255; 3]),
+        ],
+        4,
+    )
+}
+
+#[test]
+fn nested_inside_charges_shared_visible_stops_per_use() -> Test {
+    let mut p = nested_gradient(5, 500, 0x4000);
+    // The outer outline and the nested bare fill reference the same
+    // gradient. Keep both stops red to avoid interpolation subdivisions.
+    p[3] = 8;
+    p[8 + 3] = 19 + p[19 + 3] - 8;
+    let n = p.len();
+    p[n - 3] = 0;
+    let font = layered(&p);
+    yuba::check_colr_v1(&font, 0, 0, [1], Some(15))?;
+    assert_eq!(
+        yuba::check_colr_v1(&font, 0, 0, [1], Some(14))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    Ok(())
 }

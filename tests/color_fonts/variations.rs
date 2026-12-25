@@ -3,20 +3,28 @@ use super::*;
 // One wght axis. At its maximum, move the left bar by 400 units
 // and reduce its opacity by half. The clip follows the moved bar.
 fn variable(mapped: bool) -> Arc<Vec<u8>> {
+    variable_paint(mapped, None)
+}
+
+fn variable_paint(mapped: bool, paint: Option<Vec<u8>>) -> Arc<Vec<u8>> {
     let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
     fvar.extend(b"wght");
     fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
     let mut colr = words(&[
         1, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 10,
     ]);
-    colr.extend([15, 0, 0, 12]);
-    colr.extend(words(&[0, 0, 0, 0]));
-    colr.extend([10, 0, 0, 6, 0, 2, 3]);
-    colr.extend(words(&[0, 0x4000, 0, 2]));
-    let clip = colr.len() as u32;
-    colr[22..26].copy_from_slice(&clip.to_be_bytes());
-    colr.extend([1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 12, 2]);
-    colr.extend(words(&[0, 0, 200, 1000, 0, 3]));
+    if let Some(paint) = paint {
+        colr.extend(paint);
+    } else {
+        colr.extend([15, 0, 0, 12]);
+        colr.extend(words(&[0, 0, 0, 0]));
+        colr.extend([10, 0, 0, 6, 0, 2, 3]);
+        colr.extend(words(&[0, 0x4000, 0, 2]));
+        let clip = colr.len() as u32;
+        colr[22..26].copy_from_slice(&clip.to_be_bytes());
+        colr.extend([1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 12, 2]);
+        colr.extend(words(&[0, 0, 200, 1000, 0, 3]));
+    }
     if mapped {
         let map = colr.len() as u32;
         colr[26..30].copy_from_slice(&map.to_be_bytes());
@@ -362,5 +370,32 @@ fn entirely_negative_radial_interval_keeps_extended_color() -> Test {
         p.finish()?;
         common::check_pixels(doc.finish()?, 100, 100, &[(10, 50, expected)], 3)?;
     }
+    Ok(())
+}
+
+#[test]
+fn nested_inside_uses_instance_opacity_once() -> Test {
+    let mut p = super::colr1::nested_inside(6, 3);
+    p[3] = 14;
+    p[19 + 3] = (p.len() - 19) as u8;
+    p.push(3);
+    p.extend(words(&[1, 0x2000, 0, 2]));
+    let font = variable_paint(false, Some(p));
+    let check = |weight, budget| {
+        yuba::ColrLimits {
+            max_variation_work: budget,
+            ..Default::default()
+        }
+        .check_instance(&font, 0, 0, &[(*b"wght", weight)], [1], [0; 3])
+    };
+    check(900., 1)?;
+    assert_eq!(
+        check(900., 0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        check(400., 1).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
     Ok(())
 }

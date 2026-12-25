@@ -689,7 +689,13 @@ fn walk<'a>(
                                 && if *invert {
                                     !*swap
                                 } else {
-                                    extents.unbounded(colr, palette, first.clone(), left)?
+                                    extents.unbounded(
+                                        colr,
+                                        palette,
+                                        first.clone(),
+                                        left,
+                                        &mut pending,
+                                    )?
                                 };
                             if reverse {
                                 std::mem::swap(&mut first, &mut second);
@@ -739,7 +745,7 @@ fn walk<'a>(
                         .checked_sub(1)
                         .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
                     if let Some(brush) = defer_unsupported(
-                        brush::resolve(child, colr, palette, &mut left),
+                        extents.resolve(child, colr, palette, &mut left),
                         &mut pending,
                     )? {
                         send(Event::Layer(key, t, brush))?;
@@ -760,9 +766,10 @@ fn walk<'a>(
                 }
             }
             leaf if is_brush(&leaf) => {
-                if let Some(brush) =
-                    defer_unsupported(brush::resolve(leaf, colr, palette, &mut left), &mut pending)?
-                {
+                if let Some(brush) = defer_unsupported(
+                    extents.resolve(leaf, colr, palette, &mut left),
+                    &mut pending,
+                )? {
                     if discarded != 0 {
                         continue;
                     }

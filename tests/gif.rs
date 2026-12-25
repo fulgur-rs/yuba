@@ -357,7 +357,7 @@ fn downsampled_padding_matches_transparent_black() -> Test {
             !no_black
         );
         common::check_first_page(pdf, 128, 32, 1, |cmd, raster| {
-            for (i, row) in raster.chunks_exact(128 * 3).enumerate() {
+            for (i, row) in raster.as_chunks::<{ 128 * 3 }>().0.iter().enumerate() {
                 assert!(
                     row[..64 * 3] == row[64 * 3..],
                     "{cmd} row {i}, full {full}, no_black {no_black}"

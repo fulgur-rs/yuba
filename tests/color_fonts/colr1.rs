@@ -1694,3 +1694,25 @@ fn nested_inside_ignores_invisible_extent_but_validates_its_palette() -> Test {
     p[19 + 16] = 99;
     invalid_composite(&p)
 }
+
+#[test]
+fn long_transform_prefix_keeps_paint_accounting_and_cycle_checks() -> Test {
+    let mut p = nested_inside(5, 3);
+    let child = p.split_off(19);
+    for _ in 0..20_000 {
+        p.extend([14, 0, 0, 8, 0, 0, 0, 0]);
+    }
+    p.extend(child);
+    let font = layered(&p);
+    yuba::check_colr_v1(&font, 0, 0, [1], Some(20_011))?;
+    assert_eq!(
+        yuba::check_colr_v1(&font, 0, 0, [1], Some(20_010))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    // Exercise the main walk without the inside-mask extent check.
+    invalid_composite(&[14, 0, 0, 0, 0, 0, 0, 0])?;
+    invalid_composite(&[14, 0, 0, 8, 0, 0, 0, 0, 11, 0, 1])?;
+    invalid_composite(&[14, 0, 0, 8, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1])
+}

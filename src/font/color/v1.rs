@@ -628,10 +628,18 @@ fn walk<'a>(
             .checked_sub(1)
             .ok_or_else(|| invalid("COLR glyph exceeds paint budget"))?;
         let addr = paint.offset_data().as_ref().as_ptr() as usize;
-        if !active.insert(addr) {
-            return Err(invalid("cyclic COLR paint"));
+        // A transform points forward by an unsigned relative offset.
+        // Only a zero offset can loop without crossing another paint
+        // type, so a transform chain needs no active set or leave frames.
+        if matches!(
+            paint,
+            Paint::Composite(_) | Paint::ColrLayers(_) | Paint::ColrGlyph(_) | Paint::Glyph(_)
+        ) {
+            if !active.insert(addr) {
+                return Err(invalid("cyclic COLR paint"));
+            }
+            stack.push(Step::Leave(addr));
         }
-        stack.push(Step::Leave(addr));
         match paint {
             Paint::Composite(c) => {
                 let backdrop = c.backdrop_paint().map_err(bad)?;
@@ -770,6 +778,9 @@ fn walk<'a>(
             }
             other => {
                 let (child, local) = transform(other, colr)?;
+                if child.offset_data().as_ref().as_ptr() as usize == addr {
+                    return Err(invalid("cyclic COLR paint"));
+                }
                 let combined = t.pre_concat(local);
                 if !combined.is_finite() {
                     return Err(invalid("non-finite COLR transform"));

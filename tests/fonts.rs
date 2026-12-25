@@ -1384,3 +1384,28 @@ fn descriptor_uses_same_avar2_location_as_subset() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn embedding_respects_versioned_os2_permissions() {
+    for (version, flags, allowed) in [
+        (0, 2, false),
+        (1, 0x300, true),
+        (2, 6, true),
+        (2, 0x100, false),
+        (3, 0x200, false),
+        (4, 6, false),
+        (4, 4, true),
+        (4, 8, true),
+    ] {
+        let mut table = vec![0; 96];
+        table[..2].copy_from_slice(&u16::to_be_bytes(version));
+        table[8..10].copy_from_slice(&u16::to_be_bytes(flags));
+        let mut doc = Document::new(Vec::new()).unwrap();
+        let data = test_font::fixture(vec![(b"OS/2", table)]);
+        assert_eq!(
+            doc.register_font(data, 0, &[]).is_ok(),
+            allowed,
+            "version {version}, flags {flags:#x}"
+        );
+    }
+}

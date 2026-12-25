@@ -1,11 +1,24 @@
 //! Vector glyph copies for clipped fragments that should not duplicate text.
 use super::*;
 use crate::geom::{PathBuilder, Transform};
-use ttf_parser::OutlineBuilder;
+use skrifa::outline::OutlinePen;
 
 #[derive(Default)]
-pub(super) struct Outline(pub(super) PathBuilder);
-impl OutlineBuilder for Outline {
+pub(super) struct Outline(PathBuilder, pub(super) f32);
+impl Outline {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn finish(&mut self) -> Option<crate::geom::Path> {
+        let path = std::mem::take(&mut self.0).finish()?;
+        if self.1 == 0. {
+            Some(path)
+        } else {
+            path.transform(Transform::from_translate(self.1, 0.))
+        }
+    }
+}
+impl OutlinePen for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y);
     }
@@ -247,12 +260,12 @@ impl<W: Write> Page<'_, W> {
                 }
                 continue;
             }
-            if face.outline_glyph(GlyphId(g.id), &mut outline).is_none() {
+            if face.outline_glyph(g.id, &mut outline).is_none() {
                 outline.0.clear();
                 continue;
             }
             let matrix = Transform::from_row(scale, 0., 0., scale, g.x, g.y);
-            let Some(path) = outline.0.finish().and_then(|p| p.transform(matrix)) else {
+            let Some(path) = outline.finish().and_then(|p| p.transform(matrix)) else {
                 self.doc.writer.invalidate();
                 return Err(invalid("invalid transformed glyph outline"));
             };

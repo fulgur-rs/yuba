@@ -28,10 +28,7 @@ impl<'a> Instance<'a> {
             }
             (
                 table.var_index_map().transpose().map_err(bad)?,
-                face.variation_coordinates()
-                    .iter()
-                    .map(|c| F2Dot14::from_bits(c.get()))
-                    .collect(),
+                face.location.coords().to_vec(),
             )
         } else {
             (None, Vec::new())

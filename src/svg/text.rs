@@ -7,16 +7,22 @@ use std::{
 };
 use usvg::fontdb::{Database, ID, Source};
 
+struct Axis {
+    tag: [u8; 4],
+    min_value: f32,
+    def_value: f32,
+    max_value: f32,
+}
 struct Font {
     data: FontData,
     index: u32,
-    axes: Vec<ttf_parser::VariationAxis>,
+    axes: Vec<Axis>,
     default: Option<FontId>,
     upem: f32,
     color: bool,
 }
 fn coordinates(
-    axes: &[ttf_parser::VariationAxis],
+    axes: &[Axis],
     variations: &[usvg::FontVariation],
     optical_size: Option<f32>,
 ) -> Result<Vec<([u8; 4], f32)>> {
@@ -24,7 +30,7 @@ fn coordinates(
     // coordinates supported by this face, in the order of its fvar table.
     let mut coords = Vec::new();
     for axis in axes {
-        let tag = axis.tag.to_bytes();
+        let tag = axis.tag;
         let value = variations
             .iter()
             .rev()
@@ -111,16 +117,25 @@ impl Fonts {
                 })
                 .ok_or_else(|| invalid("unavailable SVG font"))?,
         };
-        let face = ttf_parser::Face::parse(data.as_ref().as_ref(), index)
+        use skrifa::MetadataProvider;
+        let face = crate::font::Face::parse(data.as_ref().as_ref(), index)
             .map_err(|_| invalid("invalid SVG font"))?;
-        let tables = face.tables();
         let upem = f32::from(face.units_per_em());
-        let color = tables.colr.is_some()
-            || tables.svg.is_some()
-            || tables.sbix.is_some()
-            || tables.cbdt.is_some();
+        let color = [b"COLR", b"SVG ", b"sbix", b"CBDT"]
+            .iter()
+            .any(|tag| face.table(tag).is_some());
         let font = Font {
-            axes: face.variation_axes().into_iter().collect(),
+            axes: face
+                .font
+                .axes()
+                .iter()
+                .map(|a| Axis {
+                    tag: a.tag().to_be_bytes(),
+                    min_value: a.min_value(),
+                    max_value: a.max_value(),
+                    def_value: a.default_value(),
+                })
+                .collect(),
             data,
             index,
             default: None,
@@ -260,13 +275,11 @@ impl Fonts {
 #[test]
 fn svg_axes_follow_the_face_and_explicit_optical_size_wins() {
     use usvg::FontVariation as V;
-    let axis = |tag, min_value, def_value, max_value| ttf_parser::VariationAxis {
-        tag: ttf_parser::Tag::from_bytes(tag),
+    let axis = |tag: &[u8; 4], min_value, def_value, max_value| Axis {
+        tag: *tag,
         min_value,
         def_value,
         max_value,
-        name_id: 0,
-        hidden: false,
     };
     let axes = [axis(b"wght", 100., 400., 900.), axis(b"opsz", 8., 12., 72.)];
     let v = [

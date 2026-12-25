@@ -24,22 +24,25 @@ use std::{
     sync::Arc,
 };
 use subsetter::GlyphRemapper;
-use ttf_parser::{Face, GlyphId, Tag};
+mod face;
+pub(crate) use face::Face;
+use read_fonts::TableProvider;
 
 pub(crate) const SEGMENT_GLYPHS: usize = 1024;
 
 // Keep color preflight, glyph outlines and paint coordinates on the same
-// normalized location, including avar remapping performed by ttf-parser.
+// normalized location, including avar remapping.
 fn face_instance<'a>(bytes: &'a [u8], index: u32, axes: &[([u8; 4], f32)]) -> Result<Face<'a>> {
     let mut face = Face::parse(bytes, index).map_err(|_| invalid("invalid font face"))?;
-    for (tag, value) in axes {
-        if !value.is_finite() {
-            return Err(invalid("invalid variation coordinate"));
-        }
-        if face.is_variable() {
-            face.set_variation(Tag::from_bytes(tag), *value)
-                .ok_or_else(|| invalid("unsupported variation coordinates"))?;
-        }
+    use skrifa::MetadataProvider;
+    if axes.iter().any(|(_, v)| !v.is_finite()) {
+        return Err(invalid("invalid variation coordinate"));
+    }
+    if !axes.is_empty() {
+        face.location = face
+            .font
+            .axes()
+            .location(axes.iter().map(|(tag, v)| (skrifa::Tag::new(tag), *v)));
     }
     Ok(face)
 }
@@ -176,9 +179,9 @@ impl Advances {
     fn new(face: &Face<'_>, index: u32, axes: &[([u8; 4], f32)]) -> Option<Self> {
         use skrifa::{MetadataProvider, instance::LocationRef};
         let scale = 1000. / f32::from(face.units_per_em());
-        let cff2 = face.raw_face().table(Tag::from_bytes(b"CFF2")).is_some();
-        if cff2 || (face.is_variable() && !axes.is_empty()) {
-            let font = skrifa::FontRef::from_index(face.raw_face().data, index).ok()?;
+        let cff2 = face.table(b"CFF2").is_some();
+        if cff2 || (face.table(b"fvar").is_some() && !axes.is_empty()) {
+            let font = &face.font;
             let location = font
                 .axes()
                 .location(axes.iter().map(|(tag, v)| (skrifa::Tag::new(tag), *v)));
@@ -193,14 +196,18 @@ impl Advances {
                 });
             }
         }
-        let last = face.tables().hmtx?.metrics.len().checked_sub(1)?;
-        let (_, record) = face
-            .raw_face()
-            .table_records
-            .binary_search_by(|r| r.tag.cmp(&Tag::from_bytes(b"hmtx")))?;
+        let last = u16::try_from(face.font.hmtx().ok()?.h_metrics().len())
+            .ok()?
+            .checked_sub(1)?;
+        let record = face
+            .font
+            .table_directory()
+            .table_records()
+            .iter()
+            .find(|r| r.tag.get() == skrifa::Tag::new(b"hmtx"))?;
         Some(Self {
             source: WidthSource::Raw {
-                offset: usize::try_from(record.offset).ok()?,
+                offset: usize::try_from(record.offset.get()).ok()?,
                 last,
             },
             scale,
@@ -583,10 +590,7 @@ impl<W: Write> Document<W> {
         }
         let face =
             Face::parse(data.as_ref().as_ref(), index).map_err(|_| invalid("invalid font face"))?;
-        if face.permissions() == Some(ttf_parser::Permissions::Restricted)
-            || !face.is_subsetting_allowed()
-            || !face.is_outline_embedding_allowed()
-        {
+        if !face.allows_subset() {
             return Err(invalid("font disallows outline subsetting"));
         }
         if axes.iter().any(|(_, v)| !v.is_finite()) {
@@ -603,7 +607,7 @@ impl<W: Write> Document<W> {
         let count = face.number_of_glyphs();
         let units_per_em = face.units_per_em();
         let encoding = if !bitmap::has_outlines(&face)
-            && (face.tables().sbix.is_some() || bitmap::has_strikes(&face))
+            && (face.table(b"sbix").is_some() || bitmap::has_strikes(&face))
         {
             Encoding::Bitmap {
                 codes: Default::default(),
@@ -1238,7 +1242,7 @@ impl<W: Write> Page<'_, W> {
                 && !matches!(mode, GlyphPaint::Invisible)
             {
                 let bounds = if let Some(face) = &measure {
-                    face.glyph_bounding_box(GlyphId(g.id)).map(|r| {
+                    face.glyph_bounding_box(g.id).map(|r| {
                         (
                             [
                                 r.x_min as f32,
@@ -1436,7 +1440,7 @@ impl Font {
         }) = self.advances
         {
             for (cid, expected) in instance.widths.into_iter().enumerate() {
-                if expected.is_some() && face.glyph_hor_advance(GlyphId(cid as u16)) != expected {
+                if expected.is_some() && face.glyph_hor_advance(cid as u16) != expected {
                     return Err(invalid("subset changed variable glyph advance"));
                 }
             }
@@ -1444,7 +1448,7 @@ impl Font {
         } else {
             None
         };
-        let cff = face.raw_face().table(Tag::from_bytes(b"CFF "));
+        let cff = face.table(b"CFF ");
         let bytes = cff.unwrap_or(subset);
         let len = i32::try_from(bytes.len()).map_err(|_| invalid("font too large"))?;
         let scale = 1000. / face.units_per_em() as f32;
@@ -1507,9 +1511,8 @@ impl Font {
             }
             f.widths().consecutive(
                 0,
-                (0..map.num_gids()).map(|id| {
-                    face.glyph_hor_advance(GlyphId(id)).unwrap_or_default() as f32 * scale
-                }),
+                (0..map.num_gids())
+                    .map(|id| face.glyph_hor_advance(id).unwrap_or_default() as f32 * scale),
             );
         })?;
         // The subset uses dense CIDs, including .notdef and components
@@ -1537,7 +1540,11 @@ impl Font {
             d.name(name)
                 .flags(FontFlags::SYMBOLIC)
                 .bbox(bbox)
-                .italic_angle(face.italic_angle())
+                .italic_angle(
+                    face.font
+                        .post()
+                        .map_or(0., |p| p.italic_angle().to_f64() as f32),
+                )
                 .ascent(ascent * scale)
                 .descent(descent * scale)
                 .cap_height(cap * scale)
@@ -1583,7 +1590,7 @@ fn descriptor_heights(
     };
     // Reuse the subsetter's normalized coordinates, including avar v2.
     let variation = location.and_then(|loc| {
-        let bytes = original.raw_face().table(Tag::from_bytes(b"MVAR"))?;
+        let bytes = original.table(b"MVAR")?;
         Some((Mvar::read(bytes.into()).ok()?, loc.coords()))
     });
     let delta = |tag| {
@@ -1592,18 +1599,25 @@ fn descriptor_heights(
             .and_then(|(table, coords)| table.metric_delta(tag, coords).ok())
             .map_or(0., |d| d.to_f64() as f32)
     };
-    let os2 = original.tables().os2;
+    let os2 = original.font.os2().ok();
     let (ascent, descent) = os2
+        .as_ref()
         .map(|table| {
             (
-                f32::from(table.typographic_ascender()) + delta(tags::HASC),
-                f32::from(table.typographic_descender()) + delta(tags::HDSC),
+                f32::from(table.s_typo_ascender()) + delta(tags::HASC),
+                f32::from(table.s_typo_descender()) + delta(tags::HDSC),
             )
         })
         .filter(|&(a, d)| a > 0. && d <= 0.)
-        .unwrap_or_else(|| (f32::from(subset.ascender()), f32::from(subset.descender())));
+        .unwrap_or_else(|| {
+            use skrifa::MetadataProvider;
+            let m = subset
+                .font
+                .metrics(skrifa::instance::Size::unscaled(), &subset.location);
+            (m.ascent, m.descent)
+        });
     let cap = os2
-        .and_then(|table| table.capital_height())
+        .and_then(|table| table.s_cap_height())
         .map(|v| f32::from(v) + delta(tags::CPHT))
         .filter(|&v| v > 0.)
         .unwrap_or(ascent);
@@ -1619,18 +1633,25 @@ fn subset_name(original: &Face<'_>, key: &str, root: Ref) -> String {
     }
     // Leave room for the six-letter tag and '+' in a 127-byte PDF name.
     let postscript = original
-        .names()
-        .into_iter()
-        .filter(|n| {
-            n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
-                && n.name.len() <= 240
-                && n.name.len().is_multiple_of(2)
-        })
-        .filter_map(|n| n.to_string())
-        .find(|s| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
+        .font
+        .name()
+        .ok()
+        .and_then(|table| {
+            table
+                .name_record()
+                .iter()
+                .filter(|n| {
+                    n.name_id() == read_fonts::types::NameId::POSTSCRIPT_NAME
+                        && n.is_unicode()
+                        && n.length() <= 240
+                        && n.length().is_multiple_of(2)
+                })
+                .filter_map(|n| n.string(table.string_data()).ok().map(|v| v.to_string()))
+                .find(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
+                })
         })
         .unwrap_or_else(|| format!("Yuba{key}"));
     format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap())
@@ -1795,7 +1816,7 @@ mod string_tests {
             std::env::var_os("YUBA_TEST_FONT")
                 .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
         )?;
-        let gid = Face::parse(&data, 0).unwrap().glyph_index('日').unwrap().0;
+        let gid = Face::parse(&data, 0).unwrap().glyph_index('日').unwrap();
         let mut doc = Document::new(std::io::sink())?;
         let font = doc.register_font(Arc::new(data), 0, &[])?;
         let mut scratch = None;

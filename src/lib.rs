@@ -373,7 +373,8 @@ impl<W: Write> Document<W> {
         Ok(())
     }
 
-    /// Compress newly generated page contents. Disabling compression
+    /// Compress newly generated page contents, gradient meshes and calculator
+    /// functions. Already cached gradients remain unchanged. Disabling compression
     /// releases the reusable compressor for small content streams.
     pub fn compress_content(&mut self, enabled: bool) {
         self.compress = enabled;

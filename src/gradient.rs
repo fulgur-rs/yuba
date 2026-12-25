@@ -317,6 +317,8 @@ impl<W: Write> Document<W> {
                 None => colors.write(entry.start(), count),
             }
         };
+        let compress = self.compress;
+        let filter = compress.then_some(Name(b"FlateDecode"));
         let local = periods.as_ref().and_then(|p| p.local);
         let kind = match shape {
             Gradient::Radial(_) if local.is_some() => FunctionShadingType::Function,
@@ -326,7 +328,7 @@ impl<W: Write> Document<W> {
             Gradient::Sweep([_, _, start]) => {
                 let id = self.reserve()?;
                 let header = |mesh: &mut pdf_writer::Dict<'_>, ascii| {
-                    crate::stream_data::filters(mesh, ascii, None);
+                    crate::stream_data::filters(mesh, ascii, filter);
                     mesh.pair(Name(b"ShadingType"), 6)
                         .pair(Name(b"BitsPerCoordinate"), 16)
                         .pair(Name(b"BitsPerComponent"), 8)
@@ -341,7 +343,7 @@ impl<W: Write> Document<W> {
                     write_space(mesh);
                 };
                 self.writer
-                    .write_blocks(id, header, sweep_blocks(start, stops))?;
+                    .write_blocks(id, compress, header, sweep_blocks(start, stops))?;
                 self.gradients.insert(key, id);
                 self.colors_locked = true;
                 return Ok(handle(id));
@@ -362,7 +364,8 @@ impl<W: Write> Document<W> {
             // Dense padded ramps would require a separate object per
             // interval and two Encode entries per interval in one array.
             let id = self.reserve()?;
-            let header = |dict: &mut pdf_writer::Dict<'_>| {
+            let header = |dict: &mut pdf_writer::Dict<'_>, ascii| {
+                crate::stream_data::filters(dict, ascii, filter);
                 dict.pair(Name(b"FunctionType"), 4);
                 let mut input = dict.insert(Name(b"Domain")).array();
                 if let Some(domain) = domain {
@@ -380,17 +383,24 @@ impl<W: Write> Document<W> {
             if stops.len() <= 128 {
                 let mut code = Vec::new();
                 spread::function(&mut code, stops, periods.as_ref())?;
-                self.object(id, |chunk| header(&mut chunk.stream(id, &code)))?;
+                self.writer.write_payload(id, &code, compress, header)?;
             } else {
-                self.writer.stream_at(id, header, |out| {
-                    let mut code =
-                        std::io::BufWriter::with_capacity(crate::writer::BATCH_BYTES, out);
-                    let result = spread::function(&mut code, stops, periods.as_ref());
-                    // Never retry a failed write during BufWriter::drop.
-                    let (out, tail) = code.into_parts();
-                    result?;
-                    out.write_all(&tail.map_err(std::io::Error::other)?)
-                })?;
+                let ascii = self.writer.ascii && compress;
+                self.writer.stream_at(
+                    id,
+                    |dict| header(dict, ascii),
+                    |out| {
+                        crate::stream_data::encode(out, ascii, compress, |out| {
+                            let mut code =
+                                std::io::BufWriter::with_capacity(crate::writer::BATCH_BYTES, out);
+                            let result = spread::function(&mut code, stops, periods.as_ref());
+                            // Never retry a failed write during BufWriter::drop.
+                            let (out, tail) = code.into_parts();
+                            result?;
+                            out.write_all(&tail.map_err(std::io::Error::other)?)
+                        })
+                    },
+                )?;
             }
             id
         } else {

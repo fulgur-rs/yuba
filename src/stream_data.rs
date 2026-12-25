@@ -47,36 +47,30 @@ impl<W: Write> Writer<W> {
     pub(crate) fn write_blocks(
         &mut self,
         id: pdf_writer::Ref,
+        compress: bool,
         dict: impl FnOnce(&mut pdf_writer::Dict<'_>, bool),
         mut next: impl FnMut(&mut Vec<u8>) -> bool,
     ) -> Result<()> {
         let mut block = Vec::new();
         let mut more = next(&mut block);
         if !more {
-            return self.write_payload(id, &block, false, dict);
+            return self.write_payload(id, &block, compress, dict);
         }
         let ascii = self.ascii;
         self.stream_at(
             id,
             |d| dict(d, ascii),
             |out| {
-                let mut encoder = ascii.then(Ascii85::new);
-                loop {
-                    if let Some(e) = &mut encoder {
-                        e.push(out, &block)?;
-                    } else {
-                        out.write_all(&block)?;
+                encode(out, ascii, compress, |sink| {
+                    loop {
+                        sink.write_all(&block)?;
+                        if !more {
+                            return Ok(());
+                        }
+                        block.clear();
+                        more = next(&mut block);
                     }
-                    if !more {
-                        break;
-                    }
-                    block.clear();
-                    more = next(&mut block);
-                }
-                if let Some(e) = encoder {
-                    e.finish(out)?;
-                }
-                Ok(())
+                })
             },
         )
     }
@@ -118,6 +112,56 @@ pub(crate) fn filters(dict: &mut pdf_writer::Dict<'_>, ascii: bool, inner: Optio
             dict.pair(key, filter);
         }
         (false, None) => {}
+    }
+}
+
+/// Push generated data through the same filter order as reader-based copies.
+pub(crate) fn encode(
+    out: &mut dyn Write,
+    ascii: bool,
+    compress: bool,
+    generate: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    if !ascii && !compress {
+        return generate(out);
+    }
+    let mut sink = EncodedSink {
+        out: Some(out),
+        ascii: ascii.then(Ascii85::new),
+    };
+    if compress {
+        let mut z = flate2::write::ZlibEncoder::new(&mut sink, flate2::Compression::fast());
+        generate(&mut z)?;
+        z.finish()?;
+    } else {
+        generate(&mut sink)?;
+    }
+    if let Some(encoder) = sink.ascii {
+        encoder.finish(out)?;
+    }
+    Ok(())
+}
+
+struct EncodedSink<'a> {
+    out: Option<&'a mut dyn Write>,
+    ascii: Option<Ascii85>,
+}
+
+impl Write for EncodedSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        // ZlibEncoder may try to finish during drop. A failed write
+        // must never be retried on a partially written PDF stream.
+        let out = self.out.take().ok_or_else(|| invalid("failed stream"))?;
+        if let Some(encoder) = &mut self.ascii {
+            encoder.push(out, bytes)?;
+        } else {
+            out.write_all(bytes)?;
+        }
+        self.out = Some(out);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -267,5 +311,31 @@ fn full_and_partial_groups() {
         (b"Hello, world!", "87cURD_*#TDfTZ)+T~>"),
     ] {
         assert_eq!(ascii85(input).unwrap(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn compressed_output_never_retries_a_partial_write() {
+    struct ShortPipe(usize);
+    impl Write for ShortPipe {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Ok(bytes.len().min(1)),
+                2 => Err(io::ErrorKind::BrokenPipe.into()),
+                _ => panic!("retried after a sink error"),
+            }
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut noise = vec![0; 128 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    for ascii in [false, true] {
+        for bytes in [&noise[..], &noise[..80]] {
+            let err = encode(&mut ShortPipe(0), ascii, true, |w| w.write_all(bytes)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 }

@@ -1077,3 +1077,76 @@ fn narrow_final_interval_reaches_the_exact_pad_color() -> Result<(), Box<dyn std
         0,
     )
 }
+
+#[test]
+fn compressed_gradients_round_trip_in_both_encodings() -> Result<(), Box<dyn std::error::Error>> {
+    let mut reference = None;
+    for (ascii, compress) in [(false, false), (false, true), (true, true)] {
+        let mut doc = if ascii {
+            Document::new_ascii(BoundedSink(Vec::new()), (1, 7))?
+        } else {
+            Document::new(BoundedSink(Vec::new()))?
+        };
+        doc.compress_content(compress);
+        for n in [2, 4097] {
+            let stops: Vec<_> = (0..=n)
+                .map(|i| (i as f32 / n as f32, Color::Rgb(i as u8, 20, 40)))
+                .collect();
+            doc.register_gradient(Gradient::Sweep([50., 50., 20.]), &stops)?;
+            doc.register_repeating_gradient(
+                Gradient::Linear([0., 0., 100., 0.]),
+                0.0..0.5,
+                &stops,
+            )?;
+        }
+        doc.start_page(100., 100.)?.finish()?;
+        let bytes = doc.finish()?.0;
+        assert!(!ascii || bytes.is_ascii());
+        let mut pdf = flpdf::Pdf::open_with_options(
+            std::io::Cursor::new(bytes),
+            flpdf::PdfOpenOptions {
+                repair: false,
+                ..Default::default()
+            },
+        )?;
+        let mut streams = Vec::new();
+        for (id, entry) in pdf.get_xref_table() {
+            if !matches!(entry, flpdf::XrefEntry::Uncompressed { .. }) {
+                continue;
+            }
+            let obj = pdf.get_object_handle(id);
+            if obj.type_name()? != "stream" {
+                continue;
+            }
+            let dict = obj.try_get_stream_dict()?;
+            if dict.try_get_key(b"/FunctionType")?.as_integer() != Some(4)
+                && dict.try_get_key(b"/ShadingType")?.as_integer() != Some(6)
+            {
+                continue;
+            }
+            let filter = dict.try_get_key(b"/Filter")?;
+            if compress {
+                if ascii {
+                    assert_eq!(
+                        filter.try_get_array_item(0)?.try_get_name()?,
+                        b"/ASCII85Decode"
+                    );
+                    assert_eq!(
+                        filter.try_get_array_item(1)?.try_get_name()?,
+                        b"/FlateDecode"
+                    );
+                } else {
+                    assert_eq!(filter.try_get_name()?, b"/FlateDecode");
+                }
+            }
+            streams.push(blake3::hash(
+                &obj.get_stream_data(flpdf::DecodeLevel::Generalized)?,
+            ));
+        }
+        assert_eq!(streams.len(), 4);
+        streams.sort_by_key(|v| *v.as_bytes());
+        assert_eq!(&streams, reference.get_or_insert_with(|| streams.clone()));
+        assert!(!pdf.any_warnings());
+    }
+    Ok(())
+}

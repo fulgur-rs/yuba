@@ -890,6 +890,10 @@ fn multiline_values_and_visible_rows() -> Result<(), Box<dyn std::error::Error>>
             ..options
         },
         TextFieldOptions {
+            default_value: Some("123456\r\n1234567"),
+            ..options
+        },
+        TextFieldOptions {
             default_value: Some("bad\n\t"),
             ..options
         },

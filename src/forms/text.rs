@@ -131,20 +131,59 @@ impl Spec {
     }
 }
 
-// A CRLF pair is one field character. Keep canonical input borrowed.
-fn normalize(value: &str) -> Cow<'_, str> {
-    if !value.contains('\n') {
+// Check the original input before allocating either normalized string.
+// Return the exact byte count for inputs that require newline conversion.
+fn check_value(
+    value: &str,
+    font: FieldFont,
+    multiline: bool,
+    max_len: Option<u32>,
+) -> Result<Option<usize>> {
+    let mut remaining = max_len.map_or(usize::MAX, |n| n as usize);
+    let mut bytes = value.len();
+    let mut convert = false;
+    let mut after_cr = false;
+    for c in value.chars() {
+        let pair = after_cr && c == '\n';
+        after_cr = c == '\r';
+        if c == '\n' {
+            convert = true;
+            if pair {
+                bytes -= 1;
+                continue;
+            }
+        }
+        if remaining == 0 {
+            return Err(invalid("text field exceeds maximum length"));
+        }
+        remaining -= 1;
+        if multiline && matches!(c, '\r' | '\n') {
+            continue;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            return Err(invalid("invalid text field value"));
+        }
+        if matches!(font, FieldFont::Standard(_)) && crate::standard::encode(c).is_none() {
+            return Err(invalid("editable field requires WinAnsi text"));
+        }
+    }
+    Ok(convert.then_some(bytes))
+}
+
+fn normalize(value: &str, size: Option<usize>) -> Cow<'_, str> {
+    let Some(size) = size else {
         return Cow::Borrowed(value);
+    };
+    let mut out = String::with_capacity(size);
+    for part in value.split_inclusive('\n') {
+        if let Some(line) = part.strip_suffix('\n') {
+            out.push_str(line.strip_suffix('\r').unwrap_or(line));
+            out.push('\r');
+        } else {
+            out.push_str(part);
+        }
     }
-    let mut out = String::with_capacity(value.len());
-    let mut parts = value.split('\n');
-    let mut prev = parts.next().unwrap();
-    for next in parts {
-        out.push_str(prev.strip_suffix('\r').unwrap_or(prev));
-        out.push('\r');
-        prev = next;
-    }
-    out.push_str(prev);
+    debug_assert_eq!(out.len(), size);
     Cow::Owned(out)
 }
 
@@ -221,37 +260,17 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("invalid text field"));
         }
-        let canonical = |s| {
-            if multiline {
-                normalize(s)
-            } else {
-                Cow::Borrowed(s)
-            }
-        };
-        let value = canonical(options.value);
-        let reset = options.default_value.map(canonical);
+        let check = |s| check_value(s, font, multiline, options.max_len);
+        let size_hint = check(options.value)?;
+        let reset = options
+            .default_value
+            .map(|s| check(s).map(|size| normalize(s, size)))
+            .transpose()?;
+        let value = normalize(options.value, size_hint);
         let options = TextFieldOptions {
             default_value: reset.as_deref(),
             ..options
         };
-        for line in std::iter::once(value.as_ref()).chain(options.default_value) {
-            if line.chars().any(|c| {
-                (c.is_control() && !(multiline && c == '\r'))
-                    || matches!(c, '\u{2028}' | '\u{2029}')
-            }) || options
-                .max_len
-                .is_some_and(|n| line.chars().count() > n as usize)
-            {
-                return Err(invalid("invalid text field value"));
-            }
-            if matches!(font, FieldFont::Standard(_))
-                && line
-                    .chars()
-                    .any(|c| c != '\r' && crate::standard::encode(c).is_none())
-            {
-                return Err(invalid("editable field requires WinAnsi text"));
-            }
-        }
         #[cfg(feature = "text")]
         let mut run = None;
         let key = match font {

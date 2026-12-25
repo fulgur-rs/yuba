@@ -96,7 +96,8 @@ For resources, appended page streams and single-stream forms of at least 64 KiB,
 When pages share indirect resource or transparency group dictionaries, the importer copies each dictionary once per source and destination. Adding an underlay also reads the original resource and XObject dictionaries for that page to check the new name and preserve existing entries.
 With this feature enabled, `Source` is single-threaded for both input types.
 When combining multiple page streams into a form, Yuba validates each segment before writing imported objects.
-It buffers small forms and replays larger ones through the output filters. Unfiltered segments borrow input bytes.
+It buffers small forms and replays larger ones through the output filters.
+For unfiltered segments, parsed inputs borrow the original bytes. With flpdf, Yuba checks each unfiltered segment's declared length against the remaining `Limits::max_decoded_bytes` budget before requesting its payload. Once the form contains data, each subsequent segment costs one additional byte for a newline separator. For filtered segments, set `StreamLimits::max_encoded_bytes` separately to bound the input payload.
 When the last filter is ASCIIHex, ASCII85 or RunLength, Yuba decodes up to 64 KiB at a time and resumes at a packet boundary.
 For a final Brotli filter, Yuba decodes up to 64 KiB per block and retains the decoder window between blocks. It accepts standard Brotli streams and rejects trailing bytes.
 When the last filter is Flate or LZW, Yuba decodes in blocks of up to 64 KiB, aligned to complete predictor rows. A wider row is processed on its own. PNG prediction retains one previous row across blocks. Large segments are decoded once for validation and again for output. Small decoded segments can be reused for repeated references.

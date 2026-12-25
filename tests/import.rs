@@ -1825,31 +1825,51 @@ fn split_form_stops_reading_payloads_at_the_decode_budget() -> Test {
     }
     let mut input = source();
     let id = input.page_iter().next().unwrap();
-    let objects = (0..16)
-        .map(|_| {
-            Object::Reference(input.add_object(Stream::new(dictionary! {}, vec![b' '; 256 * 1024])))
-        })
-        .collect::<Vec<_>>();
-    input.get_dictionary_mut(id)?.set("Contents", objects);
+    const SIZE: usize = 256 * 1024;
+    let first = input.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+    let last = input.add_object(Stream::new(dictionary! {}, vec![b' '; SIZE]));
+    let encoded = input.add_object(Stream::new(
+        dictionary! {"Filter" => "ASCIIHexDecode"},
+        b"712051>".to_vec(),
+    ));
+    input.get_dictionary_mut(id)?.set(
+        "Contents",
+        vec![Object::Reference(first), Object::Reference(last)],
+    );
+    let second = input.get_pages()[&2];
+    input.get_dictionary_mut(second)?.set(
+        "Contents",
+        vec![Object::Reference(first), Object::Reference(encoded)],
+    );
     let mut bytes = Vec::new();
     input.save_to(&mut bytes)?;
-    let size = bytes.len();
-    let count = Rc::new(Cell::new(0));
-    let mut doc = Document::new(Vec::new())?;
-    let mut src = doc.open_pdf_source(
-        Counted(Cursor::new(bytes), count.clone()),
-        Limits {
-            max_decoded_bytes: Some(10),
-            ..Default::default()
-        },
-    )?;
-    let err = doc.import_page(&mut src, 0).err().unwrap();
-    assert!(err.to_string().contains("decode budget"), "{err}");
-    assert!(
-        count.get() < size / 2,
-        "read {} of {size} bytes",
-        count.get()
-    );
+    // Both the first three bytes and the separator consume the page budget.
+    for budget in [SIZE + 3, SIZE + 4, 7] {
+        let count = Rc::new(Cell::new(0));
+        let mut doc = Document::new(Vec::new())?;
+        let mut src = doc.open_pdf_source(
+            Counted(Cursor::new(bytes.clone()), count.clone()),
+            Limits {
+                max_decoded_bytes: Some(budget),
+                ..Default::default()
+            },
+        )?;
+        let before = doc.stats().objects;
+        let result = doc.import_page(&mut src, 0);
+        if budget == SIZE + 4 {
+            result?;
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("decode budget"), "{err}");
+            assert_eq!(doc.stats().objects, before);
+            assert!(count.get() < SIZE, "read {} bytes", count.get());
+        }
+        // With budget 7, seven encoded bytes fit in three decoded bytes.
+        doc.import_page(&mut src, 1)?;
+        // Appending the first page copies each stream without decoding it.
+        doc.append_pdf_page(&mut src, 0)?;
+        doc.finish()?;
+    }
     Ok(())
 }
 

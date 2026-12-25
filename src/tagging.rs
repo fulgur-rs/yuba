@@ -18,7 +18,7 @@ use pdf_writer::{
     writers::{Annotation, Attributes, StructTreeRoot},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     io::{Result, Write},
     sync::Arc,
 };
@@ -1125,25 +1125,20 @@ impl<W: Write> Document<W> {
             Some(&page) => (page, Some(source)),
             None => (source, None),
         };
-        let pending = tree
-            .pending
-            .get_mut(&(page, stream))
-            .ok_or_else(|| invalid("no pending marks for page"))?;
-        let parents = &mut pending.parents;
-        let before = parents.bytes();
-        parents.assign(mcid as usize, id)?;
-        tree.parent_bytes += parents.bytes() - before;
+        let Entry::Occupied(mut entry) = tree.pending.entry((page, stream)) else {
+            return Err(invalid("no pending marks for page"));
+        };
+        let pending = entry.get_mut();
+        let before = pending.bytes();
+        let complete = pending.assign(mcid as usize, id)?;
+        tree.parent_bytes = tree.parent_bytes - before + pending.bytes();
         tree.open
             .get_mut(&id)
             .unwrap()
             .children
             .push(Child::content(page, stream, mcid), &mut tree.child_bytes);
-        if parents.complete() {
-            tree.parent_bytes -= parents.bytes();
-            tree.pending
-                .remove(&(page, stream))
-                .unwrap()
-                .write(&mut self.writer)?;
+        if let Some(parents) = complete {
+            parents.write(entry.remove().array, &mut self.writer)?;
             if let Some(stream) = stream {
                 tree.form_pages.remove(&stream);
             }
@@ -1296,14 +1291,11 @@ impl Marks {
         } else {
             let id = w.reserve()?;
             let tree = tree.unwrap();
-            let pending = PendingPage {
-                array: id,
-                parents: self.parents,
-            };
-            if pending.parents.complete() {
-                pending.write(w)?;
+            if self.parents.complete() {
+                self.parents.write(id, w)?;
             } else {
-                tree.parent_bytes += pending.parents.bytes();
+                tree.parent_bytes += self.parents.bytes();
+                let pending = PendingPage::new(id, self.parents);
                 if tree.form_pages.is_empty() || !tree.pending_on(page) {
                     tree.pending_pages += 1;
                 }

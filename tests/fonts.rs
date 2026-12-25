@@ -694,16 +694,7 @@ mod test_font;
 
 #[test]
 fn variable_runs_follow_subset_advances_in_cid_order() -> std::io::Result<()> {
-    use test_font::words;
-    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
-    fvar.extend(b"wght");
-    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
-    // Implicit GID mapping. At maximum weight GIDs 1 and 2 gain and
-    // lose 200 units respectively. Draw GID 2 first to reverse their CIDs.
-    let mut hvar = words(&[1, 0, 0, 20, 0, 0, 0, 0, 0, 0]);
-    hvar.extend(words(&[1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000]));
-    hvar.extend(words(&[5, 1, 1, 0, 0, 200, (-200i16) as u16, 0, 0]));
-    let data = test_font::fixture(vec![(b"fvar", fvar), (b"HVAR", hvar)]);
+    let data = variable_fixture();
     for (weight, step) in [(400., 10.), (650., 9.), (900., 8.)] {
         let mut doc = Document::new(Vec::new())?;
         let font = doc.register_font(data.clone(), 0, &[(*b"wght", weight)])?;
@@ -1168,4 +1159,136 @@ fn short_and_long_unicode_sequences_survive_page_flushes() -> std::io::Result<()
         assert!(pdf.contains(&format!("<{cid:04X}> <{hex}>")));
     }
     Ok(())
+}
+
+#[test]
+fn subset_cache_keeps_pdf_mappings_local_and_honors_its_budget() -> std::io::Result<()> {
+    let data = test_font::fixture(vec![]);
+    let cache = yuba::FontSubsetCache::new(data.clone(), 64 * 1024);
+    let render = |cache: Option<&yuba::FontSubsetCache>,
+                  sequence: &[(u16, &str)]|
+     -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let id = match cache {
+            Some(c) => doc.register_cached_font(c, 0, &[])?,
+            None => doc.register_font(data.clone(), 0, &[])?,
+        };
+        assert_eq!(doc.register_font(data.clone(), 0, &[])?, id);
+        let mut page = doc.start_page(100., 100.)?;
+        for (i, &(gid, text)) in sequence.iter().enumerate() {
+            page.draw_glyphs(
+                id,
+                10.,
+                &[Glyph {
+                    id: gid,
+                    x: 10. + 10. * i as f32,
+                    y: 80.,
+                    text,
+                }],
+            )?;
+        }
+        page.finish()?;
+        doc.finish()
+    };
+    for (seq, hits) in [
+        ([(1, "A"), (2, "B")], 0),
+        ([(1, "日"), (2, "本")], 1),
+        ([(2, "B"), (1, "A")], 1),
+        ([(2, "B"), (1, "A")], 2),
+        ([(1, "A"), (2, "B")], 2),
+    ] {
+        assert_eq!(render(Some(&cache), &seq)?, render(None, &seq)?);
+        assert_eq!(cache.hits(), hits);
+        assert!((1..=64 * 1024).contains(&cache.bytes()));
+    }
+    let small = yuba::FontSubsetCache::new(data.clone(), cache.bytes() - 1);
+    let seq = [(1, "A"), (2, "B")];
+    for _ in 0..2 {
+        assert_eq!(render(Some(&small), &seq)?, render(None, &seq)?);
+        assert_eq!((small.bytes(), small.hits()), (0, 0));
+    }
+    Ok(())
+}
+
+fn variable_fixture() -> Arc<Vec<u8>> {
+    use test_font::words;
+    let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend(b"wght");
+    fvar.extend(words(&[100, 0, 400, 0, 900, 0, 0, 256]));
+    // Implicit GID mapping. At maximum weight GIDs 1 and 2 gain and
+    // lose 200 units respectively. Draw GID 2 first to reverse their CIDs.
+    let mut hvar = words(&[1, 0, 0, 20, 0, 0, 0, 0, 0, 0]);
+    hvar.extend(words(&[1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000]));
+    hvar.extend(words(&[5, 1, 1, 0, 0, 200, (-200i16) as u16, 0, 0]));
+    test_font::fixture(vec![(b"fvar", fvar), (b"HVAR", hvar)])
+}
+
+#[test]
+fn subset_cache_checks_axes_and_survives_early_font_release() -> std::io::Result<()> {
+    let data = variable_fixture();
+    let cache = yuba::FontSubsetCache::new(data.clone(), 64 * 1024);
+    let render = |weight, cached| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(100., 100.)?;
+        let axes = [(*b"wght", weight)];
+        let id = if cached {
+            page.register_cached_font(&cache, 0, &axes)?
+        } else {
+            page.register_font(data.clone(), 0, &axes)?
+        };
+        page.draw_glyphs(
+            id,
+            10.,
+            &[Glyph {
+                id: 1,
+                x: 20.,
+                y: 50.,
+                text: "A",
+            }],
+        )?;
+        page.finish()?;
+        doc.finish_fonts()?;
+        assert!(doc.font_bytes(id).is_none());
+        doc.finish()
+    };
+    for (weight, hits) in [(400., 0), (900., 0), (900., 1), (400., 1)] {
+        assert_eq!(render(weight, true)?, render(weight, false)?);
+        assert_eq!(cache.hits(), hits);
+    }
+    Ok(())
+}
+
+#[test]
+fn workers_share_subsets_without_sharing_text_or_holding_the_source_after_drop() {
+    let data = test_font::fixture(vec![]);
+    let source = Arc::downgrade(&data);
+    let cache = yuba::FontSubsetCache::new(data, 4096);
+    let render = |cache: yuba::FontSubsetCache, text: &str| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        let id = doc.register_cached_font(&cache, 0, &[])?;
+        let mut page = doc.start_page(100., 100.)?;
+        page.draw_glyphs(
+            id,
+            10.,
+            &[Glyph {
+                id: 1,
+                x: 20.,
+                y: 50.,
+                text,
+            }],
+        )?;
+        page.finish()?;
+        doc.finish()
+    };
+    render(cache.clone(), "C").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| render(cache.clone(), "A").unwrap());
+        let second = scope.spawn(|| render(cache.clone(), "B").unwrap());
+        let a = first.join().unwrap();
+        let b = second.join().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(cache.hits(), 2);
+    });
+    drop(cache);
+    assert!(source.upgrade().is_none());
 }

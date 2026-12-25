@@ -47,8 +47,8 @@ mod pattern;
 pub use pattern::Pattern;
 mod transparency;
 pub use font::{
-    ColrLimits, FontData, FontId, Glyph, GlyphPaint, GlyphStroke, WritingMode, check_colr_v1,
-    check_colr_v1_with_foreground,
+    ColrLimits, FontData, FontId, FontSubsetCache, Glyph, GlyphPaint, GlyphStroke, WritingMode,
+    check_colr_v1, check_colr_v1_with_foreground,
 };
 pub use pdf_writer::types::{BlendMode, MaskType, RenderingIntent};
 pub use transparency::{Group, GroupOptions, Transparency};

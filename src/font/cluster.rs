@@ -1,6 +1,7 @@
 //! Recover individual ToUnicode entries under a shared ActualText span.
 use super::{BTreeMap, Face, Font, FontData, GlyphId};
 use crate::validation::SourceId;
+use std::cell::OnceCell;
 
 // Subset codes are assigned consecutively. Codes drawn without text may
 // leave gaps, so allocate slots only within blocks that need mappings.
@@ -118,13 +119,25 @@ impl Mapping {
 // Borrow only the current source slice. Build the index at most once per
 // cluster and only if a shown glyph still needs a mapping. Its size is
 // bounded by distinct font glyphs, even for repeated combining marks.
-#[derive(Default)]
-pub(super) struct Cluster<'a> {
+pub(super) struct Cluster<'a, 'font> {
+    data: &'font OnceCell<FontData>,
+    face: OnceCell<Option<Box<Face<'font>>>>,
+    measured: Option<&'font Face<'font>>,
     source: Option<&'a str>,
     codes: BTreeMap<u16, Option<&'a str>>,
 }
 
-impl<'a> Cluster<'a> {
+impl<'a, 'font> Cluster<'a, 'font> {
+    pub fn new(data: &'font OnceCell<FontData>, measured: Option<&'font Face<'font>>) -> Self {
+        Self {
+            data,
+            face: OnceCell::new(),
+            measured,
+            source: None,
+            codes: BTreeMap::new(),
+        }
+    }
+
     pub fn start(&mut self, source: &'a str) {
         self.source = Some(source);
     }
@@ -157,7 +170,18 @@ impl<'a> Cluster<'a> {
         }
         if let Some(source) = self.source.take() {
             self.codes.clear();
-            let face = Face::parse(data.as_ref().as_ref(), index).ok()?;
+            // A substituted glyph may never resolve. Parse at most once per
+            // run, keeping the shared bytes alive across page stream flushes.
+            let face = self.measured.or_else(|| {
+                self.face
+                    .get_or_init(|| {
+                        let bytes = self.data.get_or_init(|| data.clone());
+                        Face::parse(bytes.as_ref().as_ref(), index)
+                            .ok()
+                            .map(Box::new)
+                    })
+                    .as_deref()
+            })?;
             let mut chars = source.char_indices().peekable();
             while let Some((start, ch)) = chars.next() {
                 let glyph = if let Some((_, selector)) = chars.next_if(

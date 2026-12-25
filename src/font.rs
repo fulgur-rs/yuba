@@ -1076,7 +1076,8 @@ impl<W: Write> Page<'_, W> {
         }
         let count = font.count;
         let mut in_cluster = false;
-        let mut cluster = Cluster::default();
+        let cluster_data = std::cell::OnceCell::new();
+        let mut cluster = Cluster::new(&cluster_data, measure.as_deref());
         // Only reuse the CID. Repeated glyphs can carry different Unicode
         // text. The glyph count is outside the range checked by before_glyph.
         let mut last_gid = count;

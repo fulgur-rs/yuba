@@ -3,20 +3,17 @@
 use super::{GlyphLimits, Result, parse};
 use cssparser::{Delimiter, Parser, ParserInput, Token, parse_important};
 use read_fonts::tables::cpal::ColorRecord;
-use std::{fmt::Write, str::FromStr};
+use std::{fmt::Write, ops::Range, str::FromStr};
 
-fn paint(name: &str) -> bool {
-    matches!(
-        name,
-        "color"
-            | "fill"
-            | "stroke"
-            | "stop-color"
-            | "solid-color"
-            | "flood-color"
-            | "lighting-color"
-    )
-}
+const PAINT_NAMES: &[&str] = &[
+    "color",
+    "fill",
+    "stroke",
+    "stop-color",
+    "solid-color",
+    "flood-color",
+    "lighting-color",
+];
 
 enum Paint {
     Current,
@@ -70,12 +67,19 @@ fn consume_arguments<'i>(
     })
 }
 
-fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Range<usize>)) {
+fn declarations(
+    css: &mut Parser<'_, '_>,
+    replace: &mut impl FnMut(Range<usize>, &str, Range<usize>),
+) {
     while !css.is_exhausted() {
         let value = css.parse_until_after::<_, _, ()>(Delimiter::Semicolon, |d| {
-            if !paint(d.expect_ident()?) {
+            d.skip_whitespace();
+            let property = d.position();
+            let name = d.expect_ident()?;
+            let Some(&canonical) = PAINT_NAMES.iter().find(|p| p.eq_ignore_ascii_case(name)) else {
                 return Err(d.new_custom_error(()));
-            }
+            };
+            let property = property.byte_index()..d.position().byte_index();
             d.expect_colon()?;
             d.skip_whitespace();
             let start = d.position();
@@ -83,10 +87,10 @@ fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Ran
             consume_arguments(d)?;
             let end = d.position();
             let _ = d.try_parse(parse_important);
-            Ok(start.byte_index()..end.byte_index())
+            Ok((property, canonical, start.byte_index()..end.byte_index()))
         });
-        if let Ok(range) = value {
-            replace(range);
+        if let Ok((property, name, range)) = value {
+            replace(property, name, range);
         }
     }
 }
@@ -94,9 +98,13 @@ fn declarations(css: &mut Parser<'_, '_>, replace: &mut impl FnMut(std::ops::Ran
 fn resolve_css(value: &str, sheet: bool, colors: &[ColorRecord]) -> Option<String> {
     let mut output = String::new();
     let mut cursor = 0;
-    let mut replace = |range: std::ops::Range<usize>| {
+    let mut replace = |property: Range<usize>, name: &str, range: Range<usize>| {
         if let Some(paint) = color(&value[range.clone()], colors) {
-            output.push_str(&value[cursor..range.start]);
+            // The SVG parser expects canonical property names. Keep XML
+            // attribute names and custom property identifiers case-sensitive.
+            output.push_str(&value[cursor..property.start]);
+            output.push_str(name);
+            output.push_str(&value[property.end..range.start]);
             paint.write(&mut output);
             cursor = range.end;
         }
@@ -170,7 +178,7 @@ pub(super) fn resolve(
         if node.is_element() {
             for attr in node.attributes().filter(|a| a.namespace().is_none()) {
                 let range = attr.range_value();
-                if paint(attr.name()) {
+                if PAINT_NAMES.contains(&attr.name()) {
                     let Some(paint) = color(attr.value().trim(), colors) else {
                         continue;
                     };
@@ -288,5 +296,22 @@ fn comments_in_palette_arguments() {
     assert_eq!(
         resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
         r##"<svg fill="#010203ff" style="stroke:#0000ffff"/>"##
+    );
+}
+
+#[test]
+fn css_paint_names_ignore_case_but_xml_and_palette_keys_do_not() {
+    let xml = r#"<svg><style>.x { StOp-CoLoR:var(--color0,blue) }</style>
+<path FILL="var(--color0,blue)" style="/* keep */ FILL : var(--color0,blue); StRoKe:var(--Color0,red)"/></svg>"#;
+    let colors = [ColorRecord {
+        blue: 3,
+        green: 2,
+        red: 1,
+        alpha: 255,
+    }];
+    assert_eq!(
+        resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
+        r##"<svg><style>.x { stop-color:#010203ff }</style>
+<path FILL="var(--color0,blue)" style="/* keep */ fill : #010203ff; StRoKe:var(--Color0,red)"/></svg>"##
     );
 }

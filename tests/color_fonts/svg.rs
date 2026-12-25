@@ -581,3 +581,36 @@ fn svg_palette_callback_sees_original_xml_and_selected_rgba() -> Test {
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn svg_palette_selectors_match_authored_attributes() -> Test {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg">
+<g id="glyph1">
+<path fill="var(--color0,red)" d="M0 0V-1000H300V0Z"/>
+<path style="color:var(--color0,red)" d="M350 0V-1000H650V0Z"/>
+<path fill="#ff0000ff" d="M700 0V-1000H1000V0Z"/>
+</g>
+<style>
+[fill="var(--color0,red)"] { fill:blue }
+[style="color:var(--color0,red)"] { fill:var(--color1,lime) }
+[fill="#ff0000ff"] { fill:yellow }
+</style>
+</svg>"##;
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(svg_font(svg, 1), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(font, 100., &[GLYPH])?;
+    page.finish()?;
+    common::check_pixels(
+        doc.finish()?,
+        100,
+        100,
+        &[
+            (15, 50, [0, 0, 255]),
+            (50, 50, [0, 255, 0]),
+            (85, 50, [255, 255, 0]),
+        ],
+        2,
+    )
+}

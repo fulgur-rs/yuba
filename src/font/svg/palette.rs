@@ -1,8 +1,9 @@
 // OpenType SVG exposes CPAL entries as --colorN properties. Substitute
 // only color values, never arbitrary CSS, XML, IDs or image references.
-use super::{GlyphLimits, Result, parse};
+use super::{GlyphLimits, Result, parse, xml};
 use cssparser::{Delimiter, Parser, ParserInput, Token, parse_important};
 use read_fonts::tables::cpal::ColorRecord;
+use std::collections::{BTreeMap, HashSet};
 use std::{fmt::Write, ops::Range, str::FromStr};
 
 const PAINT_NAMES: &[&str] = &[
@@ -116,6 +117,94 @@ fn declarations(
     }
 }
 
+// usvg matches selectors against the XML it receives, after substitution.
+// Redirect attribute tests to copies of the authored values, including for
+// elements where the same attribute contains no palette reference.
+type Aliases = BTreeMap<&'static str, String>;
+
+fn selector_names(value: &str, mut visit: impl FnMut(Range<usize>, &str)) {
+    let mut input = ParserInput::new(value);
+    let mut css = Parser::new(&mut input);
+    while let Ok(token) = css.next() {
+        if matches!(token, Token::SquareBracketBlock) {
+            let _ = css.parse_nested_block::<_, _, ()>(|attr| {
+                attr.skip_whitespace();
+                let start = attr.position();
+                let name = attr.expect_ident_cloned()?;
+                visit(start.byte_index()..attr.position().byte_index(), &name);
+                while attr.next().is_ok() {}
+                Ok(())
+            });
+        }
+    }
+}
+
+fn selector_aliases(doc: &xml::Document<'_>) -> Aliases {
+    let mut aliases = Aliases::new();
+    // Avoid colliding with either an authored attribute or a selector
+    // that intentionally matches no element.
+    let mut used = HashSet::new();
+    let mut reserve = |name: &str| {
+        if let Some(id) = name
+            .strip_prefix("data-yuba-")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            used.insert(id);
+        }
+    };
+    for node in doc.descendants().filter(|n| n.has_tag_name("style")) {
+        for value in node
+            .children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+        {
+            if value.contains('[') {
+                selector_names(value, |_, name| {
+                    reserve(name);
+                    if let Some(key) = PAINT_NAMES
+                        .iter()
+                        .copied()
+                        .chain(["style"])
+                        .find(|&k| k == name)
+                    {
+                        aliases.entry(key).or_default();
+                    }
+                });
+            }
+        }
+    }
+    if !aliases.is_empty() {
+        for attr in doc.descendants().flat_map(|n| n.attributes()) {
+            reserve(attr.name());
+        }
+        let mut free = (0..).filter(|i| !used.contains(i));
+        for name in aliases.values_mut() {
+            *name = format!("data-yuba-{}", free.next().unwrap());
+        }
+    }
+    aliases
+}
+
+fn rewrite_selectors(value: &str, aliases: &Aliases) -> Option<String> {
+    if aliases.is_empty() || !value.contains('[') {
+        return None;
+    }
+    let mut output = String::new();
+    let mut cursor = 0;
+    selector_names(value, |range, name| {
+        if let Some(alias) = aliases.get(name) {
+            output.push_str(&value[cursor..range.start]);
+            output.push_str(alias);
+            cursor = range.end;
+        }
+    });
+    if cursor == 0 {
+        return None;
+    }
+    output.push_str(&value[cursor..]);
+    Some(output)
+}
+
 fn resolve_css(value: &str, sheet: bool, colors: &[ColorRecord]) -> Option<String> {
     let mut output = String::new();
     let mut cursor = 0;
@@ -193,11 +282,24 @@ pub(super) fn resolve(
     // Selection may wrap the original nodes in defs and append a use.
     limits.max_nodes = limits.max_nodes.saturating_add(2);
     let doc = parse(&text, limits)?;
+    let aliases = if text.contains('[') || text.contains("&#") {
+        selector_aliases(&doc)
+    } else {
+        Aliases::new()
+    };
     let mut output = String::new();
     let mut cursor = 0;
     for node in doc.descendants() {
         if node.is_element() {
             for attr in node.attributes().filter(|a| a.namespace().is_none()) {
+                if let Some(alias) = aliases.get(attr.name()) {
+                    let original = attr.range();
+                    output.push_str(&text[cursor..original.start]);
+                    output.push_str(alias);
+                    output.push_str(&text[attr.range_qname().end..original.end]);
+                    output.push(' ');
+                    cursor = original.start;
+                }
                 let range = attr.range_value();
                 if PAINT_NAMES.contains(&attr.name()) {
                     let Some(paint) = color(attr.value().trim(), colors) else {
@@ -215,10 +317,14 @@ pub(super) fn resolve(
                 }
                 cursor = range.end;
             }
-        } else if node.is_text()
-            && node.parent().is_some_and(|n| n.has_tag_name("style"))
-            && let Some(css) = resolve_css(node.text().unwrap(), true, colors)
-        {
+        } else if node.is_text() && node.parent().is_some_and(|n| n.has_tag_name("style")) {
+            let value = node.text().unwrap();
+            let selectors = rewrite_selectors(value, &aliases);
+            let Some(css) =
+                resolve_css(selectors.as_deref().unwrap_or(value), true, colors).or(selectors)
+            else {
+                continue;
+            };
             // roxmltree merges adjacent text and CDATA but reports only
             // the first fragment's range. Replace the complete text node.
             let start = node.range().start;
@@ -357,4 +463,33 @@ fn palette_function_tokens_are_case_insensitive_and_must_stand_alone() {
         resolve(xml.into(), &colors, GlyphLimits::default()).unwrap(),
         xml
     );
+}
+
+#[test]
+fn palette_selectors_preserve_values_without_introducing_new_matches() {
+    let xml = r#"<svg><style><![CDATA[
+[data-yuba-1] { fill:red }
+[fill="var(--color0,blue)"] { stroke:black }
+]]></style><path data-yuba-0="keep" fill='var(--color0,&#98;lue)'/><path fill="red"/></svg>"#;
+    let resolved = resolve(xml.into(), &[], GlyphLimits::default()).unwrap();
+    let doc = parse(&resolved, GlyphLimits::default()).unwrap();
+    let sheet = doc
+        .descendants()
+        .find(|n| n.has_tag_name("style"))
+        .unwrap()
+        .text()
+        .unwrap();
+    let paths: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("path"))
+        .collect();
+    assert!(sheet.contains(r#"[data-yuba-2="var(--color0,blue)"]"#));
+    assert_eq!(paths[0].attribute("data-yuba-0"), Some("keep"));
+    assert!(paths.iter().all(|p| !p.has_attribute("data-yuba-1")));
+    assert_eq!(
+        paths[0].attribute("data-yuba-2"),
+        Some("var(--color0,blue)")
+    );
+    assert_eq!(paths[1].attribute("data-yuba-2"), Some("red"));
+    assert_eq!(paths[0].attribute("fill"), Some("#0000ffff"));
 }

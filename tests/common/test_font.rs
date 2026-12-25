@@ -42,8 +42,10 @@ pub fn fixture(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Arc<Vec<u8>> {
     if tables.iter().any(|(tag, _)| *tag == b"sbix") {
         loca[5] = loca[4];
     }
+    if !tables.iter().any(|(tag, _)| *tag == b"OS/2") {
+        tables.push((b"OS/2", vec![0; 78]));
+    }
     tables.extend([
-        (b"OS/2", vec![0; 78]),
         (b"glyf", glyf),
         (b"head", head),
         (b"hhea", hhea),

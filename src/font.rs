@@ -1452,13 +1452,37 @@ impl Font {
             b.x_max as f32 * scale,
             b.y_max as f32 * scale,
         );
+        // The subset can omit the name and OS/2 tables. Recover typographic
+        // heights from the source so selection boxes do not include line gaps.
+        let mut original =
+            Face::parse(source, self.index).map_err(|_| invalid("invalid font face"))?;
         let (cid, label) = match self.aliases.and_then(|a| a.descendant) {
             Some(pair) => pair,
-            None => (
-                w.reserve()?,
-                subset_name(&self.data, self.index, &self.key, root)?,
-            ),
+            None => (w.reserve()?, subset_name(&original, &self.key, root)),
         };
+        // If the parser cannot select this instance, use the static subset
+        // rather than measurements from a different location.
+        let metrics = if original.is_variable()
+            && self.axes.iter().any(|(tag, value)| {
+                original
+                    .set_variation(Tag::from_bytes(tag), *value)
+                    .is_none()
+            }) {
+            &face
+        } else {
+            &original
+        };
+        let (ascent, descent) = match (
+            metrics.typographic_ascender(),
+            metrics.typographic_descender(),
+        ) {
+            (Some(a), Some(d)) if a > 0 && d <= 0 => (a, d),
+            _ => (face.ascender(), face.descender()),
+        };
+        let cap = metrics
+            .capital_height()
+            .filter(|h| *h > 0)
+            .unwrap_or(ascent);
         let descriptor = w.reserve()?;
         let data = w.reserve()?;
         let unicode = w.reserve()?;
@@ -1534,9 +1558,9 @@ impl Font {
                 .flags(FontFlags::SYMBOLIC)
                 .bbox(bbox)
                 .italic_angle(face.italic_angle())
-                .ascent(face.ascender() as f32 * scale)
-                .descent(face.descender() as f32 * scale)
-                .cap_height(face.capital_height().unwrap_or(face.ascender()) as f32 * scale)
+                .ascent(ascent as f32 * scale)
+                .descent(descent as f32 * scale)
+                .cap_height(cap as f32 * scale)
                 .stem_v(80.);
             if cff.is_some() {
                 d.font_file3(data);
@@ -1568,17 +1592,14 @@ impl Font {
     }
 }
 
-fn subset_name(data: &FontData, index: u32, key: &str, root: Ref) -> Result<String> {
+fn subset_name(original: &Face<'_>, key: &str, root: Ref) -> String {
     let mut tag = [b'A'; 6];
     let mut n = root.get();
     for t in tag.iter_mut().rev() {
         *t += (n % 26) as u8;
         n /= 26;
     }
-    // Read the original face because the subset may omit the name table.
     // Leave room for the six-letter tag and '+' in a 127-byte PDF name.
-    let original =
-        Face::parse(data.as_ref().as_ref(), index).map_err(|_| invalid("invalid font face"))?;
     let postscript = original
         .names()
         .into_iter()
@@ -1594,8 +1615,7 @@ fn subset_name(data: &FontData, index: u32, key: &str, root: Ref) -> Result<Stri
                     .all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
         })
         .unwrap_or_else(|| format!("Yuba{key}"));
-    let label = format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap());
-    Ok(label)
+    format!("{}+{postscript}", std::str::from_utf8(&tag).unwrap())
 }
 
 fn write_font_stream(

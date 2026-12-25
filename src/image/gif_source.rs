@@ -1,9 +1,11 @@
-//! Decode the first full-screen GIF frame in bounded blocks. Validate once
+//! Decode the first non-interlaced GIF frame in bounded blocks. Validate once
 //! before output, then replay the borrowed input for each required plane.
+mod canvas;
 use super::{
     Depth, Document, ImageId, ImageOptions, ImagePlane, PixelFormat, PlaneData, gif_icc_bytes,
     invalid,
 };
+use canvas::Canvas;
 use std::io::{self, Read, Result, Write};
 
 const BLOCK: usize = 8192;
@@ -97,54 +99,79 @@ impl<W: Write> Document<W> {
 
         let open = || -> Result<_> {
             let mut decoder = gif::DecodeOptions::new().read_info(data).map_err(bad)?;
-            decoder
+            let frame = decoder
                 .next_frame_info()
                 .map_err(bad)?
                 .ok_or_else(|| invalid("missing GIF frame"))?;
-            Ok(Indices {
-                decoder,
-                remaining: pixels,
-            })
+            let remaining = usize::from(frame.width) * usize::from(frame.height);
+            Ok(Indices { decoder, remaining })
         };
         let mut input = open()?;
         let frame = input
             .decoder
             .current_frame_info()
             .ok_or_else(|| invalid("missing GIF frame"))?;
+        let canvas = Canvas {
+            width,
+            height,
+            left: frame.left.into(),
+            top: frame.top.into(),
+            frame_width: frame.width.into(),
+            frame_height: frame.height.into(),
+        };
+        if canvas.frame_width == 0 || canvas.frame_height == 0 {
+            return Err(invalid("empty GIF frame"));
+        }
+        // Keep the existing decoder's clipping and interlace behavior.
         if frame.interlaced
-            || frame.left != 0
-            || frame.top != 0
-            || u32::from(frame.width) != width
-            || u32::from(frame.height) != height
+            || canvas.left + canvas.frame_width > width
+            || canvas.top + canvas.frame_height > height
         {
             return Ok(None);
         }
         let transparent = frame.transparent;
-        let palette = input.decoder.palette().map_err(bad)?.to_vec();
+        let mut palette = input.decoder.palette().map_err(bad)?.to_vec();
         let colors = palette.as_chunks::<3>().0;
         let mut hash = self.images.hasher();
         let mut samples = hash.as_ref().map(|_| blake3::Hasher::new());
         let mut used_key = None;
         let mut block = [0; BLOCK];
         let mut rgba = Vec::new();
-        while input.remaining != 0 {
-            let n = input.read(&mut block)?;
-            let indices = &block[..n];
-            if indices.iter().any(|&i| usize::from(i) >= colors.len()) {
-                return Err(invalid("invalid GIF palette index"));
+        for (inside, mut remaining) in canvas.spans() {
+            if !inside {
+                if let Some(h) = &mut samples {
+                    // Uncovered pixels are transparent black, irrespective
+                    // of the palette RGB at the transparent index.
+                    static EMPTY: [u8; BLOCK * 4] = [0; BLOCK * 4];
+                    while remaining != 0 {
+                        let count = remaining.min(BLOCK);
+                        h.update(&EMPTY[..count * 4]);
+                        remaining -= count;
+                    }
+                }
+                continue;
             }
-            if let Some(t) = transparent
-                && indices.contains(&t)
-            {
-                used_key = Some(t);
-            }
-            if let Some(h) = &mut samples {
-                rgba.clear();
-                rgba.extend(indices.iter().map(|&i| {
-                    let [r, g, b] = colors[usize::from(i)];
-                    [r, g, b, if Some(i) == transparent { 0 } else { 255 }]
-                }));
-                h.update(rgba.as_flattened());
+            while remaining != 0 {
+                let n = remaining.min(BLOCK);
+                input.read_exact(&mut block[..n])?;
+                remaining -= n;
+                let indices = &block[..n];
+                if indices.iter().any(|&i| usize::from(i) >= colors.len()) {
+                    return Err(invalid("invalid GIF palette index"));
+                }
+                if let Some(t) = transparent
+                    && indices.contains(&t)
+                {
+                    used_key = Some(t);
+                }
+                if let Some(h) = &mut samples {
+                    rgba.clear();
+                    rgba.extend(indices.iter().map(|&i| {
+                        let [r, g, b] = colors[usize::from(i)];
+                        [r, g, b, if Some(i) == transparent { 0 } else { 255 }]
+                    }));
+                    h.update(rgba.as_flattened());
+                }
             }
         }
         if input.decoder.fill_buffer(&mut [0]).map_err(bad)? {
@@ -181,33 +208,64 @@ impl<W: Write> Document<W> {
             depth: Depth::Eight,
             interpolate: options.interpolate,
         };
-        let id = if options.interpolate {
-            let mask = if let Some(t) = used_key {
-                let alpha = open()?.expand(|indices, out| {
+        // Some renderers average RGB even for fully transparent pixels
+        // when shrinking an image. Match the raw canvas's black padding.
+        let padding = if canvas.full() {
+            Some(0)
+        } else if let Some(i) = colors.iter().position(|c| *c == [0; 3]) {
+            Some(i as u8)
+        } else if let Ok(i) = u8::try_from(colors.len()) {
+            palette.extend_from_slice(&[0; 3]);
+            Some(i)
+        } else {
+            None
+        };
+        let separate = !canvas.full() || options.interpolate;
+        let mut write_mask = |alpha: &mut dyn Read| {
+            let padded = canvas.pad(alpha, 1, 0);
+            if self.allows_transparency() {
+                plane.soft_mask(&mut self.writer, padded, true)
+            } else {
+                plane
+                    .write_stencil(&mut self.writer, canvas.stencil(padded))
+                    .map(Some)
+            }
+        };
+        let mask = match used_key {
+            Some(t) if separate => {
+                let mut alpha = open()?.expand(|indices, out| {
                     out.extend(indices.iter().map(|&i| if i == t { 0 } else { 255 }))
                 });
-                plane.soft_mask(&mut self.writer, alpha, true)?
-            } else {
-                None
-            };
-            self.record_image_mask(mask);
-            let mut rgb = open()?.expand(|indices, out| {
+                write_mask(&mut alpha)?
+            }
+            None if !canvas.full() => write_mask(&mut io::repeat(255))?,
+            _ => None,
+        };
+        self.record_image_mask(mask);
+        let id = if let Some(blank) = padding.filter(|_| !options.interpolate) {
+            plane.write(
+                &mut self.writer,
+                space,
+                mask,
+                PlaneData::Indexed {
+                    samples: &mut canvas.pad(open()?, 1, blank),
+                    palette: &palette,
+                    transparent: if separate { None } else { used_key },
+                },
+            )?
+        } else {
+            let colors = palette.as_chunks::<3>().0;
+            let rgb = open()?.expand(|indices, out| {
                 out.reserve(indices.len() * 3);
                 for &i in indices {
                     out.extend_from_slice(&colors[usize::from(i)]);
                 }
             });
-            plane.write(&mut self.writer, space, mask, PlaneData::Samples(&mut rgb))?
-        } else {
             plane.write(
                 &mut self.writer,
                 space,
-                None,
-                PlaneData::Indexed {
-                    samples: &mut open()?,
-                    palette: &palette,
-                    transparent: used_key,
-                },
+                mask,
+                PlaneData::Samples(&mut canvas.pad(rgb, 3, 0)),
             )?
         };
         Ok(Some((self.images.record(key, id), width, height)))

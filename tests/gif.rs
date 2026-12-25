@@ -160,7 +160,9 @@ fn archival_gif_color_key() -> Test {
         verifier,
     )?;
     let id = doc.register_image(&profiled(yuba::SRGB), Default::default())?;
-    let mut p = doc.start_page(100., 50.)?;
+    let partial = doc.register_image(&offset_frame(true, None), Default::default())?;
+    let mut p = doc.start_page(200., 50.)?;
+    p.draw_image(partial, PageBox::new(100., 0., 200., 50.))?;
     p.draw_image(id, PageBox::new(0., 0., 100., 50.))?;
     p.finish()?;
     let (pdf, issues) = doc.finish_checked(
@@ -174,6 +176,7 @@ fn archival_gif_color_key() -> Test {
     )?;
     assert!(issues.is_empty(), "{issues:?}");
     assert!(String::from_utf8_lossy(&pdf).contains("/Mask [1 1]"));
+    assert!(String::from_utf8_lossy(&pdf).contains("/ImageMask true"));
     Ok(())
 }
 
@@ -205,7 +208,7 @@ fn gif_local_palette_and_frame_geometry() -> Test {
         let pdf = doc.finish()?;
         assert_eq!(
             String::from_utf8_lossy(&pdf).contains("/Indexed"),
-            width == 257 && !interlaced
+            !interlaced
         );
     }
     Ok(())
@@ -225,5 +228,142 @@ fn gif_rejects_excess_indices_and_oversized_canvas() -> Test {
     limits.max_image_height = Some(128);
     assert!(doc.register_image(&fixture(None, false), limits).is_err());
     assert_eq!(before, doc.stats().objects);
+    Ok(())
+}
+
+fn offset_frame(full_palette: bool, transparent: Option<u8>) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut palette = vec![255, 0, 0, 0, 0, 255];
+    if full_palette {
+        palette.resize(768, 0);
+    }
+    {
+        let mut encoder = gif::Encoder::new(&mut data, 257, 129, &palette).unwrap();
+        let frame = gif::Frame {
+            left: 37,
+            top: 21,
+            width: 181,
+            height: 89,
+            transparent,
+            buffer: (0..181 * 89)
+                .map(|i| u8::from(i % 181 >= 90))
+                .collect::<Vec<_>>()
+                .into(),
+            ..Default::default()
+        };
+        encoder.write_frame(&frame).unwrap();
+    }
+    data
+}
+
+#[test]
+fn partial_frame_matches_canvas_rgba_with_exact_budget() -> Test {
+    for (full, t) in [
+        (false, None),
+        (true, None),
+        (true, Some(1)),
+        (false, Some(1)),
+    ] {
+        let data = offset_frame(full, t);
+        let expected = image::load_from_memory(&data)?.into_rgba8();
+        for interpolate in [false, true] {
+            let mut doc = Document::new(Vec::new())?;
+            let mut limits = ImageLimits::default();
+            limits.max_alloc = Some(257 * 129 * 4);
+            let options = ImageOptions {
+                interpolate,
+                profile: None,
+            };
+            let (id, w, h) = doc.register_sized_image(&data, limits, options)?;
+            assert_eq!((w, h), (257, 129));
+            assert_eq!(
+                id,
+                doc.register_pixels_with_options(w, h, PixelFormat::Rgba, &expected, options)?
+            );
+            doc.start_page(1., 1.)?.finish()?;
+            let pdf = doc.finish()?;
+            let text = String::from_utf8_lossy(&pdf);
+            assert_eq!(text.contains("/Indexed"), !interpolate);
+            assert!(text.contains("/SMask "));
+            assert!(!text.contains("/ImageMask true"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn partial_frame_preserves_offset_and_coverage() -> Test {
+    for (full, t) in [(false, None), (true, None), (true, Some(1))] {
+        for interpolate in [false, true] {
+            let mut doc = Document::new(Vec::new())?;
+            doc.set_image_cache_limit(Some(0));
+            let id = doc.register_image_with_options(
+                &offset_frame(full, t),
+                Default::default(),
+                ImageOptions {
+                    interpolate,
+                    profile: None,
+                },
+            )?;
+            let mut p = doc.start_page(257., 129.)?;
+            p.draw_image(id, PageBox::new(0., 0., 257., 129.))?;
+            p.finish()?;
+            common::check_pixels(
+                doc.finish()?,
+                257,
+                129,
+                &[
+                    (30, 50, [255; 3]),
+                    (50, 50, [255, 0, 0]),
+                    (160, 50, if t.is_some() { [255; 3] } else { [0, 0, 255] }),
+                    (235, 50, [255; 3]),
+                    (50, 10, [255; 3]),
+                    (50, 120, [255; 3]),
+                ],
+                2,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// Shrinking blends colors along the frame boundary in some viewers, even
+// where alpha is zero. Compare with the original RGBA canvas at each pixel.
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn downsampled_padding_matches_transparent_black() -> Test {
+    for (full, transparent, no_black) in [
+        (true, None, true),
+        (true, None, false),
+        (false, Some(1), false),
+    ] {
+        let mut data = offset_frame(full, transparent);
+        if no_black {
+            data[19..13 + 3 * 256].fill(42);
+        }
+        let raw = image::load_from_memory(&data)?.into_rgba8();
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_cache_limit(Some(0));
+        let id = doc.register_image(&data, Default::default())?;
+        let reference = doc.register_pixels(257, 129, PixelFormat::Rgba, &raw)?;
+        let mut p = doc.start_page(128., 32.)?;
+        p.draw_image(id, PageBox::new(0., 0., 64., 32.))?;
+        p.draw_image(reference, PageBox::new(64., 0., 128., 32.))?;
+        p.finish()?;
+        let pdf = doc.finish()?;
+        assert_eq!(
+            String::from_utf8_lossy(&pdf).contains("/Indexed"),
+            !no_black
+        );
+        common::check_first_page(pdf, 128, 32, 1, |cmd, raster| {
+            for (i, row) in raster.as_chunks::<{ 128 * 3 }>().0.iter().enumerate() {
+                assert!(
+                    row[..64 * 3] == row[64 * 3..],
+                    "{cmd} row {i}, full {full}, no_black {no_black}"
+                );
+            }
+        })?;
+    }
     Ok(())
 }

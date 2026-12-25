@@ -161,8 +161,7 @@ impl Periods {
         })
     }
 
-    pub fn function(&self, code: &mut impl Write, stops: &[(f32, impl StopColor)]) -> Result<()> {
-        code.write_all(b"{ ")?;
+    fn phase(&self, code: &mut impl Write) -> Result<()> {
         if let Some((_, k)) = self.local
             && k > 0.
         {
@@ -194,37 +193,62 @@ impl Periods {
         } else {
             code.write_all(b"dup floor sub ")?;
         }
-        // Limit the total number of procedures as well as the largest
-        // jump across an ifelse arm. Readers impose limits on both.
-        if stops.len() <= 513 {
-            interpolate(code, stops, 9)?;
-        } else {
-            // Divide a budget of 512 leaves between power-of-two groups.
-            // Each group adds one guard and two procedures per internal
-            // node, so all groups together use at most 1022 procedures.
-            let spans = stops.len() - 1;
-            let groups = spans.div_ceil(512).next_power_of_two().min(512);
-            let depth = 9 - groups.ilog2() as u8;
-            let chunk = spans.div_ceil(groups);
-            for start in (0..stops.len() - 1).step_by(chunk) {
-                let end = (start + chunk).min(stops.len() - 1);
-                let limit = stops[end].0;
-                if limit == stops[start].0 {
-                    continue;
-                }
-                if end == stops.len() - 1 {
-                    code.write_all(b"dup 1 le { ")?;
-                } else {
-                    write!(code, "dup {limit} lt {{ ")?;
-                }
-                interpolate(code, &stops[start..=end], depth)?;
-                // The coordinate is in [0, 1]. Leave a sentinel above the
-                // result so every subsequent guard skips its clause.
-                code.write_all(b"2 } if ")?;
+        Ok(())
+    }
+}
+
+pub(super) fn function(
+    code: &mut impl Write,
+    stops: &[(f32, impl StopColor)],
+    periods: Option<&Periods>,
+) -> Result<()> {
+    code.write_all(b"{ ")?;
+    // A padded shading already supplies a coordinate in [0, 1]. Keep
+    // its right endpoint at 1 instead of wrapping it back to 0.
+    if let Some(p) = periods {
+        p.phase(code)?;
+    }
+    // Limit the total number of procedures as well as the largest
+    // jump across an ifelse arm. Readers impose limits on both.
+    if stops.len() <= 513 {
+        interpolate(code, stops, 9)?;
+    } else {
+        // Divide a budget of 512 leaves between power-of-two groups.
+        // Each group adds one guard and two procedures per internal
+        // node, so all groups together use at most 1022 procedures.
+        let spans = stops.len() - 1;
+        let groups = spans.div_ceil(512).next_power_of_two().min(512);
+        let depth = 9 - groups.ilog2() as u8;
+        let chunk = spans.div_ceil(groups);
+        for start in (0..stops.len() - 1).step_by(chunk) {
+            let end = (start + chunk).min(stops.len() - 1);
+            let limit = stops[end].0;
+            if limit == stops[start].0 {
+                continue;
             }
-            code.write_all(b"pop ")?;
+            if end == stops.len() - 1 {
+                code.write_all(b"dup 1 le { ")?;
+            } else {
+                write!(code, "dup {limit} lt {{ ")?;
+            }
+            interpolate(code, &stops[start..=end], depth)?;
+            // The coordinate is in [0, 1]. Leave a sentinel above the
+            // result so every subsequent guard skips its clause.
+            code.write_all(b"2 } if ")?;
         }
-        code.write_all(b"}")
+        code.write_all(b"pop ")?;
+    }
+    code.write_all(b"}")
+}
+
+// At x = 1 the numerator and denominator must match exactly. Serializing
+// start and (1 - start) independently as decimals can shift an extended
+// endpoint by several color levels for a very narrow final interval.
+fn width(code: &mut impl Write, start: f32, end: f32) -> Result<()> {
+    if end == 1. && start != 0. {
+        write!(code, "1 {start} sub ")
+    } else {
+        write!(code, "{} ", end - start)
     }
 }
 
@@ -255,7 +279,9 @@ fn interpolate(code: &mut impl Write, stops: &[(f32, impl StopColor)], depth: u8
     let pair = stops;
     let (a, n) = pair[0].1.samples();
     let (b, _) = pair[1].1.samples();
-    write!(code, "{} sub {} div ", pair[0].0, pair[1].0 - pair[0].0)?;
+    write!(code, "{} sub ", pair[0].0)?;
+    width(code, pair[0].0, pair[1].0)?;
+    code.write_all(b"div ")?;
     for i in 0..n {
         if i + 1 < n {
             code.write_all(b"dup ")?;
@@ -287,7 +313,8 @@ fn select_interval(code: &mut impl Write, stops: &[(f32, impl StopColor)]) -> Re
             write!(code, "{} {} ", a[j], i32::from(b[j]) - i32::from(a[j]))?;
         }
         let start = pair[0].0;
-        write!(code, "{} {start} ", pair[1].0 - start)?;
+        width(code, start, pair[1].0)?;
+        write!(code, "{start} ")?;
         if i != 0 {
             // floor((x-start)/2) + 1 is zero below the boundary and
             // one at or above it. Swap tuples only in the latter case.

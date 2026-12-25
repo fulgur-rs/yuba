@@ -358,7 +358,9 @@ impl<W: Write> Document<W> {
             .filter(|(key, _)| *key == function_key)
         {
             id
-        } else if let Some(p) = periods {
+        } else if periods.is_some() || stops.len() > 513 {
+            // Dense padded ramps would require a separate object per
+            // interval and two Encode entries per interval in one array.
             let id = self.reserve()?;
             let header = |dict: &mut pdf_writer::Dict<'_>| {
                 dict.pair(Name(b"FunctionType"), 4);
@@ -377,13 +379,13 @@ impl<W: Write> Document<W> {
             // and operands are ASCII, including in binary documents.
             if stops.len() <= 128 {
                 let mut code = Vec::new();
-                p.function(&mut code, stops)?;
+                spread::function(&mut code, stops, periods.as_ref())?;
                 self.object(id, |chunk| header(&mut chunk.stream(id, &code)))?;
             } else {
                 self.writer.stream_at(id, header, |out| {
                     let mut code =
                         std::io::BufWriter::with_capacity(crate::writer::BATCH_BYTES, out);
-                    let result = p.function(&mut code, stops);
+                    let result = spread::function(&mut code, stops, periods.as_ref());
                     // Never retry a failed write during BufWriter::drop.
                     let (out, tail) = code.into_parts();
                     result?;

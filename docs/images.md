@@ -14,6 +14,12 @@ If the color and opacity buffers are already separate, pass both to `doc.registe
 
 To position an encoded image by pixel dimensions, use `let (id, width, height) = page.register_sized_image(data, limits, options)?;`. Before starting a page, use `doc.register_sized_image`.
 
+### Reading raw pixels from a pipe
+
+Use `Document::register_pixel_streams` or `Page::register_pixel_streams` when the producer can supply separate color and opacity streams. Pass a `PixelStreams` with the dimensions, sample depth, color format and mutable readers. Yuba consumes the optional opacity stream first, then the Gray, RGB or CMYK stream. Each reader stops after exactly the declared number of samples, leaving any following data for the caller. A short plane returns `UnexpectedEof`. Discard partial output after a read or write error.
+
+Readers need no seeking or full image buffer. Yuba compresses samples as they arrive and skips the deduplication index. Reuse the returned `ImageId` to draw the same image again. A supplied opacity reader always produces a soft mask, even if all samples are opaque. Omit it for opaque images. For binary transparency in PDF/A-1 use borrowed planes so Yuba can inspect coverage before writing the mask.
+
 ## Encoded images
 
 `Document::register_image` accepts JPEG, PNG, GIF and WebP. Yuba preserves 16-bit PNG samples, including alpha, and rejects them in PDF 1.4. Animated images use the first frame.

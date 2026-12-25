@@ -19,8 +19,8 @@ mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientId, GradientSpread};
 pub use image::{
-    ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, SampleDepth, gif_icc_bytes,
-    image_orientation, jpeg_metadata,
+    ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, PixelStreams, SampleDepth,
+    gif_icc_bytes, image_orientation, jpeg_metadata,
 };
 mod labels;
 pub mod layout;

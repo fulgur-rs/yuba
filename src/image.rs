@@ -1,10 +1,10 @@
-mod streams;
-pub use streams::PixelStreams;
 mod png_source;
 mod stencil;
+mod streams;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};
+pub use streams::{AlphaStream, PixelStreams};
 
 /// Interleaved color channels in top-to-bottom row order. Alpha is unassociated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -157,6 +157,25 @@ done
 `examples/verify.rs` で修復なしの読み込みを確認した。
 `tests/images.rs` では画像の色成分とソフトマスクを復号し、原本と照合する。
 
+## RGB JPEG の直接埋め込み
+
+2026-12-25、Linux、1 CPU 固定。4,096 × 3,072 画素の各点に
+`(x % 256, y % 256, (x + y) % 256)` を割り当て、libjpeg-turbo 3.2.0 の
+`cjpeg -rgb -quality 91` で 2,625,779 B の JPEG を作成した。
+`cargo build --release --example jpeg` の実行ファイルに 1 枚を渡し、
+標準出力を通常ファイルに書いた。eec28e0 と直接埋め込み版を順序を入れ替えながら
+各 6 回実行した。時間はプロセス起動から終了まで、ピーク RSS は
+`wait4` の `ru_maxrss` で、いずれも中央値。
+
+|処理|完了 ms|ピーク KiB|PDF B|
+|---|---:|---:|---:|
+|RGB 展開後に Flate 圧縮|82.67|46,562|2,673,366|
+|圧縮された RGB を直接埋め込み|4.83|13,488|2,626,641|
+
+両 PDF は `qpdf --suppress-recovery --check` に合格し、Poppler と
+Ghostscript でそれぞれ 144 dpi の全画素が変更前後で一致した。
+ファイルサイズの差は入力の絵柄と JPEG の圧縮設定に依存する。
+
 ## PNG の圧縮データを直接埋め込む場合
 
 Linux、Ryzen 5 5600G、Rust 1.99.0。2048 × 2048 px の 8 ビット RGB 静止画像を

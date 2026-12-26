@@ -960,3 +960,48 @@ fn reserved_stream_errors_are_terminal() -> io::Result<()> {
     assert!(doc.finish().is_err());
     Ok(())
 }
+
+#[test]
+fn repeated_page_operators_compress_better_than_fast_deflate() {
+    use flate2::{Compression, write::ZlibEncoder};
+    let mut doc = Document::new(Vec::new()).unwrap();
+    doc.compress_content(true);
+    for rows in [40, 400] {
+        let mut page = doc.start_page(600., 1600.).unwrap();
+        for row in 0..rows {
+            for col in 0..8 {
+                page.content()
+                    .save_state()
+                    .set_fill_rgb(0., 0., 0.)
+                    .rect((col * 70) as f32, (row * 4) as f32, 69., 3.)
+                    .fill_nonzero()
+                    .restore_state();
+            }
+        }
+        page.finish().unwrap();
+    }
+    let mut pdf = strict(doc.finish().unwrap()).unwrap();
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf)
+        .get_all_pages()
+        .unwrap();
+    assert_eq!(pages.len(), 2);
+    for (i, page) in pages.iter().enumerate() {
+        let contents = page.get_page_contents().unwrap();
+        assert_eq!(contents.len(), 1);
+        let stream = &contents[0];
+        let raw = stream.get_raw_stream_data().unwrap();
+        let ops = stream
+            .get_stream_data(flpdf::DecodeLevel::Generalized)
+            .unwrap();
+        assert_eq!(ops.len() >= 65536, i == 1);
+        let mut fast = ZlibEncoder::new(Vec::new(), Compression::fast());
+        fast.write_all(&ops).unwrap();
+        let baseline = fast.finish().unwrap();
+        assert!(
+            raw.len() < baseline.len(),
+            "{} vs {}",
+            raw.len(),
+            baseline.len()
+        );
+    }
+}

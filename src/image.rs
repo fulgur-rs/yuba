@@ -561,8 +561,8 @@ impl ImagePlane {
         let id = if large {
             self.write(writer, gray, None, PlaneData::Samples(&mut samples))?
         } else {
-            let compressed =
-                writer.compress_small_with(|out| std::io::copy(&mut samples, out).map(|_| ()))?;
+            let compressed = writer
+                .compress_small_image_with(|out| std::io::copy(&mut samples, out).map(|_| ()))?;
             self.write(writer, gray, None, PlaneData::Deflated(&compressed))?
         };
         Ok(Some(Mask::Soft(id)))
@@ -1021,7 +1021,7 @@ impl<W: Write> Document<W> {
             return Ok(self.images.record(key, id));
         }
         // Separate the planes in fixed blocks, without allocating a second raster.
-        let pixels = self.writer.compress_small_with(|pixels| {
+        let pixels = self.writer.compress_small_image_with(|pixels| {
             if alpha {
                 let mut rgb = [0; 4096 * 3];
                 let color_bytes = colors * depth.bytes();

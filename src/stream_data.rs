@@ -66,7 +66,14 @@ impl<W: Write> Writer<W> {
             return self.stream_at(
                 id,
                 |d| dict(d, ascii),
-                |out| copy(&mut bytes, out, ascii, compress),
+                |out| {
+                    copy_with_level(
+                        &mut bytes,
+                        out,
+                        ascii,
+                        compress.then(flate2::Compression::default),
+                    )
+                },
             );
         }
         let compressed;
@@ -219,6 +226,15 @@ pub(crate) fn copy(
     ascii: bool,
     compress: bool,
 ) -> Result<()> {
+    copy_with_level(input, out, ascii, compress.then(flate2::Compression::fast))
+}
+
+fn copy_with_level(
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+    ascii: bool,
+    compression: Option<flate2::Compression>,
+) -> Result<()> {
     let encode = |src: &mut dyn Read, out: &mut dyn Write| {
         if ascii {
             copy_ascii85(src, out)
@@ -226,8 +242,8 @@ pub(crate) fn copy(
             io::copy(src, out).map(|_| ())
         }
     };
-    if compress {
-        let mut z = flate2::read::ZlibEncoder::new(input, flate2::Compression::fast());
+    if let Some(level) = compression {
+        let mut z = flate2::read::ZlibEncoder::new(input, level);
         encode(&mut z, out)
     } else {
         encode(input, out)

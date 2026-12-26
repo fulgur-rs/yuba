@@ -651,3 +651,55 @@ fn actual_text_overrides_cids_once_across_streams() -> std::io::Result<()> {
     pdf_text::check(doc.finish()?, "replacement", false);
     Ok(())
 }
+
+#[path = "common/vertical_text.rs"]
+mod vertical_text;
+
+#[test]
+#[ignore = "requires Noto Sans CJK JP"]
+fn vertical_columns_round_trip_through_pdf_mappings() -> std::io::Result<()> {
+    let cases: &[&[&str]] = &[
+        &["日本語の縦書き。"],
+        &["「コーヒー」、東京。"],
+        &["か\u{3099}き\u{3099}く\u{3099}"],
+        &["令和６年１２月"],
+        &["令和6年12月ABC"],
+        &["朝に花が咲く。", "小鳥が歌う。", "「春」ですね。"],
+        &["令和", "東京", "大阪"],
+        &["春", "夏", "秋"],
+    ];
+    for columns in cases {
+        for batch in [true, false] {
+            for compress in [true, false] {
+                vertical_text::check(columns, batch, compress)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vertical_columns_use_position_even_when_drawn_left_to_right() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(latin_fixture(), 0, &[])?;
+    let mut page = doc.start_page(240., 440.)?;
+    let glyphs = [(80., "C"), (130., "B"), (180., "A")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, text))| {
+            (
+                i,
+                yuba::Glyph {
+                    id: i as u16 + 1,
+                    x,
+                    y: 410.,
+                    text,
+                },
+            )
+        });
+    page.draw_vertical_clustered_glyphs(font, 24., glyphs)?;
+    page.finish()?;
+    let units = pdf_text::extract(doc.finish()?, true).unwrap();
+    assert_eq!(vertical_text::by_column(units, 3), ["A", "B", "C"]);
+    Ok(())
+}

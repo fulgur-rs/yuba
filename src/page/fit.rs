@@ -68,6 +68,7 @@ struct State {
     miter: f32,
     join_miter: bool,
     square: bool,
+    round: bool,
     horizontal_scale: f32,
     rise: f32,
     char_spacing: f32,
@@ -82,6 +83,7 @@ impl Default for State {
             miter: 10.,
             join_miter: true,
             square: false,
+            round: false,
             horizontal_scale: 1.,
             rise: 0.,
             char_spacing: 0.,
@@ -141,6 +143,8 @@ pub(crate) struct Fit {
     path: Option<Rect>,
     // A move contributes only when a segment uses it, possibly after a flush.
     pending_move: Option<Point>,
+    // Closed single-point subpaths affect round strokes, never fills or clips.
+    closed_points: Option<Rect>,
     segments: u8,
     non_rect: bool,
     rectangle_ctm: Option<Transform>,
@@ -212,14 +216,31 @@ impl Fit {
             self.include(r);
         }
     }
+    fn close_subpath(&mut self) {
+        if let Some(Point { x, y }) = self.pending_move {
+            union(&mut self.closed_points, Rect::new(x, y, x, y));
+        } else {
+            self.segments = self.segments.saturating_add(1);
+        }
+    }
     fn end_path(&mut self, op: &[u8]) -> Result<()> {
+        let closed = matches!(op, b"s" | b"b" | b"b*");
+        if closed {
+            self.close_subpath();
+        }
+        let stroke = !matches!(op, b"n" | b"f" | b"f*" | b"F");
+        if let Some(points) = self.closed_points.take()
+            && stroke
+            && self.state.round
+        {
+            self.paint(self.state.stroke(points, false, false)?);
+        }
         self.pending_move = None;
         let path = self.path.take();
         if let Some(mut r) = path
             && op != b"n"
         {
-            if !matches!(op, b"f" | b"f*" | b"F") {
-                let closed = matches!(op, b"s" | b"b" | b"b*");
+            if stroke {
                 let rectangles = !self.non_rect && self.rectangle_ctm == Some(self.state.ctm);
                 r = self
                     .state
@@ -363,11 +384,12 @@ impl Fit {
                 b"Ts" => self.state.rise = a,
                 b"w" => self.state.width = a.abs(),
                 b"M" => self.state.miter = a,
-                b"J" => self.state.square = a == 2.,
-                b"j" => self.state.join_miter = a == 0.,
-                b"h" if self.pending_move.is_none() => {
-                    self.segments = self.segments.saturating_add(1)
+                b"J" => {
+                    self.state.square = a == 2.;
+                    self.state.round = a == 1.;
                 }
+                b"j" => self.state.join_miter = a == 0.,
+                b"h" => self.close_subpath(),
                 b"re" => {
                     self.pending_move = None;
                     if *self.rectangle_ctm.get_or_insert(t) != t {

@@ -155,6 +155,26 @@ fn isolated_moves_do_not_expand_the_page() -> Result<()> {
 }
 
 #[test]
+fn round_caps_paint_closed_single_point_subpaths() -> Result<()> {
+    for (op, expected) in [
+        ("S", [0., 0., 100., 100.]),
+        ("h S", [245., 145., 255., 155.]),
+        ("s", [245., 145., 255., 155.]),
+        ("b", [245., 145., 255., 155.]),
+        ("b*", [245., 145., 255., 155.]),
+        ("h 50 50 m h S", [45., 45., 255., 155.]),
+        ("h 50 50 10 10 re f", [50., 50., 60., 60.]),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content().op(&format!("1 J 10 w 250 150 m {op}"));
+        page.finish()?;
+        assert_eq!(media(doc.finish()?), expected, "{op}");
+    }
+    Ok(())
+}
+
+#[test]
 fn only_the_last_move_before_a_line_survives_a_flush() -> Result<()> {
     let mut doc = Document::new(Vec::new())?;
     let mut page = doc.start_page_with(fit())?;

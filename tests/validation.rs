@@ -1101,7 +1101,7 @@ fn external_ua_edges() {
 #[test]
 fn archive_normalizes_image_interpolation_before_deduplication() -> io::Result<()> {
     use image::{DynamicImage, ImageFormat};
-    use yuba::{ImageOptions, PixelFormat};
+    use yuba::{Image, ImageOptions, PixelFormat};
     let smooth = ImageOptions {
         interpolate: true,
         ..Default::default()
@@ -1116,6 +1116,10 @@ fn archive_normalizes_image_interpolation_before_deduplication() -> io::Result<(
         let a = doc.register_pixels_with_options(1, 1, PixelFormat::Rgba, &pixels, smooth)?;
         let b = doc.register_pixels(1, 1, PixelFormat::Rgba, &pixels)?;
         assert_eq!(a == b, archive.is_some());
+        let image = Image::from_pixels(1, 1, PixelFormat::Rgba, pixels.into())?;
+        let a = doc.register_image_ref(&image, true)?;
+        let b = doc.register_image_ref(&image, false)?;
+        assert_eq!(a == b, archive.is_some());
         for format in [
             ImageFormat::Png,
             ImageFormat::Jpeg,
@@ -1129,6 +1133,10 @@ fn archive_normalizes_image_interpolation_before_deduplication() -> io::Result<(
             let data = input.into_inner();
             let a = doc.register_image_with_options(&data, Default::default(), smooth)?;
             let b = doc.register_image(&data, Default::default())?;
+            assert_eq!(a == b, archive.is_some(), "{format:?}");
+            let image = Image::from_encoded(data.into(), Default::default())?;
+            let a = doc.register_image_ref(&image, true)?;
+            let b = doc.register_image_ref(&image, false)?;
             assert_eq!(a == b, archive.is_some(), "{format:?}");
         }
     }

@@ -2551,3 +2551,80 @@ fn instance_profile_rejects_incompatible_channels() -> std::io::Result<()> {
     assert_eq!(doc.stats().objects, before);
     Ok(())
 }
+
+fn placed_instance_pdf() -> std::io::Result<Vec<u8>> {
+    let image = Image::from_pixels(1, 1, PixelFormat::Rgba, Arc::from([255, 0, 0, 128]))?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(30., 10.)?;
+    page.content()
+        .set_fill_rgb(0., 1., 0.)
+        .rect(0., 0., 30., 10.)
+        .fill_nonzero();
+    page.draw_image_ref(&image, PageBox::new(0., 0., 10., 10.), false)?;
+    page.flush_content()?;
+    page.draw_image_ref(&image, PageBox::new(10., 0., 20., 10.), true)?;
+    page.draw_image_ref(&image, PageBox::new(20., 0., 30., 10.), false)?;
+    page.finish()?;
+    doc.flush()?;
+    let copy = image.clone();
+    drop(image);
+    let mut page = doc.start_page(30., 10.)?;
+    page.draw_image_ref(&copy, PageBox::new(1., 1., 29., 9.), true)?;
+    page.finish()?;
+    assert_eq!(doc.stats().images, 2);
+    assert_eq!(doc.stats().cached_images, 2);
+    doc.finish()
+}
+
+#[test]
+fn instance_placement_smooths_color_and_mask_together() -> std::io::Result<()> {
+    let pdf = placed_instance_pdf()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/Subtype /Image").count(), 4);
+    assert_eq!(text.matches("/SMask ").count(), 2);
+    assert_eq!(text.matches("/Interpolate true").count(), 2);
+    assert_eq!(text.matches(" Do").count(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Poppler and Ghostscript"]
+fn instance_placement_blends_the_same_pixels_after_flush() -> Result<(), Box<dyn std::error::Error>>
+{
+    common::check_first_page(placed_instance_pdf()?, 30, 10, 2, |cmd, raster| {
+        for x in [5, 15, 25] {
+            let i = (5 * 30 + x) * 3;
+            let rgb = &raster[i..i + 3];
+            assert!(
+                rgb.iter()
+                    .zip([128, 127, 0])
+                    .all(|(v, want)| v.abs_diff(want) <= 2),
+                "{cmd} at {x}: {rgb:?}"
+            );
+        }
+    })
+}
+
+#[test]
+fn instance_placement_rejects_invalid_bounds_before_writing_the_image() -> std::io::Result<()> {
+    let image = Image::from_encoded(Arc::from(RGB_JPEG), Default::default())?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(10., 10.)?;
+    for bounds in [
+        PageBox::new(1., 0., 1., 2.),
+        PageBox::new(0., 0., f32::NAN, 2.),
+        PageBox::new(-f32::MAX, 0., f32::MAX, 2.),
+    ] {
+        assert!(page.draw_image_ref(&image, bounds, false).is_err());
+    }
+    page.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+    doc.set_image_cache_limit(Some(0));
+    let first = doc.register_image_ref(&image, false)?;
+    assert_ne!(first, doc.register_image_ref(&image, false)?);
+    assert_eq!(doc.stats().images, 2);
+    assert_eq!(doc.stats().cached_images, 0);
+    assert_eq!(doc.stats().image_index_bytes, 0);
+    Ok(())
+}

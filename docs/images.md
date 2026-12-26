@@ -1,6 +1,35 @@
 # Images and SVG
 
-[All guides](../README.md#guides) · [Pixel buffers](#pixel-buffers) · [Encoded images](#encoded-images) · [Image reuse and memory](#image-reuse-and-memory) · [Transparency in PDF/A-1](#transparency-in-pdfa-1) · [SVG](#svg)
+[All guides](../README.md#guides) · [Reusable images](#reusable-images) · [Pixel buffers](#pixel-buffers) · [Encoded images](#encoded-images) · [Image reuse and memory](#image-reuse-and-memory) · [Transparency in PDF/A-1](#transparency-in-pdfa-1) · [SVG](#svg)
+
+## Reusable images
+
+When your application already owns an image, keep it as a `yuba::Image` and pass it to each page. Cloning an image shares its bytes and identity. In one document, repeated placements of the same instance with the same effective interpolation reuse one PDF image object. A hit needs no decoding or scan of the source bytes.
+
+```rust
+use std::sync::Arc;
+use yuba::{Document, Image, PageBox, PixelFormat};
+
+let pixels: Arc<[u8]> = Arc::from([24, 48, 96, 128]);
+let logo = Image::from_pixels(1, 1, PixelFormat::Rgba, pixels)?;
+let copy = logo.clone();
+let mut doc = Document::new(Vec::new())?;
+for (image, size) in [(&logo, 20.), (&copy, 40.)] {
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_image_ref(image, PageBox::new(0., 0., size, size), true)?;
+    page.finish()?;
+}
+assert_eq!(doc.stats().images, 1);
+let pdf = doc.finish()?;
+```
+
+Use `Image::from_encoded(bytes, limits)?` for JPEG, PNG, GIF or WebP in an `Arc<[u8]>`. This checks the signature and fixes the decoder limits. The first registration validates and embeds the image using the [encoded image rules](#encoded-images). Each document registers the image independently. The document index holds no source bytes or decoded pixels. Drop the last clone to release the image's ownership of the buffers.
+
+`image.with_profile(icc)?` creates a new identity sharing the source. The ICC override takes precedence over an embedded profile and then the document default. Each document validates and deduplicates profiles by content. Assigning a profile leaves sample values unchanged.
+
+The last argument of `draw_image_ref` selects interpolation for color and alpha. PDF/A always disables it. For rotation or reflection, call `doc.register_image_ref(&logo, true)?` before starting the page and pass the returned `ImageId` to `page.draw_image_oriented`. Placement and orientation have no effect on reuse.
+
+Separate constructors give separate identities even for the same bytes. The borrowed registration methods below deduplicate by content and have their own keys. Both kinds of key count toward the [same cache limit](#image-reuse-and-memory). A cleared, evicted or disabled entry requires a new registration on the next draw.
 
 ## Pixel buffers
 
@@ -70,13 +99,13 @@ The WebP image budget still counts the entire output canvas at three bytes per p
 
 ## Image reuse and memory
 
-For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately during compression. Smaller images temporarily hold compressed data in memory. `register_pixels_with_interpolation` applies interpolation to both the image and mask. PDF/A disables interpolation and shares images differing only in that setting. By default, identical dimensions, format, pixels, profile and interpolation return the same reference. `ImageId` identifies an object in a single document. Handles from different documents are distinct, even when the content is identical.
+For pixel buffers of 64 KiB or more, Yuba streams color and alpha separately during compression. Smaller images temporarily hold compressed data in memory. `register_pixels_with_interpolation` applies interpolation to both the image and mask. PDF/A disables interpolation and shares images differing only in that setting. For borrowed pixels, identical dimensions, format, pixels, profile and interpolation return the same reference by default. `ImageId` identifies an object in a single document. Handles from different documents are distinct, even when the content is identical.
 
 For a sequence of one-off images, use `doc.set_image_cache_limit(Some(0))` to skip hashing and storing image identities. To deduplicate in batches, pass a positive entry count. After the batch fills, the next distinct image starts a new batch. Use `None` for document-wide deduplication. Call `doc.clear_image_cache()` to release the index between sections. Existing handles remain valid in every mode. Keep handles for recurring images such as logos. Re-registering an evicted image writes another copy.
 
-With deduplication enabled, Yuba remembers up to two recent PNG, GIF, WebP or JPEG registrations, so alternating a logo and a stamp can skip repeated decoding. A hit requires matching bytes, effective image options and decoder limits. Clearing or evicting the image index also clears both entries. Only the digest, registration settings, dimensions, length and handle are kept. The original bytes and decoded pixels can be released immediately. For direct JPEGs a hit skips header parsing and ICC reassembly. A previously decoded JPEG still returns `None` from `register_direct_jpeg` when it needs conversion. Reusing an `ImageId` also avoids the cost of hashing.
+With deduplication enabled, Yuba remembers up to two recent PNG, GIF, WebP or JPEG registrations by bytes, so alternating a logo and a stamp can skip repeated decoding. A hit requires matching bytes, effective image options and decoder limits. Clearing or evicting the image index also clears both entries. Only the digest, registration settings, dimensions, length and handle are kept. The original bytes and decoded pixels can be released immediately. For direct JPEGs a hit skips header parsing and ICC reassembly. A previously decoded JPEG still returns `None` from `register_direct_jpeg` when it needs conversion. Reusing an `ImageId` also avoids the cost of hashing.
 
-`doc.stats().image_decode_cache_hits` counts registrations that reused a validated image through this shortcut. `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
+`doc.stats().image_decode_cache_hits` counts registrations that reused a validated image through this shortcut. Instance registrations bypass the shortcut. `doc.stats().images` counts emitted images, excluding auxiliary masks. `cached_images` counts indexed identities and `image_index_bytes` measures heap storage for the deduplication table. The cache limit is independent of decoder limits, ICC profile storage and the PDF cross-reference index.
 
 ## Transparency in PDF/A-1
 

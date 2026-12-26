@@ -3,7 +3,7 @@ use super::{
     Depth, Document, Encoded, Identity, ImageId, ImageOptions, PixelFormat, PixelPlanes, Reuse,
     encoded_format,
 };
-use crate::ImageLimits;
+use crate::{ImageLimits, ImageOrientation, Page, PageBox};
 use std::{
     fmt,
     io::{Result, Write},
@@ -154,6 +154,40 @@ impl<W: Write> Document<W> {
         };
         self.images.remember(key, id.reference);
         Ok(id)
+    }
+}
+
+impl<W: Write> Page<'_, W> {
+    /// Draw an image in PDF coordinates, registering it on first use.
+    ///
+    /// Changing the rectangle does not change the image identity. Interpolation
+    /// applies to both color and alpha. For rotations and reflections, use
+    /// [Document::register_image_ref] and [Self::draw_image_oriented].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use yuba::{Document, Image, PageBox, PixelFormat};
+    ///
+    /// let logo = Image::from_pixels(1, 1, PixelFormat::Rgb, Arc::from([24, 48, 96]))?;
+    /// let mut doc = Document::new(Vec::new())?;
+    /// for image in [logo.clone(), logo] {
+    ///     let mut page = doc.start_page(100., 100.)?;
+    ///     page.draw_image_ref(&image, PageBox::new(10., 10., 40., 40.), true)?;
+    ///     page.finish()?;
+    /// }
+    /// assert_eq!(doc.stats().images, 1);
+    /// let pdf = doc.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    pub fn draw_image_ref(
+        &mut self,
+        image: &Image,
+        bounds: PageBox,
+        interpolate: bool,
+    ) -> Result<()> {
+        let matrix = Self::image_matrix(bounds, ImageOrientation::NoTransforms)?;
+        let id = self.doc.register_image_ref(image, interpolate)?;
+        self.paint_image(id.reference, matrix)
     }
 }
 

@@ -1209,11 +1209,15 @@ impl<W: Write> Page<'_, W> {
         bounds: PageBox,
         orientation: crate::ImageOrientation,
     ) -> Result<()> {
-        use crate::ImageOrientation::*;
         if self.doc.images.owner != image.owner {
             return Err(invalid("unregistered image"));
         }
-        let id = image.reference;
+        let matrix = Self::image_matrix(bounds, orientation)?;
+        self.paint_image(image.reference, matrix)
+    }
+
+    fn image_matrix(bounds: PageBox, orientation: crate::ImageOrientation) -> Result<[f32; 6]> {
+        use crate::ImageOrientation::*;
         let w = bounds.x2 - bounds.x1;
         let h = bounds.y2 - bounds.y1;
         if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
@@ -1234,6 +1238,10 @@ impl<W: Write> Page<'_, W> {
         if !matrix.into_iter().all(crate::writer::encodable_coordinate) {
             return Err(invalid("invalid image transform"));
         }
+        Ok(matrix)
+    }
+
+    fn paint_image(&mut self, id: Ref, matrix: [f32; 6]) -> Result<()> {
         let name = self.bind_image(id)?;
         self.drawing
             .content

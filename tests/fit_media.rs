@@ -175,6 +175,18 @@ fn round_caps_paint_closed_single_point_subpaths() -> Result<()> {
 }
 
 #[test]
+fn closed_points_survive_flushes_but_not_the_end_of_a_path() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content().op("1 J 10 w 250 150 m h");
+    page.flush_content()?;
+    page.content().op("S 20 w 50 50 m h n 100 100 m h S");
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [90., 90., 255., 155.]);
+    Ok(())
+}
+
+#[test]
 fn only_the_last_move_before_a_line_survives_a_flush() -> Result<()> {
     let mut doc = Document::new(Vec::new())?;
     let mut page = doc.start_page_with(fit())?;

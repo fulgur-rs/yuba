@@ -14,6 +14,30 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
+### Fuzzing
+
+The workspace defaults to the `yuba` library. The unpublished `yuba-fuzz`
+package shares its lockfile. To check the fuzz target without running it,
+use `cargo check --locked -p yuba-fuzz`.
+
+With a C++ compiler available, run a short campaign from the repository root:
+
+```sh
+rustup toolchain install nightly
+cargo install --locked cargo-fuzz
+cargo +nightly fuzz run --dev fit_media -- -runs=20000 -max_len=256 -seed=123
+```
+
+`fit_media` generates up to 64 drawing operations. It compares the MediaBox
+of a single content stream with the same drawing split across streams and
+using different PDF whitespace. This catches differences between the two
+encodings. A geometry error shared by both needs a separate regression test.
+
+Replay a failing input with `cargo +nightly fuzz run --dev fit_media <artifact>`
+using the path printed by libFuzzer. Minimize it with
+`cargo +nightly fuzz tmin fit_media <artifact>` and add a regression test
+to `tests/fit_media.rs`.
+
 ### External PDF checks
 
 Generate a sample PDF and check it with qpdf.

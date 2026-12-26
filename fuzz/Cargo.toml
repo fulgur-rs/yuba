@@ -1,0 +1,19 @@
+[package]
+name = "yuba-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+yuba = { path = "..", default-features = false }
+
+[[bin]]
+name = "fit_media"
+path = "fuzz_targets/fit_media.rs"
+test = false
+doc = false
+bench = false

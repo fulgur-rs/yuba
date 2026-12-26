@@ -224,7 +224,7 @@ pub struct DocumentStats {
     pub widgets: usize,
     /// Image objects written, including re-registrations after cache eviction but excluding masks.
     pub images: usize,
-    /// Image identities currently available for content deduplication.
+    /// Image identities currently indexed by contents or by instance.
     pub cached_images: usize,
     /// Encoded registrations that reused a validated image, including direct JPEGs.
     pub image_decode_cache_hits: u64,

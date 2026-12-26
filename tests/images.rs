@@ -1,6 +1,6 @@
 mod common;
 use std::sync::Arc;
-use yuba::{Document, PageBox, PixelFormat};
+use yuba::{Document, Image, PageBox, PixelFormat};
 
 #[test]
 fn shared_rgba_is_written_once_and_released() {
@@ -2299,5 +2299,94 @@ fn alternating_images_reuse_validated_sources() -> Result<(), Box<dyn std::error
     assert_ne!(doc.register_image(&a, Default::default())?, a_id);
     assert_ne!(doc.register_image(&b, Default::default())?, b_id);
     assert_eq!(doc.stats().image_decode_cache_hits, 4);
+    Ok(())
+}
+
+#[test]
+fn instance_pixels_share_one_pdf_object_without_retaining_the_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = Document::new(Vec::new())?;
+    let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 0, 0, 255]);
+    let weak = Arc::downgrade(&pixels);
+    let image = Image::from_pixels(2, 1, PixelFormat::Rgb, pixels)?;
+    let first = doc.register_image_ref(&image, false)?;
+    let mut page = doc.start_page(20., 20.)?;
+    page.draw_image(first, PageBox::new(0., 0., 20., 10.))?;
+    page.finish()?;
+    doc.flush()?;
+
+    let copy = image.clone();
+    drop(image);
+    let second = doc.register_image_ref(&copy, false)?;
+    drop(copy);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(first, second);
+    assert_eq!(doc.stats().images, 1);
+    let mut page = doc.start_page(20., 20.)?;
+    page.draw_image_oriented(
+        second,
+        PageBox::new(1., 2., 6., 12.),
+        yuba::ImageOrientation::Rotate90,
+    )?;
+    page.finish()?;
+
+    let mut pdf = flpdf::Pdf::open_with_options(
+        std::io::Cursor::new(doc.finish()?),
+        flpdf::PdfOpenOptions {
+            repair: false,
+            ..Default::default()
+        },
+    )?;
+    let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
+    assert_eq!(pages.len(), 2);
+    let mut objects = Vec::new();
+    for page in pages {
+        let images = page
+            .try_get_key(b"/Resources")?
+            .try_get_key(b"/XObject")?
+            .try_get_dict_as_map()?;
+        assert_eq!(images.len(), 1);
+        let image = images.values().next().unwrap();
+        assert_eq!(
+            image
+                .try_get_stream_dict()?
+                .try_get_key(b"/Subtype")?
+                .try_get_name()?,
+            b"/Image"
+        );
+        objects.push(image.object_ref().unwrap());
+    }
+    assert_eq!(objects[0], objects[1]);
+    assert!(!pdf.any_warnings());
+    Ok(())
+}
+
+#[test]
+fn instance_pixels_distinguish_sources_and_share_the_index_limit() -> std::io::Result<()> {
+    let data: Arc<[u8]> = Arc::from([255, 0, 0]);
+    let a = Image::from_pixels(1, 1, PixelFormat::Rgb, data.clone())?;
+    let b = Image::from_pixels(1, 1, PixelFormat::Rgb, data.clone())?;
+    let mut doc = Document::new(Vec::new())?;
+    let old = doc.register_image_ref(&a, false)?;
+    assert_ne!(old, doc.register_image_ref(&b, false)?);
+    assert_ne!(old, doc.register_pixels(1, 1, PixelFormat::Rgb, &data)?);
+    assert_eq!(doc.stats().cached_images, 3);
+
+    doc.set_image_cache_limit(Some(1));
+    let jpeg = include_bytes!("images/rgb.jpg");
+    let encoded = doc.register_image(jpeg, Default::default())?;
+    let fresh = doc.register_image_ref(&a, false)?;
+    assert_ne!(fresh, old);
+    assert_eq!(doc.stats().cached_images, 1);
+    assert_ne!(encoded, doc.register_image(jpeg, Default::default())?);
+    assert_ne!(fresh, doc.register_image_ref(&a, false)?);
+    assert_eq!(doc.stats().image_decode_cache_hits, 0);
+    doc.clear_image_cache();
+    assert_eq!(doc.stats().image_index_bytes, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+    let mut page = doc.start_page(10., 10.)?;
+    page.draw_image(old, PageBox::new(0., 0., 10., 10.))?;
+    page.finish()?;
+    doc.finish()?;
     Ok(())
 }

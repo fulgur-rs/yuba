@@ -1,9 +1,13 @@
 //! Caller-owned images with identity independent of PDF object numbers.
-use super::{Depth, PixelFormat};
-use std::{fmt, io::Result, sync::Arc};
+use super::{Depth, Document, Identity, ImageId, ImageOptions, PixelFormat, PixelPlanes, Reuse};
+use std::{
+    fmt,
+    io::{Result, Write},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ImageKey(u64);
+pub(crate) struct ImageKey(u64);
 
 /// An immutable image that can be drawn in multiple documents.
 ///
@@ -61,6 +65,43 @@ impl Image {
             profile: Some(icc),
             ..self.clone()
         })
+    }
+}
+
+impl<W: Write> Document<W> {
+    /// Register an image by identity, without hashing the source or retaining it.
+    ///
+    /// Clones share a registration across pages. Interpolation applies to the
+    /// image and its mask, and is disabled for PDF/A. The returned handle is
+    /// local to this document and survives [Self::clear_image_cache].
+    pub fn register_image_ref(&mut self, image: &Image, interpolate: bool) -> Result<ImageId> {
+        let interpolate = interpolate && !self.archival;
+        let key = Identity::Instance(image.key, interpolate);
+        if let Some(id) = self.images.find(&key) {
+            return Ok(id);
+        }
+        let options = ImageOptions {
+            interpolate,
+            profile: image
+                .profile
+                .as_deref()
+                .map(|bytes| self.register_icc_profile(bytes))
+                .transpose()?,
+        };
+        let id = self.register_planes(
+            PixelPlanes {
+                width: image.width,
+                height: image.height,
+                format: image.format,
+                depth: Depth::Eight,
+                colors: &image.data,
+                alpha: None,
+            },
+            options,
+            Reuse::Instance,
+        )?;
+        self.images.remember(key, id.reference);
+        Ok(id)
     }
 }
 

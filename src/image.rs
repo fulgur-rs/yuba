@@ -86,11 +86,24 @@ struct EncodedImage {
     result: (ImageId, u32, u32),
 }
 
+// Both APIs share one eviction budget. A source never aliases a digest.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum Identity {
+    Content(blake3::Hash),
+    Instance(instance::ImageKey, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    Content,
+    Instance,
+}
+
 pub(crate) struct Images {
     owner: u64,
     pub count: usize,
     pub decode_cache_hits: u64,
-    pub index: crate::cache::Index<blake3::Hash, Ref>,
+    pub index: crate::cache::Index<Identity, Ref>,
     recent: [Option<EncodedImage>; 2],
 }
 impl Images {
@@ -104,19 +117,28 @@ impl Images {
         }
     }
     fn hasher(&self) -> Option<blake3::Hasher> {
-        self.index.enabled().then(blake3::Hasher::new)
+        self.content_hasher(Reuse::Content)
+    }
+    fn content_hasher(&self, reuse: Reuse) -> Option<blake3::Hasher> {
+        (reuse == Reuse::Content && self.index.enabled()).then(blake3::Hasher::new)
     }
     fn lookup(&self, key: Option<blake3::Hash>) -> Option<ImageId> {
+        self.find(&Identity::Content(key?))
+    }
+    fn find(&self, key: &Identity) -> Option<ImageId> {
         Some(ImageId {
             owner: self.owner,
-            reference: *self.index.get(&key?)?,
+            reference: *self.index.get(key)?,
         })
     }
-    fn record(&mut self, key: Option<blake3::Hash>, reference: Ref) -> ImageId {
-        if let Some(key) = key
-            && self.index.insert(key, reference)
-        {
+    fn remember(&mut self, key: Identity, reference: Ref) {
+        if self.index.insert(key, reference) {
             self.recent = [None, None];
+        }
+    }
+    fn record(&mut self, key: Option<blake3::Hash>, reference: Ref) -> ImageId {
+        if let Some(key) = key {
+            self.remember(Identity::Content(key), reference);
         }
         self.count += 1;
         ImageId {
@@ -799,7 +821,7 @@ impl<W: Write> Document<W> {
         self.images.recent = [None, None];
     }
 
-    /// Bound the number of image identities kept for deduplication.
+    /// Bound the total number of content and instance identities kept for deduplication.
     /// The default `None` shares images throughout the document. When full,
     /// the next distinct image starts a fresh batch. `Some(0)` skips content
     /// hashing and indexing. Existing handles remain usable in all modes.
@@ -943,6 +965,15 @@ impl<W: Write> Document<W> {
         planes: PixelPlanes<'_>,
         options: ImageOptions,
     ) -> Result<ImageId> {
+        self.register_planes(planes, options, Reuse::Content)
+    }
+
+    fn register_planes(
+        &mut self,
+        planes: PixelPlanes<'_>,
+        options: ImageOptions,
+        reuse: Reuse,
+    ) -> Result<ImageId> {
         let PixelPlanes {
             width,
             height,
@@ -964,7 +995,7 @@ impl<W: Write> Document<W> {
         {
             return Err(invalid("invalid separate alpha plane"));
         }
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(reuse);
         let space = self.image_space(colors, options, hash.as_mut())?;
         let key = hash.as_mut().map(|hash| {
             let layout = match (format, separate) {

@@ -2628,3 +2628,35 @@ fn instance_placement_rejects_invalid_bounds_before_writing_the_image() -> std::
     assert_eq!(doc.stats().image_index_bytes, 0);
     Ok(())
 }
+
+#[test]
+fn instance_index_uses_smaller_keys_and_one_shared_budget() -> std::io::Result<()> {
+    let mut borrowed = Document::new(std::io::sink())?;
+    let mut owned = Document::new(std::io::sink())?;
+    for n in 0u8..128 {
+        let pixel = [n, 0, 0];
+        borrowed.register_pixels(1, 1, PixelFormat::Rgb, &pixel)?;
+        let image = Image::from_pixels(1, 1, PixelFormat::Rgb, pixel.into())?;
+        owned.register_image_ref(&image, false)?;
+    }
+    assert_eq!(borrowed.stats().cached_images, 128);
+    assert_eq!(owned.stats().cached_images, 128);
+    assert!(owned.stats().image_index_bytes < borrowed.stats().image_index_bytes);
+
+    let image = Image::from_encoded(Arc::from(RGB_JPEG), Default::default())?;
+    owned.clear_image_cache();
+    owned.set_image_cache_limit(Some(2));
+    let encoded = owned.register_image(RGB_JPEG, Default::default())?;
+    let plain = owned.register_image_ref(&image, false)?;
+    assert_eq!(owned.stats().cached_images, 2);
+    assert_eq!(plain, owned.register_image_ref(&image, false)?);
+    owned.register_image_ref(&image, true)?;
+    assert_eq!(owned.stats().cached_images, 1);
+    assert_ne!(encoded, owned.register_image(RGB_JPEG, Default::default())?);
+    assert_eq!(owned.stats().image_decode_cache_hits, 0);
+    assert_eq!(owned.stats().cached_images, 2);
+    owned.set_image_cache_limit(Some(1));
+    assert_eq!(owned.stats().cached_images, 0);
+    assert_eq!(owned.stats().image_index_bytes, 0);
+    Ok(())
+}

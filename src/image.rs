@@ -91,8 +91,8 @@ struct EncodedImage {
 }
 
 // Both APIs share one eviction budget. A source never aliases a digest.
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) enum Identity {
+#[derive(Clone, Copy)]
+enum Identity {
     Content(blake3::Hash),
     Instance(instance::ImageKey, bool),
 }
@@ -137,11 +137,17 @@ impl<'a> Encoded<'a> {
     }
 }
 
+// Keep the two key sizes in separate allocations. A single enum-keyed map
+// would pad even the small instance keys to the size of a full digest.
+type ImageMap<K> = hashbrown::HashMap<K, Ref, std::hash::RandomState>;
+
 pub(crate) struct Images {
     owner: u64,
     pub count: usize,
     pub decode_cache_hits: u64,
-    pub index: crate::cache::Index<Identity, Ref>,
+    content: ImageMap<blake3::Hash>,
+    instances: ImageMap<(instance::ImageKey, bool)>,
+    limit: Option<usize>,
     recent: [Option<EncodedImage>; 2],
 }
 impl Images {
@@ -150,29 +156,55 @@ impl Images {
             owner,
             count: 0,
             decode_cache_hits: 0,
-            index: Default::default(),
+            content: Default::default(),
+            instances: Default::default(),
+            limit: None,
             recent: [None, None],
         }
+    }
+    pub fn cached(&self) -> usize {
+        self.content.len() + self.instances.len()
+    }
+    pub fn index_bytes(&self) -> usize {
+        self.content.allocation_size() + self.instances.allocation_size()
+    }
+    fn enabled(&self) -> bool {
+        self.limit != Some(0)
     }
     fn hasher(&self) -> Option<blake3::Hasher> {
         self.content_hasher(Reuse::Content)
     }
     fn content_hasher(&self, reuse: Reuse) -> Option<blake3::Hasher> {
-        (reuse == Reuse::Content && self.index.enabled()).then(blake3::Hasher::new)
+        (reuse == Reuse::Content && self.enabled()).then(blake3::Hasher::new)
     }
     fn lookup(&self, key: Option<blake3::Hash>) -> Option<ImageId> {
-        self.find(&Identity::Content(key?))
+        self.find(Identity::Content(key?))
     }
-    fn find(&self, key: &Identity) -> Option<ImageId> {
+    fn find(&self, key: Identity) -> Option<ImageId> {
+        let reference = match key {
+            Identity::Content(hash) => self.content.get(&hash),
+            Identity::Instance(id, smooth) => self.instances.get(&(id, smooth)),
+        }?;
         Some(ImageId {
             owner: self.owner,
-            reference: *self.index.get(key)?,
+            reference: *reference,
         })
     }
     fn remember(&mut self, key: Identity, reference: Ref) {
-        if self.index.insert(key, reference) {
+        if !self.enabled() {
+            return;
+        }
+        // Registration reaches this point only on a miss. Expire the entire
+        // batch together, including both validated-input shortcuts.
+        if self.limit == Some(self.cached()) {
+            self.content.clear();
+            self.instances.clear();
             self.recent = [None, None];
         }
+        match key {
+            Identity::Content(hash) => self.content.insert(hash, reference),
+            Identity::Instance(id, smooth) => self.instances.insert((id, smooth), reference),
+        };
     }
     fn record(&mut self, key: Option<blake3::Hash>, reference: Ref) -> ImageId {
         if let Some(key) = key {
@@ -855,7 +887,8 @@ impl<W: Write> Document<W> {
     /// Release the image deduplication index. Existing [ImageId]s still
     /// draw their original objects, but re-registering data creates a new one.
     pub fn clear_image_cache(&mut self) {
-        self.images.index.clear();
+        self.images.content = Default::default();
+        self.images.instances = Default::default();
         self.images.recent = [None, None];
     }
 
@@ -865,8 +898,14 @@ impl<W: Write> Document<W> {
     /// hashing and indexing. Existing handles remain usable in all modes.
     /// Lowering the limit below the current entry count releases the table.
     pub fn set_image_cache_limit(&mut self, limit: Option<usize>) {
-        if self.images.index.set_limit(limit) {
-            self.images.recent = [None, None];
+        self.images.limit = limit;
+        if let Some(n) = limit {
+            if n < self.images.cached() {
+                self.clear_image_cache();
+            } else {
+                self.images.content.shrink_to(n);
+                self.images.instances.shrink_to(n);
+            }
         }
     }
 
@@ -1539,8 +1578,8 @@ impl<W: Write> Document<W> {
             let reader = ImageReader::with_format(std::io::Cursor::new(data), source.format);
             self.decode_image(data, reader, limits.clone(), options, reuse)?
         };
-        if reuse == Reuse::Content && self.images.index.enabled() {
-            if self.images.index.len() > 1 {
+        if reuse == Reuse::Content && self.images.enabled() {
+            if self.images.cached() > 1 {
                 self.images.recent[1] = self.images.recent[0].take();
             }
             self.images.recent[0] = Some(EncodedImage {

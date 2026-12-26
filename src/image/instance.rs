@@ -10,8 +10,16 @@ use std::{
     sync::Arc,
 };
 
+// Byte alignment lets the interpolation flag sit next to the serial without
+// rounding each map entry up to a multiple of eight bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ImageKey(u64);
+pub(super) struct ImageKey([u8; 8]);
+
+impl ImageKey {
+    fn new() -> Result<Self> {
+        Ok(Self(crate::handle_serial()?.to_ne_bytes()))
+    }
+}
 
 /// An immutable image that can be drawn in multiple documents.
 ///
@@ -60,7 +68,7 @@ impl Image {
     ) -> Result<Self> {
         format.layout(width, height, Depth::Eight, data.len())?;
         Ok(Self {
-            key: ImageKey(crate::handle_serial()?),
+            key: ImageKey::new()?,
             data,
             profile: None,
             source: Source::Pixels {
@@ -81,7 +89,7 @@ impl Image {
     pub fn from_encoded(data: Arc<[u8]>, limits: ImageLimits) -> Result<Self> {
         let format = encoded_format(&data)?;
         Ok(Self {
-            key: ImageKey(crate::handle_serial()?),
+            key: ImageKey::new()?,
             data,
             profile: None,
             source: Source::Encoded { format, limits },
@@ -93,7 +101,7 @@ impl Image {
     /// the profile and its channel count when the image is first registered.
     pub fn with_profile(&self, icc: Arc<[u8]>) -> Result<Self> {
         Ok(Self {
-            key: ImageKey(crate::handle_serial()?),
+            key: ImageKey::new()?,
             profile: Some(icc),
             data: self.data.clone(),
             source: self.source.clone(),
@@ -110,7 +118,7 @@ impl<W: Write> Document<W> {
     pub fn register_image_ref(&mut self, image: &Image, interpolate: bool) -> Result<ImageId> {
         let interpolate = interpolate && !self.archival;
         let key = Identity::Instance(image.key, interpolate);
-        if let Some(id) = self.images.find(&key) {
+        if let Some(id) = self.images.find(key) {
             return Ok(id);
         }
         let expected = match image.source {

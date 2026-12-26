@@ -17,7 +17,7 @@ cargo test --all-features
 ### Fuzzing
 
 The workspace defaults to the `yuba` library. The unpublished `yuba-fuzz`
-package shares its lockfile. To check the fuzz target without running it,
+package shares its lockfile. To check the fuzz targets without running them,
 use `cargo check --locked -p yuba-fuzz`.
 
 With a C++ compiler available, run a short campaign from the repository root:
@@ -37,6 +37,28 @@ Replay a failing input with `cargo +nightly fuzz run --dev fit_media <artifact>`
 using the path printed by libFuzzer. Minimize it with
 `cargo +nightly fuzz tmin fit_media <artifact>` and add a regression test
 to `tests/fit_media.rs`.
+
+#### Text extraction
+
+Install the three regular Noto fonts listed under Multilingual text below.
+Set `YUBA_NOTO_DIR` if the files are outside `/usr/share/fonts/noto`.
+
+```sh
+cargo test --locked --test text shaped_text_round_trips_through_pdf_mappings -- --ignored
+cargo +nightly fuzz run --dev text_extraction -- -runs=500 -max_len=33
+```
+
+The first byte selects the script, compression and glyph batching. Up to
+32 more bytes select Latin, Arabic or Devanagari text fragments. The test
+reads the generated PDF with flpdf and compares the recovered text to the
+input exactly. It counts each ActualText span once and decodes other glyphs
+through ToUnicode. For a right-to-left run it reverses the sequence of
+units while preserving the characters within each unit.
+
+This check covers one horizontal run in a single direction using Yuba's
+Type 0 fonts. It does not predict how viewers infer spaces or reading order.
+Replay and minimize failures as above using `text_extraction` and the same
+font files. Add regression cases to `tests/text.rs`.
 
 ### External PDF checks
 

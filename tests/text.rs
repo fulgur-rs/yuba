@@ -557,3 +557,97 @@ fn shaped_pattern_strokes_extract_once_across_pages() -> Result<(), Box<dyn std:
     );
     Ok(())
 }
+
+#[path = "common/pdf_text.rs"]
+mod pdf_text;
+
+#[test]
+fn embedded_text_preserves_clusters() -> std::io::Result<()> {
+    use yuba::Glyph;
+    for rtl in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.compress_content(true);
+        let font = doc.register_font(latin_fixture(), 0, &[])?;
+        let mut page = doc.start_page(300., 100.)?;
+        let glyph = |id, x, text| Glyph {
+            id,
+            x,
+            y: 50.,
+            text,
+        };
+        page.draw_clustered_glyphs(
+            font,
+            20.,
+            [
+                (0, glyph(1, 10., "ffi")),
+                (1, glyph(2, 30., "مُ")),
+                (1, glyph(3, 50., "")),
+                (2, glyph(4, 70., "𐀀")),
+            ],
+        )?;
+        page.finish()?;
+        pdf_text::check(doc.finish()?, if rtl { "𐀀مُffi" } else { "ffiمُ𐀀" }, rtl);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Noto Sans, Noto Naskh Arabic and Noto Sans Devanagari"]
+fn shaped_text_round_trips_through_pdf_mappings() -> std::io::Result<()> {
+    let dir = std::env::var_os("YUBA_NOTO_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/share/fonts/noto".into());
+    for (name, rtl, inputs) in [
+        (
+            "NotoSans",
+            false,
+            &["office affluent Workflow", "e\u{301} é"][..],
+        ),
+        ("NotoNaskhArabic", true, &["محمد", "مُ", "مُحَمَّد", "لا"]),
+        ("NotoSansDevanagari", false, &["क्षि", "कि हिन्दी"]),
+    ] {
+        let data = Arc::new(std::fs::read(dir.join(format!("{name}-Regular.ttf")))?);
+        for &text in inputs {
+            let mut doc = Document::new(Vec::new())?;
+            let id = doc.register_font(data.clone(), 0, &[])?;
+            let mut page = doc.start_page(600., 100.)?;
+            page.draw_text(id, 24., [20., 50.], text)?;
+            page.finish()?;
+            pdf_text::check(doc.finish()?, text, rtl);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "missing, repeated or substituted characters")]
+fn extraction_detects_a_repeated_character() {
+    let mut doc = Document::new(Vec::new()).unwrap();
+    let id = doc.register_font(latin_fixture(), 0, &[]).unwrap();
+    let mut page = doc.start_page(100., 100.).unwrap();
+    page.draw_text(id, 12., [5., 20.], "AB").unwrap();
+    page.finish().unwrap();
+    let mut bytes = doc.finish().unwrap();
+    // Substitute A for B in the CMap without changing the glyphs or offsets.
+    let at = bytes.windows(6).position(|s| s == b"<0042>").unwrap();
+    bytes[at + 4] = b'1';
+    pdf_text::check(bytes, "AB", false);
+}
+
+#[test]
+fn actual_text_overrides_cids_once_across_streams() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(latin_fixture(), 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.stream_text();
+    let glyph = yuba::Glyph {
+        id: 1,
+        x: 10.,
+        y: 50.,
+        text: "A",
+    };
+    page.draw_glyphs_with_actual_text(id, 12., std::iter::repeat_n(glyph, 1025), "replacement")?;
+    page.finish()?;
+    pdf_text::check(doc.finish()?, "replacement", false);
+    Ok(())
+}

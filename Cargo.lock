@@ -1384,6 +1384,7 @@ dependencies = [
  "svgtypes",
  "tempfile",
  "tiny-skia-path",
+ "unicode-normalization",
  "usvg",
  "weezl 0.2.1",
  "xmp-writer",
@@ -1394,7 +1395,9 @@ dependencies = [
 name = "yuba-fuzz"
 version = "0.0.0"
 dependencies = [
+ "flpdf",
  "libfuzzer-sys",
+ "unicode-normalization",
  "yuba",
 ]
 

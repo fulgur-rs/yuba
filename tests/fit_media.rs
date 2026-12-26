@@ -120,6 +120,85 @@ fn blank_and_clipped_pages_keep_original_dimensions() -> Result<()> {
 }
 
 #[test]
+fn integer_operands_survive_pdf_whitespace() -> Result<()> {
+    const SPACE: [char; 6] = ['\0', '\t', '\n', '\x0c', '\r', ' '];
+    for first in SPACE {
+        for second in SPACE {
+            let mut doc = Document::new(Vec::new())?;
+            let mut page = doc.start_page_with(fit())?;
+            page.content()
+                .op(&format!("10{first}{second}20 30 40 re f"));
+            page.finish()?;
+            assert_eq!(media(doc.finish()?), [10., 20., 40., 60.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_moves_do_not_expand_the_page() -> Result<()> {
+    for (op, expected) in [
+        ("250 150 m S", [0., 0., 100., 100.]),
+        ("250 150 m 10 20 30 40 re f", [10., 20., 40., 60.]),
+        ("10 20 30 40 re 250 150 m S", [9.5, 19.5, 40.5, 60.5]),
+        ("250 150 m n 10 20 30 40 re f", [10., 20., 40., 60.]),
+        ("250 150 m 10 20 30 40 re 45 65 l f", [10., 20., 45., 65.]),
+        ("10 20 m 40 60 l 250 150 m h S", [9.5, 19.5, 40.5, 60.5]),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content().op(op);
+        page.finish()?;
+        assert_eq!(media(doc.finish()?), expected, "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+fn round_caps_paint_closed_single_point_subpaths() -> Result<()> {
+    for (op, expected) in [
+        ("S", [0., 0., 100., 100.]),
+        ("h S", [245., 145., 255., 155.]),
+        ("s", [245., 145., 255., 155.]),
+        ("b", [245., 145., 255., 155.]),
+        ("b*", [245., 145., 255., 155.]),
+        ("h 50 50 m h S", [45., 45., 255., 155.]),
+        ("h 50 50 10 10 re f", [50., 50., 60., 60.]),
+    ] {
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page_with(fit())?;
+        page.content().op(&format!("1 J 10 w 250 150 m {op}"));
+        page.finish()?;
+        assert_eq!(media(doc.finish()?), expected, "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_points_survive_flushes_but_not_the_end_of_a_path() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content().op("1 J 10 w 250 150 m h");
+    page.flush_content()?;
+    page.content().op("S 20 w 50 50 m h n 100 100 m h S");
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [90., 90., 255., 155.]);
+    Ok(())
+}
+
+#[test]
+fn only_the_last_move_before_a_line_survives_a_flush() -> Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page_with(fit())?;
+    page.content().move_to(250., 150.).move_to(10., 20.);
+    page.flush_content()?;
+    page.content().line_to(40., 60.).stroke();
+    page.finish()?;
+    assert_eq!(media(doc.finish()?), [9.5, 19.5, 40.5, 60.5]);
+    Ok(())
+}
+
+#[test]
 fn stroke_geometry_and_surface_origin() -> Result<()> {
     use yuba::geom::{Rect, Transform};
     let mut doc = Document::new(Vec::new())?;

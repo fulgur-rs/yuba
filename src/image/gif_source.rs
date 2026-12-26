@@ -69,6 +69,7 @@ impl<W: Write> Document<W> {
         data: &[u8],
         limits: &crate::ImageLimits,
         mut options: ImageOptions,
+        reuse: super::Reuse,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         let Some(header) = data.get(..10) else {
             return Err(invalid("truncated GIF header"));
@@ -131,7 +132,7 @@ impl<W: Write> Document<W> {
         let transparent = frame.transparent;
         let mut palette = input.decoder.palette().map_err(bad)?.to_vec();
         let colors = palette.as_chunks::<3>().0;
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(reuse);
         let mut samples = hash.as_ref().map(|_| blake3::Hasher::new());
         let mut used_key = None;
         let mut block = [0; BLOCK];

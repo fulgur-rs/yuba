@@ -177,3 +177,19 @@ fn binary_coverage_on_webp_canvas() -> Result<(), Box<dyn std::error::Error>> {
     assert!(String::from_utf8_lossy(&pdf).contains("/ImageMask true"));
     Ok(())
 }
+
+#[test]
+fn instance_encoded_animation_keeps_both_canvas_paths_separate() -> std::io::Result<()> {
+    for partial in [false, true] {
+        let bytes: std::sync::Arc<[u8]> = animation(partial, true, true).into();
+        let mut doc = Document::new(Vec::new())?;
+        let legacy = doc.register_image(&bytes, Default::default())?;
+        let image = yuba::Image::from_encoded(bytes, Default::default())?;
+        let id = doc.register_image_ref(&image, false)?;
+        assert_ne!(legacy, id);
+        assert_eq!(id, doc.register_image_ref(&image.clone(), false)?);
+        assert_eq!(doc.stats().images, 2);
+        assert_eq!(doc.stats().cached_images, 2);
+    }
+    Ok(())
+}

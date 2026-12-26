@@ -176,6 +176,7 @@ impl<W: Write> Document<W> {
         data: &[u8],
         limits: &ImageLimits,
         mut options: ImageOptions,
+        reuse: super::Reuse,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         let err = |e| io::Error::new(io::ErrorKind::InvalidData, e);
         let budget = limits.max_alloc.unwrap_or(u64::MAX);
@@ -242,7 +243,7 @@ impl<W: Write> Document<W> {
         if decoded > budget {
             return Err(invalid("PNG exceeds image allocation budget"));
         }
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(reuse);
         let mut reader = decoder.read_info().map_err(err)?;
         let info = reader.info();
         if info.animation_control.is_some() || info.frame_control.is_some() {

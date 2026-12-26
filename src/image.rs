@@ -29,15 +29,19 @@ struct PixelLayout {
 }
 
 impl PixelFormat {
-    fn layout(self, width: u32, height: u32, depth: Depth, len: usize) -> Result<PixelLayout> {
+    fn channels(self) -> (usize, bool) {
         use PixelFormat::*;
-        let (colors, alpha) = match self {
+        match self {
             Gray => (1, false),
             GrayAlpha => (1, true),
             Rgb => (3, false),
             Rgba => (3, true),
             Cmyk => (4, false),
-        };
+        }
+    }
+
+    fn layout(self, width: u32, height: u32, depth: Depth, len: usize) -> Result<PixelLayout> {
+        let (colors, alpha) = self.channels();
         let stride = (colors + usize::from(alpha)) * depth.bytes();
         if width == 0
             || height == 0
@@ -97,6 +101,40 @@ pub(crate) enum Identity {
 enum Reuse {
     Content,
     Instance,
+}
+
+fn encoded_format(data: &[u8]) -> Result<::image::ImageFormat> {
+    use ::image::{ImageFormat::*, ImageReader};
+    let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    match reader.format() {
+        Some(format @ (Jpeg | Png | Gif | WebP)) => Ok(format),
+        _ => Err(invalid("unsupported image format")),
+    }
+}
+
+// Only the content path needs a digest. Share one lazy computation between
+// the recent-input shortcut and direct JPEG registration.
+struct Encoded<'a> {
+    data: &'a [u8],
+    format: ::image::ImageFormat,
+    reuse: Reuse,
+    digest: Option<blake3::Hash>,
+}
+
+impl<'a> Encoded<'a> {
+    fn by_content(data: &'a [u8]) -> Result<Self> {
+        Ok(Self {
+            data,
+            format: encoded_format(data)?,
+            reuse: Reuse::Content,
+            digest: None,
+        })
+    }
+
+    fn digest(&mut self) -> blake3::Hash {
+        debug_assert!(self.reuse == Reuse::Content);
+        *self.digest.get_or_insert_with(|| blake3::hash(self.data))
+    }
 }
 
 pub(crate) struct Images {
@@ -1257,22 +1295,22 @@ impl<W: Write> Document<W> {
         limits: crate::ImageLimits,
         options: ImageOptions,
     ) -> Result<Option<(ImageId, u32, u32)>> {
-        self.register_encoded(data, limits, options, true)
+        self.register_encoded(Encoded::by_content(data)?, limits, options, true)
     }
 
     fn direct_jpeg(
         &mut self,
-        data: &[u8],
+        source: &mut Encoded<'_>,
         header: JpegHeader<'_>,
         delayed: Option<&DelayedHeight<'_>>,
         limits: &crate::ImageLimits,
         mut options: ImageOptions,
-        digest: &mut Option<blake3::Hash>,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         use zune_jpeg::{
             JpegDecoder,
             zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
         };
+        let data = source.data;
         let metadata = header.metadata;
         if !data.ends_with(&[0xff, 0xd9]) {
             return Err(invalid("missing JPEG end marker"));
@@ -1345,12 +1383,12 @@ impl<W: Write> Document<W> {
                 });
             }
             drop(jpeg);
-            let mut hash = self.images.hasher();
+            let mut hash = self.images.content_hasher(source.reuse);
             let space = self.image_space(channels as usize, options, hash.as_mut())?;
             let key = hash.as_mut().map(|hash| {
                 hash.update(b"JPEG")
                     .update(&[options.interpolate as u8])
-                    .update(digest.get_or_insert_with(|| blake3::hash(data)).as_bytes())
+                    .update(source.digest().as_bytes())
                     .finalize()
             });
             let image = if let Some(id) = self.images.lookup(key) {
@@ -1398,45 +1436,55 @@ impl<W: Write> Document<W> {
         limits: crate::ImageLimits,
         options: ImageOptions,
     ) -> Result<(ImageId, u32, u32)> {
-        self.register_encoded(data, limits, options, false)?
+        self.embed_encoded(Encoded::by_content(data)?, limits, options)
+    }
+
+    fn embed_encoded(
+        &mut self,
+        source: Encoded<'_>,
+        limits: crate::ImageLimits,
+        options: ImageOptions,
+    ) -> Result<(ImageId, u32, u32)> {
+        self.register_encoded(source, limits, options, false)?
             .ok_or_else(|| invalid("unsupported image format"))
     }
 
     fn register_encoded(
         &mut self,
-        data: &[u8],
+        mut source: Encoded<'_>,
         limits: crate::ImageLimits,
         mut options: ImageOptions,
         direct_only: bool,
     ) -> Result<Option<(ImageId, u32, u32)>> {
         use ::image::{ImageFormat, ImageReader};
         options.interpolate &= !self.archival;
-        let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        let jpeg = match reader.format() {
-            Some(ImageFormat::Jpeg) => true,
-            Some(ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) if !direct_only => false,
-            _ => return Err(invalid("unsupported image format")),
-        };
-        let mut digest = None;
-        for (slot, entry) in self.images.recent.iter().enumerate() {
-            let Some(last) = entry else { continue };
-            if last.len != data.len()
-                || last.limits != limits
-                || last.options != options
-                || *digest.get_or_insert_with(|| blake3::hash(data)) != last.digest
-            {
-                continue;
+        let data = source.data;
+        let reuse = source.reuse;
+        let jpeg = source.format == ImageFormat::Jpeg;
+        if direct_only && !jpeg {
+            return Err(invalid("unsupported image format"));
+        }
+        if reuse == Reuse::Content {
+            for (slot, entry) in self.images.recent.iter().enumerate() {
+                let Some(last) = entry else { continue };
+                if last.len != data.len()
+                    || last.limits != limits
+                    || last.options != options
+                    || source.digest() != last.digest
+                {
+                    continue;
+                }
+                // A decoded JPEG must still decline direct embedding.
+                if direct_only && !last.direct_jpeg {
+                    return Ok(None);
+                }
+                self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
+                let result = last.result;
+                if slot != 0 {
+                    self.images.recent.swap(0, slot);
+                }
+                return Ok(Some(result));
             }
-            // A decoded JPEG must still decline direct embedding.
-            if direct_only && !last.direct_jpeg {
-                return Ok(None);
-            }
-            self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
-            let result = last.result;
-            if slot != 0 {
-                self.images.recent.swap(0, slot);
-            }
-            return Ok(Some(result));
         }
         let mut delayed = None;
         let direct = if jpeg {
@@ -1444,14 +1492,7 @@ impl<W: Write> Document<W> {
             if header.height_offset.is_some() {
                 delayed = Some(DelayedHeight::read(data, &header)?);
             }
-            self.direct_jpeg(
-                data,
-                header,
-                delayed.as_ref(),
-                &limits,
-                options,
-                &mut digest,
-            )?
+            self.direct_jpeg(&mut source, header, delayed.as_ref(), &limits, options)?
         } else {
             None
         };
@@ -1477,24 +1518,25 @@ impl<W: Write> Document<W> {
             bytes.extend_from_slice(d.suffix);
             let reader =
                 ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), ImageFormat::Jpeg);
-            self.decode_image(&bytes, reader, budget, options)?
-        } else if reader.format() == Some(ImageFormat::Gif)
-            && let Some(image) = self.stream_gif(data, &limits, options)?
+            self.decode_image(&bytes, reader, budget, options, reuse)?
+        } else if source.format == ImageFormat::Gif
+            && let Some(image) = self.stream_gif(data, &limits, options, reuse)?
         {
             image
-        } else if reader.format() == Some(ImageFormat::Png)
-            && let Some(image) = self.direct_png(data, &limits, options)?
+        } else if source.format == ImageFormat::Png
+            && let Some(image) = self.direct_png(data, &limits, options, reuse)?
         {
             image
         } else {
-            self.decode_image(data, reader, limits.clone(), options)?
+            let reader = ImageReader::with_format(std::io::Cursor::new(data), source.format);
+            self.decode_image(data, reader, limits.clone(), options, reuse)?
         };
-        if self.images.index.enabled() {
+        if reuse == Reuse::Content && self.images.index.enabled() {
             if self.images.index.len() > 1 {
                 self.images.recent[1] = self.images.recent[0].take();
             }
             self.images.recent[0] = Some(EncodedImage {
-                digest: digest.unwrap_or_else(|| blake3::hash(data)),
+                digest: source.digest(),
                 direct_jpeg: direct.is_some(),
                 len: data.len(),
                 options,
@@ -1511,6 +1553,7 @@ impl<W: Write> Document<W> {
         mut reader: ::image::ImageReader<std::io::Cursor<&[u8]>>,
         limits: crate::ImageLimits,
         mut options: ImageOptions,
+        reuse: Reuse,
     ) -> Result<(ImageId, u32, u32)> {
         use ::image::{DynamicImage, ImageDecoder, ImageFormat};
         use std::borrow::Cow;
@@ -1564,7 +1607,7 @@ impl<W: Write> Document<W> {
             && data.get(12..16) == Some(b"VP8X")
             && data.get(20).is_some_and(|flags| flags & 2 != 0)
         {
-            return self.webp_frame(data, decoder.dimensions(), icc.as_deref(), options);
+            return self.webp_frame(data, decoder.dimensions(), icc.as_deref(), options, reuse);
         }
         // DynamicImage stores 16-bit channels in native order. Normalize
         // in the decoder's buffer so alpha and color share one allocation.
@@ -1594,7 +1637,7 @@ impl<W: Write> Document<W> {
             };
             options.profile = Some(self.register_profile(&icc, Some(channels))?);
         }
-        let id = self.register_pixel_planes(
+        let id = self.register_planes(
             PixelPlanes {
                 width: image.width(),
                 height: image.height(),
@@ -1604,6 +1647,7 @@ impl<W: Write> Document<W> {
                 alpha: None,
             },
             options,
+            reuse,
         )?;
         Ok((id, image.width(), image.height()))
     }

@@ -1,5 +1,9 @@
 //! Caller-owned images with identity independent of PDF object numbers.
-use super::{Depth, Document, Identity, ImageId, ImageOptions, PixelFormat, PixelPlanes, Reuse};
+use super::{
+    Depth, Document, Encoded, Identity, ImageId, ImageOptions, PixelFormat, PixelPlanes, Reuse,
+    encoded_format,
+};
+use crate::ImageLimits;
 use std::{
     fmt,
     io::{Result, Write},
@@ -18,18 +22,27 @@ pub struct Image {
     key: ImageKey,
     data: Arc<[u8]>,
     profile: Option<Arc<[u8]>>,
-    width: u32,
-    height: u32,
-    format: PixelFormat,
+    source: Source,
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Pixels {
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    },
+    Encoded {
+        format: ::image::ImageFormat,
+        limits: ImageLimits,
+    },
 }
 
 impl fmt::Debug for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Image")
             .field("key", &self.key)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("format", &self.format)
+            .field("source", &self.source)
             .field("bytes", &self.data.len())
             .field("profile_override", &self.profile.is_some())
             .finish()
@@ -50,9 +63,28 @@ impl Image {
             key: ImageKey(crate::handle_serial()?),
             data,
             profile: None,
-            width,
-            height,
-            format,
+            source: Source::Pixels {
+                width,
+                height,
+                format,
+            },
+        })
+    }
+
+    /// Share JPEG, PNG, GIF or WebP bytes with fixed decoder limits.
+    ///
+    /// Checks the format signature only. The document validates and embeds
+    /// the data on registration, using the same limits and direct embedding
+    /// rules as [Document::register_image_with_options]. Embedded profiles
+    /// take precedence over the document defaults unless overridden with
+    /// [Self::with_profile]. Orientation is up to the caller.
+    pub fn from_encoded(data: Arc<[u8]>, limits: ImageLimits) -> Result<Self> {
+        let format = encoded_format(&data)?;
+        Ok(Self {
+            key: ImageKey(crate::handle_serial()?),
+            data,
+            profile: None,
+            source: Source::Encoded { format, limits },
         })
     }
 
@@ -63,7 +95,8 @@ impl Image {
         Ok(Self {
             key: ImageKey(crate::handle_serial()?),
             profile: Some(icc),
-            ..self.clone()
+            data: self.data.clone(),
+            source: self.source.clone(),
         })
     }
 }
@@ -80,26 +113,45 @@ impl<W: Write> Document<W> {
         if let Some(id) = self.images.find(&key) {
             return Ok(id);
         }
+        let expected = match image.source {
+            Source::Pixels { format, .. } => Some(format.channels().0 as u8),
+            Source::Encoded { .. } => None,
+        };
         let options = ImageOptions {
             interpolate,
             profile: image
                 .profile
                 .as_deref()
-                .map(|bytes| self.register_icc_profile(bytes))
+                .map(|bytes| self.register_profile(bytes, expected))
                 .transpose()?,
         };
-        let id = self.register_planes(
-            PixelPlanes {
-                width: image.width,
-                height: image.height,
-                format: image.format,
-                depth: Depth::Eight,
-                colors: &image.data,
-                alpha: None,
-            },
-            options,
-            Reuse::Instance,
-        )?;
+        let id = match &image.source {
+            Source::Pixels {
+                width,
+                height,
+                format,
+            } => self.register_planes(
+                PixelPlanes {
+                    width: *width,
+                    height: *height,
+                    format: *format,
+                    depth: Depth::Eight,
+                    colors: &image.data,
+                    alpha: None,
+                },
+                options,
+                Reuse::Instance,
+            )?,
+            Source::Encoded { format, limits } => {
+                let source = Encoded {
+                    data: &image.data,
+                    format: *format,
+                    reuse: Reuse::Instance,
+                    digest: None,
+                };
+                self.embed_encoded(source, limits.clone(), options)?.0
+            }
+        };
         self.images.remember(key, id.reference);
         Ok(id)
     }

@@ -226,7 +226,8 @@ pub struct DocumentStats {
     pub images: usize,
     /// Image identities currently indexed by contents or by instance.
     pub cached_images: usize,
-    /// Encoded registrations that reused a validated image, including direct JPEGs.
+    /// Encoded byte registrations that reused a validated image, including direct JPEGs.
+    /// Reuses by [Image] instance bypass this shortcut and do not increment it.
     pub image_decode_cache_hits: u64,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,

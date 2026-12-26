@@ -2390,3 +2390,164 @@ fn instance_pixels_distinguish_sources_and_share_the_index_limit() -> std::io::R
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+fn instance_encoded_reuses_clones_without_populating_the_byte_shortcut()
+-> Result<(), Box<dyn std::error::Error>> {
+    use image::{DynamicImage, ImageFormat};
+    for (format, width) in [
+        (ImageFormat::Jpeg, 3),
+        (ImageFormat::Png, 3),
+        (ImageFormat::WebP, 3),
+        (ImageFormat::Gif, 3),
+        (ImageFormat::Gif, 130), // large enough for the row decoder
+    ] {
+        let mut out = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(width, width).write_to(&mut out, format)?;
+        let bytes: Arc<[u8]> = out.into_inner().into();
+        let weak = Arc::downgrade(&bytes);
+        let mut doc = Document::new(Vec::new())?;
+        let image = Image::from_encoded(bytes.clone(), Default::default())?;
+        let first = doc.register_image_ref(&image, false)?;
+        assert_eq!(first, doc.register_image_ref(&image.clone(), false)?);
+        let legacy = doc.register_image(&bytes, Default::default())?;
+        assert_ne!(first, legacy);
+        let other = Image::from_encoded(bytes.clone(), Default::default())?;
+        let second = doc.register_image_ref(&other, false)?;
+        assert_ne!(second, first);
+        assert_ne!(second, legacy);
+        assert_eq!(doc.stats().image_decode_cache_hits, 0);
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(width - 1);
+        let restricted = Image::from_encoded(bytes.clone(), limits)?;
+        assert!(doc.register_image_ref(&restricted, false).is_err());
+        assert_eq!(doc.stats().images, 3);
+        assert_eq!(doc.stats().cached_images, 3);
+        assert_eq!(legacy, doc.register_image(&bytes, Default::default())?);
+        assert_eq!(doc.stats().image_decode_cache_hits, 1);
+        drop((image, other, restricted, bytes));
+        assert!(weak.upgrade().is_none());
+        let mut page = doc.start_page(10., 10.)?;
+        page.draw_image(first, PageBox::new(0., 0., 10., 10.))?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        if format == ImageFormat::Jpeg {
+            assert_eq!(
+                String::from_utf8_lossy(&pdf).matches("/DCTDecode").count(),
+                3
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_encoded_errors_do_not_publish_a_registration() -> std::io::Result<()> {
+    assert!(Image::from_encoded(Arc::from(&b"not an image"[..]), Default::default()).is_err());
+    let truncated = Image::from_encoded(Arc::from(&b"\x89PNG\r\n\x1a\n"[..]), Default::default())?;
+    let mut doc = Document::new(Vec::new())?;
+    assert!(doc.register_image_ref(&truncated, false).is_err());
+    assert_eq!(doc.stats().images, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+
+    // A full-size JPEG comment takes the payload past the writer's batch size.
+    let mut source = RGB_JPEG.to_vec();
+    let mut comment = vec![0xff, 0xfe, 0xff, 0xff];
+    comment.resize(65537, 0);
+    source.splice(2..2, comment);
+    let image = Image::from_encoded(source.into(), Default::default())?;
+    let mut output = [0; 64];
+    let mut doc = Document::new(&mut output[..])?;
+    let err = doc.register_image_ref(&image, false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    assert_eq!(doc.stats().images, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+    Ok(())
+}
+
+#[test]
+fn instance_profile_resolves_override_embedded_and_default_in_each_document() -> std::io::Result<()>
+{
+    // Distinct creator signatures let us tell the three RGB profiles apart.
+    let mut embedded = yuba::SRGB.to_vec();
+    embedded[80..84].copy_from_slice(b"EMBD");
+    let mut default = yuba::SRGB.to_vec();
+    default[80..84].copy_from_slice(b"DFLT");
+    let source = Image::from_encoded(
+        jpeg_with_profile(RGB_JPEG, &embedded).into(),
+        Default::default(),
+    )?;
+    let assigned = source.with_profile(Arc::from(yuba::SRGB))?;
+    let bare = Image::from_encoded(Arc::from(RGB_JPEG), Default::default())?;
+    let raw = Image::from_pixels(1, 1, PixelFormat::Rgb, Arc::from([0, 1, 2]))?
+        .with_profile(Arc::from(yuba::SRGB))?;
+    let mut previous = None;
+    for extra in [false, true] {
+        let mut doc = Document::new(Vec::new())?;
+        if extra {
+            doc.register_icc_profile(yuba::SGRAY)?;
+        }
+        let fallback = doc.register_icc_profile(&default)?;
+        doc.set_default_profile(fallback)?;
+        let a = doc.register_image_ref(&source, false)?;
+        let b = doc.register_image_ref(&assigned, false)?;
+        assert_ne!(a, b);
+        assert_eq!(b, doc.register_image_ref(&assigned.clone(), false)?);
+        let c = doc.register_image_ref(&bare, false)?;
+        let d = doc.register_image_ref(&raw, false)?;
+        let count = doc.stats().objects;
+        let original = doc.register_icc_profile(&embedded)?;
+        let srgb = doc.register_icc_profile(yuba::SRGB)?;
+        assert_eq!(count, doc.stats().objects);
+        let srgb_ref = doc.icc_profile_ref(srgb)?;
+        if let Some((old, old_ref)) = previous {
+            assert_ne!(old, b);
+            assert_ne!(old_ref, srgb_ref);
+        }
+        previous = Some((b, srgb_ref));
+        let expected = [
+            doc.icc_profile_ref(original)?,
+            srgb_ref,
+            doc.icc_profile_ref(fallback)?,
+            srgb_ref,
+        ];
+        let mut page = doc.start_page(40., 10.)?;
+        for (i, id) in [a, b, c, d].into_iter().enumerate() {
+            let x = i as f32 * 10.;
+            page.draw_image(id, PageBox::new(x, 0., x + 10., 10.))?;
+        }
+        page.finish()?;
+        let pdf = doc.finish()?;
+        assert_eq!(
+            pdf.windows(yuba::SRGB.len())
+                .filter(|&w| w == yuba::SRGB)
+                .count(),
+            1
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        let mut images = text.split("/ColorSpace [/ICCBased ").skip(1);
+        for reference in expected {
+            assert!(
+                images
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{} 0 R]", reference.get()))
+            );
+        }
+        assert_eq!(images.next(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_profile_rejects_incompatible_channels() -> std::io::Result<()> {
+    let rgb = Image::from_pixels(1, 1, PixelFormat::Rgb, Arc::from([0, 1, 2]))?;
+    let wrong = rgb.with_profile(Arc::from(yuba::SGRAY))?;
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().objects;
+    assert!(doc.register_image_ref(&wrong, false).is_err());
+    assert_eq!(doc.stats().images, 0);
+    assert_eq!(doc.stats().cached_images, 0);
+    assert_eq!(doc.stats().objects, before);
+    Ok(())
+}

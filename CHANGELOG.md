@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.0...yuba-v0.1.1) - 2026-12-26
+
+### Other
+
+- Add a Cargo workspace and fuzz fitted page bounds across content streams
+- Test closed point bounds across flushes and path termination
+- Include closed single-point subpaths in fitted round strokes
+- Defer image profiles until the encoded samples pass validation
+- Ignore isolated moves and handle form feeds when fitting PDF pages
+- Keep image instance keys compact under the shared cache limit
+- Draw image instances on pages with effective interpolation
+- Reuse encoded image instances and register their profiles per document
+- Reuse raw image instances within each document
+- Add immutable image sources with stable instance identity
+- Reuse validated image registrations for alternating encoded sources
+
 ## [0.1.0](https://github.com/fulgur-rs/yuba/releases/tag/v0.1.0) - 2026-12-26
 
 ### Added

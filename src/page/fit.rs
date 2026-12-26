@@ -30,6 +30,15 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     )
 }
 
+fn mapped_point(t: Transform, x: f32, y: f32) -> Result<Point> {
+    let mut point = Point::from_xy(x, y);
+    t.map_point(&mut point);
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return Err(invalid("page bounds overflow"));
+    }
+    Ok(point)
+}
+
 fn mapped(t: Transform, r: Rect) -> Result<Rect> {
     if t.is_identity() && r.x1 <= r.x2 && r.y1 <= r.y2 && r.x2.is_finite() && r.y2.is_finite() {
         return Ok(r);
@@ -130,6 +139,8 @@ pub(crate) struct Fit {
     state: State,
     stack: Vec<State>,
     path: Option<Rect>,
+    // A move contributes only when a segment uses it, possibly after a flush.
+    pending_move: Option<Point>,
     segments: u8,
     non_rect: bool,
     rectangle_ctm: Option<Transform>,
@@ -202,6 +213,7 @@ impl Fit {
         }
     }
     fn end_path(&mut self, op: &[u8]) -> Result<()> {
+        self.pending_move = None;
         let path = self.path.take();
         if let Some(mut r) = path
             && op != b"n"
@@ -306,7 +318,7 @@ impl Fit {
                     continue;
                 }
                 _ if nesting > 0 => continue,
-                [b'%', ..] | [0 | b' ' | b'\n' | b'\r' | b'\t'] => continue,
+                [b'%', ..] | [0 | b' ' | b'\n' | b'\r' | b'\t' | b'\x0c'] => continue,
                 [b'/', key @ ..] => {
                     name = key;
                     continue;
@@ -353,27 +365,27 @@ impl Fit {
                 b"M" => self.state.miter = a,
                 b"J" => self.state.square = a == 2.,
                 b"j" => self.state.join_miter = a == 0.,
-                b"h" => self.segments = self.segments.saturating_add(1),
+                b"h" if self.pending_move.is_none() => {
+                    self.segments = self.segments.saturating_add(1)
+                }
                 b"re" => {
+                    self.pending_move = None;
                     if *self.rectangle_ctm.get_or_insert(t) != t {
                         self.non_rect = true;
                     }
                     union(&mut self.path, mapped(t, Rect::new(a, b, a + c, b + d))?);
                     self.segments = 2;
                 }
-                b"m" | b"l" | b"c" | b"v" | b"y" => {
+                b"m" => self.pending_move = Some(mapped_point(t, a, b)?),
+                b"l" | b"c" | b"v" | b"y" => {
                     self.non_rect = true;
-                    for &[x, y] in args[..n].as_chunks::<2>().0 {
-                        let mut point = Point::from_xy(x, y);
-                        t.map_point(&mut point);
-                        let Point { x, y } = point;
-                        if !x.is_finite() || !y.is_finite() {
-                            return Err(invalid("page bounds overflow"));
-                        }
+                    self.segments = self.segments.saturating_add(1);
+                    if let Some(Point { x, y }) = self.pending_move.take() {
                         union(&mut self.path, Rect::new(x, y, x, y));
                     }
-                    if op != b"m" {
-                        self.segments = self.segments.saturating_add(1);
+                    for &[x, y] in args[..n].as_chunks::<2>().0 {
+                        let Point { x, y } = mapped_point(t, x, y)?;
+                        union(&mut self.path, Rect::new(x, y, x, y));
                     }
                 }
                 b"W" | b"W*" => self.clipping = true,

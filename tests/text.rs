@@ -1,4 +1,6 @@
 #![cfg(feature = "text")]
+use read_fonts::TableProvider;
+use skrifa::MetadataProvider;
 use std::{process::Command, sync::Arc};
 use yuba::{
     Document,
@@ -436,14 +438,14 @@ fn shared_variable_font_shapes_each_registered_weight() -> std::io::Result<()> {
     let mut advances = Vec::new();
     for weight in [100., 900., 100.] {
         let font = doc.register_font(data.clone(), 0, &[(*b"wght", weight)])?;
-        let mut face = ttf_parser::Face::parse(&data, 0).unwrap();
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight)
-            .unwrap();
-        let size = f32::from(face.units_per_em());
-        let width = f32::from(
-            face.glyph_hor_advance(face.glyph_index('H').unwrap())
-                .unwrap(),
-        );
+        let face = skrifa::FontRef::from_index(&data, 0).unwrap();
+        let location = face.axes().location([("wght", weight)]);
+        let size = f32::from(face.head().unwrap().units_per_em());
+        let width = face
+            .glyph_metrics(skrifa::instance::Size::unscaled(), &location)
+            .advance_width(face.charmap().map('H').unwrap())
+            .unwrap()
+            .round();
         let options = TextOptions {
             script: Some(yuba::text::Script::LATIN),
             ..Default::default()

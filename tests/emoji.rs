@@ -1,3 +1,4 @@
+use skrifa::MetadataProvider;
 mod common;
 use std::{
     io::Write,
@@ -20,7 +21,7 @@ fn emoji() -> Arc<Vec<u8>> {
 #[ignore = "requires Noto Color Emoji, Poppler and Ghostscript"]
 fn bitmap_color() {
     let bytes = emoji();
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
     let id = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     let mut page = doc.start_page(100., 100.).unwrap();
@@ -28,7 +29,7 @@ fn bitmap_color() {
         id,
         64.,
         &[Glyph {
-            id: face.glyph_index('😀').unwrap().0,
+            id: face.charmap().map('😀').unwrap().to_u32() as u16,
             x: 10.,
             y: 30.,
             text: "😀",
@@ -50,7 +51,7 @@ fn bitmap_color() {
 #[ignore = "requires Noto Color Emoji, qpdf and Poppler"]
 fn bitmap_late_glyphs() {
     let bytes = emoji();
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
     let id = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     let mut expected = String::new();
@@ -58,8 +59,12 @@ fn bitmap_late_glyphs() {
     let mut letters: Vec<_> = (0x1f300..0x1fb00)
         .filter_map(char::from_u32)
         .filter(|c| {
-            face.glyph_index(*c)
-                .is_some_and(|g| face.glyph_raster_image(g, u16::MAX).is_some() && seen.insert(g))
+            face.charmap().map(*c).is_some_and(|g| {
+                face.bitmap_strikes()
+                    .iter()
+                    .any(|strike| strike.get(g).is_some())
+                    && seen.insert(g)
+            })
         })
         .take(256)
         .collect();
@@ -72,7 +77,7 @@ fn bitmap_late_glyphs() {
         let mut page = hidden.start_page(520., 80.).unwrap();
         for (i, &c) in line.iter().enumerate() {
             let glyph = Glyph {
-                id: face.glyph_index(c).unwrap().0,
+                id: face.charmap().map(c).unwrap().to_u32() as u16,
                 x: 10. + 30. * i as f32,
                 y: 30.,
                 text: &c.to_string(),
@@ -102,7 +107,7 @@ fn bitmap_late_glyphs() {
                     id: if matches!(c, '欠' | '別') {
                         0
                     } else {
-                        face.glyph_index(c).unwrap().0
+                        face.charmap().map(c).unwrap().to_u32() as u16
                     },
                     x: 10. + 30. * i as f32,
                     y: 30.,
@@ -148,12 +153,12 @@ fn extract(pdf: &[u8]) -> String {
 #[ignore = "requires Noto Color Emoji, Poppler and Ghostscript"]
 fn bitmap_copy_has_no_text() {
     let bytes = emoji();
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
     let id = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     let mut page = doc.start_page(200., 100.).unwrap();
     let g = Glyph {
-        id: face.glyph_index('😀').unwrap().0,
+        id: face.charmap().map('😀').unwrap().to_u32() as u16,
         x: 10.,
         y: 30.,
         text: "😀",
@@ -179,16 +184,23 @@ fn bitmap_copy_has_no_text() {
 #[ignore = "requires Noto Color Emoji"]
 fn malformed_bitmap() {
     let mut bytes = (*emoji()).clone();
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-    let gid = face.glyph_index('😀').unwrap();
-    let png = face.glyph_raster_image(gid, u16::MAX).unwrap().data;
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let gid = face.charmap().map('😀').unwrap();
+    let bitmap = face
+        .bitmap_strikes()
+        .iter()
+        .find_map(|s| s.get(gid))
+        .unwrap();
+    let skrifa::bitmap::BitmapData::Png(png) = bitmap.data else {
+        panic!("expected PNG emoji")
+    };
     let start = png.as_ptr() as usize - bytes.as_ptr() as usize;
     bytes[start + 16..start + 20].copy_from_slice(&u32::MAX.to_be_bytes());
     let mut doc = Document::new(Vec::new()).unwrap();
     let id = doc.register_font(Arc::new(bytes), 0, &[]).unwrap();
     let mut page = doc.start_page(200., 100.).unwrap();
     let g = Glyph {
-        id: gid.0,
+        id: gid.to_u32() as u16,
         x: 10.,
         y: 30.,
         text: "😀",
@@ -201,11 +213,12 @@ fn malformed_bitmap() {
 #[ignore = "requires Noto Color Emoji"]
 fn bitmap_respects_glyph_limits() {
     let bytes = emoji();
-    let gid = ttf_parser::Face::parse(&bytes, 0)
+    let gid = skrifa::FontRef::from_index(&bytes, 0)
         .unwrap()
-        .glyph_index('😀')
+        .charmap()
+        .map('😀')
         .unwrap()
-        .0;
+        .to_u32() as u16;
     let mut doc = Document::new(Vec::new()).unwrap();
     let mut limits = yuba::ImageLimits::default();
     limits.max_image_height = Some(1);
@@ -233,17 +246,17 @@ fn bitmap_respects_glyph_limits() {
 #[ignore = "requires Noto Color Emoji, Poppler and Ghostscript"]
 fn invisible_emoji_preserve_text_and_pixels() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = emoji();
-    let face = ttf_parser::Face::parse(&bytes, 0)?;
+    let face = skrifa::FontRef::from_index(&bytes, 0)?;
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(bytes.clone(), 0, &[])?;
     let glyph = Glyph {
-        id: face.glyph_index('😀').unwrap().0,
+        id: face.charmap().map('😀').unwrap().to_u32() as u16,
         x: 10.,
         y: 30.,
         text: "😀",
     };
     let other = Glyph {
-        id: face.glyph_index('😎').unwrap().0,
+        id: face.charmap().map('😎').unwrap().to_u32() as u16,
         x: 310.,
         text: "😎",
         ..glyph

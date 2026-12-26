@@ -1,3 +1,5 @@
+#[cfg(feature = "verapdf")]
+use skrifa::MetadataProvider;
 use std::io::{self, Write};
 use yuba::{Document, Metadata, validation::*};
 
@@ -1635,11 +1637,12 @@ fn external_font_checks() {
         )
         .unwrap(),
     );
-    let gid = ttf_parser::Face::parse(&data, 0)
+    let gid = skrifa::FontRef::from_index(&data, 0)
         .unwrap()
-        .glyph_index('日')
+        .charmap()
+        .map('日')
         .unwrap()
-        .0;
+        .to_u32() as u16;
     let targets = Targets {
         archive: Some(PdfA::A2u),
         ua1: true,
@@ -1847,8 +1850,8 @@ fn cluster_only_japanese_has_per_code_mappings_and_one_logical_copy() {
         )
         .unwrap(),
     );
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
-    let ids = ['本', '日'].map(|c| face.glyph_index(c).unwrap().0);
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
+    let ids = ['本', '日'].map(|c| face.charmap().map(c).unwrap().to_u32() as u16);
     let verifier =
         VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into())).unwrap();
     let (pdf, issues) = cluster_pdf(data, verifier, ids, "日本", None);
@@ -2487,11 +2490,12 @@ fn external_ua_unmarked_paint() -> io::Result<()> {
         std::env::var_os("YUBA_TEST_FONT")
             .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let gid = ttf_parser::Face::parse(&data, 0)
+    let gid = skrifa::FontRef::from_index(&data, 0)
         .unwrap()
-        .glyph_index('日')
+        .charmap()
+        .map('日')
         .unwrap()
-        .0;
+        .to_u32() as u16;
     for paint in PAINT_CASES {
         for marked in [true, false] {
             let v = VeraPdf::new(std::env::var_os("VERAPDF").unwrap_or_else(|| "verapdf".into()))?;

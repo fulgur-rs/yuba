@@ -8,7 +8,6 @@ use read_fonts::{
         eblc::Eblc,
     },
 };
-use ttf_parser::GlyphId;
 
 // CBLC and EBLC use the same size and index records.
 pub(super) fn sizes(bytes: &[u8]) -> Option<Eblc<'_>> {
@@ -20,19 +19,14 @@ pub(super) fn sizes(bytes: &[u8]) -> Option<Eblc<'_>> {
 
 // An inclusive size range may contain holes. Resolve the record for
 // this glyph, including its end offset, before choosing a resolution.
-pub(super) fn location(
-    size: &BitmapSize,
-    index: &Eblc<'_>,
-    glyph: GlyphId,
-) -> Option<BitmapLocation> {
+pub(super) fn location(size: &BitmapSize, index: &Eblc<'_>, glyph: u16) -> Option<BitmapLocation> {
     let list = size.index_subtable_list(index.offset_data()).ok()?;
     let record = list.index_subtable_records().iter().find(|record| {
-        (record.first_glyph_index().to_u16()..=record.last_glyph_index().to_u16())
-            .contains(&glyph.0)
+        (record.first_glyph_index().to_u16()..=record.last_glyph_index().to_u16()).contains(&glyph)
     })?;
     let first = record.first_glyph_index().to_u16();
     let count = u32::from(record.last_glyph_index().to_u16() - first) + 1;
-    let i = usize::from(glyph.0 - first);
+    let i = usize::from(glyph - first);
     let sub = record.index_subtable(list.offset_data()).ok()?;
     let mut loc = BitmapLocation {
         bit_depth: size.bit_depth(),
@@ -58,7 +52,7 @@ pub(super) fn location(
             }
             let (last, pairs) = table.glyph_array().split_last()?;
             let pos = pairs
-                .binary_search_by_key(&glyph.0, |p| p.glyph_id().to_u16())
+                .binary_search_by_key(&glyph, |p| p.glyph_id().to_u16())
                 .ok()?;
             (
                 u32::from(pairs[pos].sbit_offset()),
@@ -78,7 +72,7 @@ pub(super) fn location(
             loc.metrics = Some(*table.big_metrics().first()?);
             let pos = table
                 .glyph_array()
-                .binary_search_by_key(&glyph.0, |g| g.get().to_u16())
+                .binary_search_by_key(&glyph, |g| g.get().to_u16())
                 .ok()?;
             let n = table.image_size();
             let start = n.checked_mul(pos as u32)?;
@@ -110,7 +104,7 @@ mod tests {
         bytes[56..64].copy_from_slice(&[0, 1, 0, 3, 0, 0, 0, 8]);
         bytes.extend(subtable.iter().flat_map(|v| v.to_be_bytes()));
         let table = sizes(&bytes)?;
-        location(&table.bitmap_sizes()[0], &table, GlyphId(glyph))
+        location(&table.bitmap_sizes()[0], &table, glyph)
     }
 
     #[test]

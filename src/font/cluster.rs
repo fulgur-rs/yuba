@@ -1,5 +1,5 @@
 //! Recover individual ToUnicode entries under a shared ActualText span.
-use super::{BTreeMap, Face, Font, FontData, GlyphId};
+use super::{BTreeMap, Face, Font, FontData};
 use crate::validation::SourceId;
 use std::cell::OnceCell;
 
@@ -232,16 +232,25 @@ impl<'a, 'font> Cluster<'a, 'font> {
                     })
                     .as_deref()
             })?;
+            use skrifa::{MetadataProvider, charmap::MapVariant};
+            let cmap = face.font.charmap();
+            let nominal = |ch| face.nominal(&cmap, ch);
             let mut chars = source.char_indices().peekable();
             while let Some((start, ch)) = chars.next() {
                 let glyph = if let Some((_, selector)) = chars.next_if(
                     |&(_, c)| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'),
                 ) {
-                    face.glyph_variation_index(ch, selector)
+                    match cmap.map_variant(ch, selector) {
+                        Some(MapVariant::UseDefault) => nominal(ch),
+                        Some(MapVariant::Variant(id)) => Some(id),
+                        None => None,
+                    }
                 } else {
-                    face.glyph_index(ch)
+                    nominal(ch)
                 };
-                let Some(GlyphId(id)) = glyph else { continue };
+                let Some(id) = glyph.and_then(|g| u16::try_from(g.to_u32()).ok()) else {
+                    continue;
+                };
                 let end = chars.peek().map_or(source.len(), |&(at, _)| at);
                 let candidate = Some(&source[start..end]);
                 let code = self.codes.entry(id).or_insert(candidate);

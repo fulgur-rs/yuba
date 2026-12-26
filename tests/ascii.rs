@@ -1,3 +1,4 @@
+use skrifa::MetadataProvider;
 mod common;
 use std::io::{Cursor, Write};
 use yuba::{
@@ -137,7 +138,7 @@ fn ascii_japanese_font_and_metadata() -> Result<(), Box<dyn std::error::Error>> 
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
     let mut doc = Document::new_ascii(Pipe::default(), (1, 7))?;
     doc.compress_content(true);
     let font = doc.register_font(bytes.clone(), 0, &[])?;
@@ -147,7 +148,7 @@ fn ascii_japanese_font_and_metadata() -> Result<(), Box<dyn std::error::Error>> 
             font,
             14.,
             &[yuba::Glyph {
-                id: face.glyph_index(ch).unwrap().0,
+                id: face.charmap().map(ch).unwrap().to_u32() as u16,
                 x: 20.,
                 y: 80.,
                 text: &ch.to_string(),

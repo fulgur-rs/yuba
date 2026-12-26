@@ -857,13 +857,12 @@ impl ColrLimits {
         glyphs: impl IntoIterator<Item = u16>,
         foreground: [u8; 3],
     ) -> Result<bool> {
-        let raw = FontRef::from_index(data, index).map_err(bad)?;
         let face = face_instance(data, index, axes)?;
-        let mut colr = Instance::new(raw.colr().map_err(bad)?, &face)?;
+        let mut colr = Instance::new(face.font.colr().map_err(bad)?, &face)?;
         if colr.version() != 1 {
             return Err(invalid("expected COLR v1"));
         }
-        let mut palette = Palette::new(&raw, palette, foreground)?;
+        let mut palette = Palette::new(&face.font, palette, foreground)?;
         let b = face.global_bounding_box();
         let outlines = Rect::new(
             b.x_min.into(),

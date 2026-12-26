@@ -130,11 +130,10 @@ impl<W: Write> Page<'_, W> {
         };
         let overlay = table.flags().contains(HeaderFlags::DRAW_OUTLINES);
         let mut outline = outline::Outline::default();
-        let bbox = if overlay {
-            face.outline_glyph(GlyphId(gid), &mut outline)
-        } else {
-            face.glyph_bounding_box(GlyphId(gid))
-        };
+        let bbox = face.glyph_bounding_box(gid);
+        if overlay {
+            face.outline_glyph(gid, &mut outline);
+        }
         let x = bbox.map_or(0., |b| f32::from(b.x_min)) + dx;
         let y = bbox.map_or(0., |b| f32::from(b.y_min)) + dy;
         let rect = Rect::new(x, y, x + w, y + h);
@@ -147,7 +146,7 @@ impl<W: Write> Page<'_, W> {
         }
         self.begin_group(bounds)?;
         self.draw_image(id, rect)?;
-        if overlay && let Some(path) = outline.0.finish() {
+        if overlay && let Some(path) = outline.finish() {
             crate::paint::CheckedPath::new(&path)?.append(self.content());
             self.content().fill_nonzero();
         }

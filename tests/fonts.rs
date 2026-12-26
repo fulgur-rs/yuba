@@ -1,3 +1,5 @@
+use read_fonts::TableProvider;
+use skrifa::MetadataProvider;
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -25,7 +27,7 @@ fn check_japanese(release: bool) {
         )
         .unwrap(),
     );
-    let face = ttf_parser::Face::parse(&raw, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&raw, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
     let mut font = doc.register_font(raw.clone(), 0, &[]).unwrap();
     assert_eq!(doc.register_font(raw.clone(), 0, &[]).unwrap(), font);
@@ -48,7 +50,7 @@ fn check_japanese(release: bool) {
                 font,
                 18.,
                 &[Glyph {
-                    id: face.glyph_index(c).unwrap().0,
+                    id: face.charmap().map(c).unwrap().to_u32() as u16,
                     x,
                     y: 420.,
                     text: &if s == "日" {
@@ -71,11 +73,10 @@ fn check_japanese(release: bool) {
     );
     let pdf = doc.finish().unwrap();
     let postscript = face
-        .names()
-        .into_iter()
-        .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-        .find_map(|n| n.to_string())
-        .unwrap();
+        .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
+        .next()
+        .unwrap()
+        .to_string();
     let suffix = format!("+{postscript}");
     let subsets = if release { 2 } else { 1 };
     assert_eq!(
@@ -125,11 +126,12 @@ fn large_run_keeps_one_text_object_across_streams() {
         )
         .unwrap(),
     );
-    let id = ttf_parser::Face::parse(&data, 0)
+    let id = skrifa::FontRef::from_index(&data, 0)
         .unwrap()
-        .glyph_index('文')
+        .charmap()
+        .map('文')
         .unwrap()
-        .0;
+        .to_u32() as u16;
     let mut doc = Document::new(Vec::new()).unwrap();
     let font = doc.register_font(data.clone(), 0, &[]).unwrap();
     let glyph = |i: usize| Glyph {
@@ -195,9 +197,9 @@ fn logical_text_spans_streams_without_overriding_later_cids() {
         )
         .unwrap(),
     );
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let glyph = |c: char, x: f32, text: &'static str| Glyph {
-        id: face.glyph_index(c).unwrap().0,
+        id: face.charmap().map(c).unwrap().to_u32() as u16,
         x,
         y: 400.,
         text,
@@ -269,11 +271,11 @@ fn clustered_glyphs_replace_only_the_shared_slice() {
         )
         .unwrap(),
     );
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let mut doc = Document::new(Vec::new()).unwrap();
     let id = doc.register_font(data.clone(), 0, &[]).unwrap();
     let glyph = |c: char, x: f32, text: &'static str| Glyph {
-        id: face.glyph_index(c).unwrap().0,
+        id: face.charmap().map(c).unwrap().to_u32() as u16,
         x,
         y: 300.,
         text,
@@ -329,9 +331,11 @@ fn foreign_font_handle_cannot_alias_another_documents_first_font() {
     let local = doc.register_font(bytes.clone(), 0, &[]).unwrap();
     assert_ne!(foreign, local);
     assert!(doc.font_bytes(foreign).is_none());
-    let count = ttf_parser::Face::parse(&bytes, 0)
+    let count = skrifa::FontRef::from_index(&bytes, 0)
         .unwrap()
-        .number_of_glyphs();
+        .maxp()
+        .unwrap()
+        .num_glyphs();
     assert_eq!(doc.font_glyph_count(local), Some(count));
     assert_eq!(doc.font_glyph_count(foreign), None);
     assert_eq!(local, doc.register_font(bytes.clone(), 0, &[]).unwrap());
@@ -362,9 +366,9 @@ fn outline_only_page_has_ink_without_text_or_font_resources() {
         )
         .unwrap(),
     );
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let glyph = Glyph {
-        id: face.glyph_index('日').unwrap().0,
+        id: face.charmap().map('日').unwrap().to_u32() as u16,
         x: 10.,
         y: 25.,
         text: "日",
@@ -404,7 +408,7 @@ fn stroke_text_is_scoped_and_extractable_once() -> std::io::Result<()> {
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let mut doc = Document::new(Vec::new())?;
     let font = doc.register_font(data.clone(), 0, &[])?;
     let mut page = doc.start_page(240., 100.)?;
@@ -414,7 +418,7 @@ fn stroke_text_is_scoped_and_extractable_once() -> std::io::Result<()> {
         ..Default::default()
     };
     let glyph = Glyph {
-        id: face.glyph_index('日').unwrap().0,
+        id: face.charmap().map('日').unwrap().to_u32() as u16,
         x: 10.,
         y: 25.,
         text: "日",
@@ -460,7 +464,7 @@ fn patterned_glyphs_share_resources_and_keep_text() -> std::io::Result<()> {
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let mut doc = Document::new(Vec::new())?;
     let font = doc.register_font(data.clone(), 0, &[])?;
     let shading = doc.register_gradient(
@@ -475,7 +479,7 @@ fn patterned_glyphs_share_resources_and_keep_text() -> std::io::Result<()> {
     };
     let ink = GlyphStroke::Pattern(&stroke, &pattern);
     let glyph = Glyph {
-        id: face.glyph_index('日').unwrap().0,
+        id: face.charmap().map('日').unwrap().to_u32() as u16,
         x: 0.,
         y: 25.,
         text: "日",
@@ -538,12 +542,12 @@ fn expanded_glyph_stroke_keeps_only_one_text_copy() -> std::io::Result<()> {
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let mut doc = Document::new(Vec::new())?;
     let font = doc.register_font(data.clone(), 0, &[])?;
     let mut page = doc.start_page(120., 100.)?;
     let glyph = Glyph {
-        id: face.glyph_index('日').unwrap().0,
+        id: face.charmap().map('日').unwrap().to_u32() as u16,
         x: 15.,
         y: 30.,
         text: "日",
@@ -593,8 +597,8 @@ fn horizontal_runs_adjust_offsets_and_split_at_marks_and_baselines() -> std::io:
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-    let gid = face.glyph_index('日').unwrap().0;
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let gid = face.charmap().map('日').unwrap().to_u32() as u16;
     let mut doc = Document::new(Vec::new())?;
     doc.compress_content(false);
     let font = doc.register_font(bytes, 0, &[])?;
@@ -655,8 +659,8 @@ fn raw_text_spacing_can_use_per_glyph_matrices() -> std::io::Result<()> {
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-    let id = face.glyph_index('文').unwrap().0;
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let id = face.charmap().map('文').unwrap().to_u32() as u16;
     let mut doc = Document::new(Vec::new())?;
     doc.compress_content(false);
     let font = doc.register_font(bytes, 0, &[])?;
@@ -826,7 +830,7 @@ fn vertical_columns_keep_reading_order_across_paint_modes() -> std::io::Result<(
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(data.clone(), 0, &[])?;
     let mut page = doc.start_page(180., 120.)?;
@@ -847,7 +851,7 @@ fn vertical_columns_keep_reading_order_across_paint_modes() -> std::io::Result<(
                 (
                     offset,
                     Glyph {
-                        id: face.glyph_index(c).unwrap().0,
+                        id: face.charmap().map(c).unwrap().to_u32() as u16,
                         x: 140. - 40. * column as f32,
                         y: 84. - 24. * i as f32,
                         text: &text[offset..offset + c.len_utf8()],
@@ -954,7 +958,10 @@ fn compressed_font_streams_round_trip() -> Result<(), Box<dyn std::error::Error>
                 .as_integer()
             {
                 assert_eq!(n as usize, data.len());
-                ttf_parser::Face::parse(&data, 0)?;
+                let subset = skrifa::FontRef::from_index(&data, 0)?;
+                assert!(subset.maxp()?.num_glyphs() > 0);
+                assert!((16..=16384).contains(&subset.head()?.units_per_em()));
+                assert!(!subset.hmtx()?.h_metrics().is_empty());
                 programs += 1;
             }
             streams.push(data);
@@ -1060,11 +1067,11 @@ fn large_uncompressed_font_uses_bounded_writes() -> Result<(), Box<dyn std::erro
             if let Some(n) = dict.try_get_key(b"/Length1")?.as_integer() {
                 let data = obj.get_stream_data(flpdf::DecodeLevel::Generalized)?;
                 assert_eq!(n as usize, data.len());
-                let subset = ttf_parser::Face::parse(&data, 0)?;
+                let subset = skrifa::FontRef::from_index(&data, 0)?;
                 assert_eq!(
                     subset
-                        .raw_face()
-                        .table(ttf_parser::Tag::from_bytes(b"cvt ")),
+                        .table_data(skrifa::Tag::new(b"cvt "))
+                        .map(|v| v.as_bytes()),
                     Some(values.as_slice())
                 );
                 programs += 1;
@@ -1383,4 +1390,53 @@ fn descriptor_uses_same_avar2_location_as_subset() -> std::io::Result<()> {
         Some("/Ascent 900")
     );
     Ok(())
+}
+
+#[test]
+fn embedding_respects_versioned_os2_permissions() {
+    for (version, flags, allowed) in [
+        (0, 2, false),
+        (1, 0x300, true),
+        (2, 6, true),
+        (2, 0x100, false),
+        (3, 0x200, false),
+        (4, 6, false),
+        (4, 4, true),
+        (4, 8, true),
+    ] {
+        let mut table = vec![0; 96];
+        table[..2].copy_from_slice(&u16::to_be_bytes(version));
+        table[8..10].copy_from_slice(&u16::to_be_bytes(flags));
+        let mut doc = Document::new(Vec::new()).unwrap();
+        let data = test_font::fixture(vec![(b"OS/2", table)]);
+        assert_eq!(
+            doc.register_font(data, 0, &[]).is_ok(),
+            allowed,
+            "version {version}, flags {flags:#x}"
+        );
+    }
+}
+
+#[test]
+fn truncated_embedding_permissions_are_not_accepted() {
+    for (version, len) in [(1, 78), (2, 86), (5, 96), (6, 100)] {
+        let mut os2 = vec![0; len];
+        os2[..2].copy_from_slice(&u16::to_be_bytes(version));
+        let data = test_font::fixture(vec![(b"OS/2", os2)]);
+        let mut doc = Document::new(Vec::new()).unwrap();
+        assert!(doc.register_font(data, 0, &[]).is_err(), "OS/2 v{version}");
+    }
+}
+
+#[test]
+fn reject_invalid_outline_header_fields() {
+    for (tag, offset) in [(b"maxp", 0), (b"head", 50)] {
+        let mut data = test_font::fixture(vec![]);
+        let font = skrifa::FontRef::new(&data).unwrap();
+        let bytes = font.table_data(skrifa::Tag::new(tag)).unwrap().as_bytes();
+        let start = bytes.as_ptr() as usize - data.as_ptr() as usize;
+        Arc::make_mut(&mut data)[start + offset] = 0xff;
+        let mut doc = Document::new(Vec::new()).unwrap();
+        assert!(doc.register_font(data, 0, &[]).is_err(), "{tag:?}");
+    }
 }

@@ -1,3 +1,4 @@
+use skrifa::MetadataProvider;
 use std::io::{self, Write};
 use yuba::{Document, Role, Span, Tag};
 
@@ -96,9 +97,9 @@ fn outer_replacement_survives_cluster_and_stream_boundaries() -> io::Result<()> 
         std::env::var("YUBA_TEST_FONT")
             .unwrap_or_else(|_| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into()),
     )?);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let glyph = |ch: char, x: f32, text: &'static str| Glyph {
-        id: face.glyph_index(ch).unwrap().0,
+        id: face.charmap().map(ch).unwrap().to_u32() as u16,
         x,
         y: 50.,
         text,

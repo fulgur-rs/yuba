@@ -29,27 +29,29 @@ impl Glyphs {
 
     pub fn new(face: &Face<'_>, palette: u16) -> Result<Option<Box<Self>>> {
         let colr = face
-            .raw_face()
-            .table(Tag::from_bytes(b"COLR"))
+            .table(b"COLR")
             .is_some_and(|v| matches!(v, [0, 0 | 1, ..]));
-        let sbix = face.tables().sbix.is_some();
+        let sbix = face.table(b"sbix").is_some();
         let mixed = bitmap::has_outlines(face) && bitmap::has_strikes(face);
-        let svg = cfg!(feature = "svg") && face.tables().svg.is_some();
+        let svg = cfg!(feature = "svg") && face.table(b"SVG ").is_some();
         if !colr && !sbix && !mixed && !svg && palette == 0 {
             return Ok(None);
         }
-        if colr && face.color_palettes().is_none_or(|n| palette >= n.get()) {
+        if colr
+            && face
+                .font
+                .cpal()
+                .map_or(true, |t| palette >= t.num_palettes())
+        {
             return Err(invalid("unavailable COLR palette"));
         }
         if !colr && palette != 0 {
             if !svg {
                 return Err(invalid("unavailable color palette"));
             }
-            // ttf-parser exposes CPAL only through COLR. SVG fonts can
-            // supply CPAL independently.
+            // SVG fonts can supply CPAL independently of COLR.
             let bytes = face
-                .raw_face()
-                .table(Tag::from_bytes(b"CPAL"))
+                .table(b"CPAL")
                 .ok_or_else(|| invalid("missing SVG palette"))?;
             use read_fonts::FontRead;
             let table = read_fonts::tables::cpal::Cpal::read(bytes.into())
@@ -137,22 +139,22 @@ impl<W: Write> Page<'_, W> {
         let has_sbix = color.sbix.is_some();
         let data = font.data.clone();
         let bytes = data.as_ref().as_ref();
-        let raw =
-            FontRef::from_index(bytes, font.index).map_err(|_| invalid("invalid color font"))?;
         let face = face_instance(bytes, font.index, &font.axes)?;
         let art = if color.colr {
-            self.colr_glyph(id, &raw, &face, gid, palette)?
+            self.colr_glyph(id, &face.font, &face, gid, palette)?
         } else {
             None
         };
         #[cfg(feature = "svg")]
         let art = if art.is_none()
-            && let Some(svg) = face.raw_face().table(Tag::from_bytes(b"SVG "))
-            && let Some(data) = super::svg::lookup(&raw, svg, gid)?
+            && let Some(svg) = face.table(b"SVG ")
+            && let Some(data) = super::svg::lookup(&face.font, svg, gid)?
         {
-            let colors = if face.raw_face().table(Tag::from_bytes(b"CPAL")).is_some() {
+            let colors = if face.table(b"CPAL").is_some() {
                 palette_colors(
-                    raw.cpal().map_err(|_| invalid("invalid CPAL table"))?,
+                    face.font
+                        .cpal()
+                        .map_err(|_| invalid("invalid CPAL table"))?,
                     palette,
                 )?
             } else {
@@ -176,12 +178,12 @@ impl<W: Write> Page<'_, W> {
             None => None,
         };
         if group.is_none() && has_sbix {
-            group = self.sbix_glyph(id, &raw, &face, gid)?;
+            group = self.sbix_glyph(id, &face.font, &face, gid)?;
         }
         // Mixed outline fonts retain normal subset text for all glyphs.
         // Use the same image validation and metrics as bitmap-only banks.
         if group.is_none()
-            && let Some(raster) = bitmap::color_strike(&face, GlyphId(gid))
+            && let Some(raster) = bitmap::color_strike(&face, gid)
         {
             let (key, [x, y, w, h]) = self
                 .doc
@@ -328,9 +330,8 @@ impl<W: Write> Page<'_, W> {
             return Ok(cached.clone());
         }
         let mut outline = outline::Outline::default();
-        let group = if face.outline_glyph(GlyphId(gid), &mut outline).is_some() {
+        let group = if face.outline_glyph(gid, &mut outline).is_some() {
             let path = outline
-                .0
                 .finish()
                 .ok_or_else(|| invalid("invalid COLR path"))?;
             self.begin_group(bounds)?;
@@ -367,10 +368,9 @@ impl<W: Write> Page<'_, W> {
         {
             let face = face_instance(font.data.as_ref().as_ref(), font.index, &font.axes)?;
             let mut outline = outline::Outline::default();
-            face.outline_glyph(GlyphId(layer), &mut outline)
+            face.outline_glyph(layer, &mut outline)
                 .ok_or_else(|| invalid("missing COLR foreground outline"))?;
             let path = outline
-                .0
                 .finish()
                 .ok_or_else(|| invalid("invalid COLR foreground path"))?;
             let b = face.global_bounding_box();

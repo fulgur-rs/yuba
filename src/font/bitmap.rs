@@ -4,7 +4,7 @@ use super::*;
 mod index;
 use index::{location, sizes};
 use read_fonts::{
-    FontRead, FontRef, TableProvider,
+    FontRead, TableProvider,
     tables::{
         bitmap::{BitmapContent, BitmapDataFormat, BitmapMetrics},
         cbdt::Cbdt,
@@ -26,38 +26,31 @@ pub(super) struct StrikeImage<'a> {
 }
 
 fn embedded_sizes<'a>(face: &Face<'a>) -> Option<Eblc<'a>> {
-    face.tables().ebdt?;
-    sizes(face.raw_face().table(Tag::from_bytes(b"EBLC"))?)
+    face.table(b"EBDT")?;
+    sizes(face.table(b"EBLC")?)
 }
 
 pub(super) fn has_strikes(face: &Face<'_>) -> bool {
     // Keep batched text for CJK fonts with only monochrome hinting strikes.
-    face.tables().cbdt.is_some()
+    face.table(b"CBDT").is_some()
         || embedded_sizes(face)
             .is_some_and(|table| table.bitmap_sizes().iter().any(|s| s.bit_depth() == 32))
 }
 
-pub(super) fn color_strike<'a>(face: &Face<'a>, glyph: GlyphId) -> Option<StrikeImage<'a>> {
-    let raw = face.raw_face();
-    if face.tables().cbdt.is_some()
-        && let Some(index) = raw.table(Tag::from_bytes(b"CBLC")).and_then(sizes)
-        && let Some(data) = raw.table(Tag::from_bytes(b"CBDT"))
+pub(super) fn color_strike<'a>(face: &Face<'a>, glyph: u16) -> Option<StrikeImage<'a>> {
+    if let Some(data) = face.table(b"CBDT")
+        && let Some(index) = face.table(b"CBLC").and_then(sizes)
         && let Some(image) = best_strike(index, data, glyph, true)
     {
         return Some(image);
     }
-    best_strike(
-        embedded_sizes(face)?,
-        raw.table(Tag::from_bytes(b"EBDT"))?,
-        glyph,
-        false,
-    )
+    best_strike(embedded_sizes(face)?, face.table(b"EBDT")?, glyph, false)
 }
 
 fn best_strike<'a>(
     index: Eblc<'_>,
     bytes: &'a [u8],
-    glyph: GlyphId,
+    glyph: u16,
     allow_bgra: bool,
 ) -> Option<StrikeImage<'a>> {
     let data = Cbdt::read(bytes.into()).ok()?;
@@ -71,7 +64,7 @@ fn best_strike<'a>(
             || size.ppem_x() <= ppem
             || size.ppem_y() == 0
             || !(size.start_glyph_index().to_u16()..=size.end_glyph_index().to_u16())
-                .contains(&glyph.0)
+                .contains(&glyph)
         {
             continue;
         }
@@ -122,7 +115,7 @@ fn best_strike<'a>(
 }
 
 pub(super) fn has_outlines(face: &Face<'_>) -> bool {
-    face.tables().glyf.is_some() || face.tables().cff.is_some() || face.tables().cff2.is_some()
+    face.table(b"glyf").is_some() || face.table(b"CFF ").is_some() || face.table(b"CFF2").is_some()
 }
 
 pub(super) struct Bank {
@@ -264,7 +257,7 @@ impl<W: Write> Document<W> {
         let data = font.data.clone();
         let face = Face::parse(data.as_ref().as_ref(), font.index)
             .map_err(|_| invalid("invalid bitmap face"))?;
-        let glyph = GlyphId(gid);
+        let glyph = gid;
         let width = f32::from(face.glyph_hor_advance(glyph).unwrap_or_default()) * 1000.
             / f32::from(face.units_per_em());
         if invisible {
@@ -281,10 +274,11 @@ impl<W: Write> Document<W> {
         content.start_color_glyph(width);
         let mut bounds = [0.; 4];
         let mut placement = None;
-        if face.tables().sbix.is_some() {
-            let raw = FontRef::from_index(data.as_ref().as_ref(), font.index)
-                .map_err(|_| invalid("invalid bitmap face"))?;
-            let table = raw.sbix().map_err(|_| invalid("invalid sbix table"))?;
+        if face.table(b"sbix").is_some() {
+            let table = face
+                .font
+                .sbix()
+                .map_err(|_| invalid("invalid sbix table"))?;
             placement = self.sbix_image(id, &table, gid, 1000.)?;
         }
         if placement.is_none()

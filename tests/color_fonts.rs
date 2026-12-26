@@ -1,3 +1,5 @@
+use read_fonts::TableProvider;
+use skrifa::MetadataProvider;
 mod common;
 use std::{
     io::Write,
@@ -38,8 +40,14 @@ const GLYPH: Glyph = Glyph {
 #[test]
 fn color_glyph_is_shared_across_pages() -> Test {
     let data = font(u16::MAX);
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
-    assert!(face.is_color_glyph(ttf_parser::GlyphId(1)));
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
+    assert!(
+        face.colr()
+            .unwrap()
+            .v0_base_glyph(skrifa::GlyphId::new(1))
+            .unwrap()
+            .is_some()
+    );
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(data, 0, &[])?;
     for _ in 0..2 {
@@ -409,10 +417,17 @@ fn sbix_dupe_reuses_decoded_image_in_both_orders() -> Test {
 #[ignore = "requires Poppler and Ghostscript"]
 fn sbix_does_not_add_side_bearing_without_contours() -> Test {
     let bytes = sbix(1);
-    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-    let gid = ttf_parser::GlyphId(4);
-    assert_eq!(face.glyph_hor_side_bearing(gid), Some(800));
-    assert_eq!(face.glyph_bounding_box(gid), None);
+    let face = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let gid = skrifa::GlyphId::new(4);
+    assert_eq!(face.hmtx().unwrap().side_bearing(gid), Some(800));
+    assert_eq!(
+        face.loca(None)
+            .unwrap()
+            .get_glyf(gid, &face.glyf().unwrap())
+            .unwrap()
+            .map(|_| ()),
+        None
+    );
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(bytes, 0, &[])?;
     let mut page = doc.start_page(100., 100.)?;
@@ -492,11 +507,21 @@ fn bitmap_notdef_image_and_copy() -> Test {
 #[ignore = "requires Poppler and Ghostscript"]
 fn cbdt_alongside_outlines() -> Test {
     let data = cbdt_fixture(1, true)?;
-    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(&data, 0).unwrap();
     let glyph = face
-        .glyph_raster_image(ttf_parser::GlyphId(1), u16::MAX)
+        .bitmap_strikes()
+        .iter()
+        .find_map(|s| s.get(skrifa::GlyphId::new(1)))
         .unwrap();
-    assert_eq!((glyph.x, glyph.y, glyph.width, glyph.height), (2, 1, 4, 4));
+    assert_eq!(
+        (
+            glyph.inner_bearing_x,
+            glyph.inner_bearing_y - glyph.height as f32,
+            glyph.width,
+            glyph.height
+        ),
+        (2., 1., 4, 4)
+    );
     let mut doc = Document::new(Vec::new())?;
     let id = doc.register_font(data, 0, &[])?;
     let mut page = doc.start_page(200., 100.)?;
@@ -1379,15 +1404,16 @@ fn bitmap_only_sbix_origins_and_extraction() -> Test {
 }
 
 fn set_first_strike_height(data: &mut Arc<Vec<u8>>, ppem: u8) {
-    let face = ttf_parser::Face::parse(data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(data, 0).unwrap();
     let record = face
-        .raw_face()
-        .table_records
-        .into_iter()
-        .find(|r| matches!(&r.tag.to_bytes(), b"CBLC" | b"EBLC"))
+        .table_directory()
+        .table_records()
+        .iter()
+        .find(|r| matches!(&r.tag.get().to_be_bytes(), b"CBLC" | b"EBLC"))
         .unwrap();
     // First size record starts at byte 8, with ppemY at byte 45.
-    Arc::make_mut(data)[record.offset as usize + 8 + 45] = ppem;
+    let offset = record.offset.get() as usize;
+    Arc::make_mut(data)[offset + 8 + 45] = ppem;
 }
 
 #[test]
@@ -1445,5 +1471,46 @@ fn rectangular_strike_pixels_scale_each_axis_independently() -> Test {
             )?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bitmap_space_in_trimmed_unicode_cmap_needs_no_strike() -> Test {
+    // Only glyph 1 has pixels. A format 6 subtable maps U+0020 to glyph 2.
+    let bitmap = cbdt_fixture(1, false)?;
+    let source = skrifa::FontRef::new(&bitmap)?;
+    let table = |tag| {
+        source
+            .table_data(skrifa::Tag::new(tag))
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    let data = test_font::without_outlines(fixture(vec![
+        (b"CBDT", table(b"CBDT")),
+        (b"CBLC", table(b"CBLC")),
+        // The first Unicode subtable has no space. Continue past .notdef.
+        (
+            b"cmap",
+            words(&[
+                0, 2, 0, 3, 0, 20, 3, 1, 0, 32, 6, 12, 0, 32, 1, 0, 6, 12, 0, 32, 1, 2,
+            ]),
+        ),
+    ]));
+    let mut doc = Document::new(Vec::new())?;
+    let font = doc.register_font(data, 0, &[])?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_glyphs(
+        font,
+        10.,
+        &[Glyph {
+            id: 2,
+            text: " ",
+            ..GLYPH
+        }],
+    )?;
+    page.finish()?;
+    assert_eq!(doc.stats().images, 0);
+    doc.finish()?;
     Ok(())
 }

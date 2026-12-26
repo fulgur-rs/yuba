@@ -85,6 +85,7 @@ pub(crate) struct Writer<W> {
     failed: bool,
     content_hash: Option<Box<blake3::Hasher>>,
     encoder: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
+    image_encoder: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
 }
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W, version: (u8, u8), ascii_marker: bool) -> Result<Self> {
@@ -108,30 +109,46 @@ impl<W: Write> Writer<W> {
             failed: false,
             content_hash: None,
             encoder: None,
+            image_encoder: None,
         })
     }
     // Reset the dictionary for every PDF stream. Keep only the compressor
     // workspace, never a completed stream or its output allocation.
     pub(crate) fn compress_small(&mut self, input: &[u8]) -> Result<Vec<u8>> {
-        self.compress_small_with(|encoder| encoder.write_all(input))
+        Self::compress_with(
+            &mut self.encoder,
+            flate2::Compression::default(),
+            |encoder| encoder.write_all(input),
+        )
     }
 
-    pub(crate) fn compress_small_with(
+    pub(crate) fn compress_small_image_with(
         &mut self,
         write: impl FnOnce(&mut flate2::write::ZlibEncoder<Vec<u8>>) -> Result<()>,
     ) -> Result<Vec<u8>> {
+        // Pixel planes favor throughput. Keep their fast encoder lazy and
+        // separate so alternating images and text do not reallocate workspaces.
+        Self::compress_with(&mut self.image_encoder, flate2::Compression::fast(), write)
+    }
+
+    fn compress_with(
+        slot: &mut Option<flate2::write::ZlibEncoder<Vec<u8>>>,
+        level: flate2::Compression,
+        write: impl FnOnce(&mut flate2::write::ZlibEncoder<Vec<u8>>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         // Only return a clean workspace to the cache, even on a partial write.
-        let mut encoder = self.encoder.take().unwrap_or_else(|| {
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast())
-        });
+        let mut encoder = slot
+            .take()
+            .unwrap_or_else(|| flate2::write::ZlibEncoder::new(Vec::new(), level));
         write(&mut encoder)?;
         let compressed = encoder.reset(Vec::new())?;
-        self.encoder = Some(encoder);
+        *slot = Some(encoder);
         Ok(compressed)
     }
 
     pub(crate) fn release_encoder(&mut self) {
         self.encoder = None;
+        self.image_encoder = None;
     }
 
     // Inspect operators before compression discards their typed limits.
@@ -701,7 +718,7 @@ fn compression_scratch_is_lazy_and_streams_are_independent() -> Result<()> {
         b"last",
     ] {
         let compressed = w.compress_small(data)?;
-        let mut fresh = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut fresh = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         fresh.write_all(data)?;
         assert_eq!(compressed, fresh.finish()?);
         let mut decoded = Vec::new();
@@ -719,10 +736,18 @@ fn small_image_planes_leave_only_compression_workspace() -> Result<()> {
     let mut doc = crate::Document::new(Vec::new())?;
     for i in 1..4 {
         doc.register_pixels(1, 1, crate::PixelFormat::Rgba, &[i, 3, 4, 128])?;
-        assert_eq!(doc.writer.encoder.as_ref().unwrap().get_ref().capacity(), 0);
+        assert_eq!(
+            doc.writer
+                .image_encoder
+                .as_ref()
+                .unwrap()
+                .get_ref()
+                .capacity(),
+            0
+        );
     }
     doc.compress_content(false);
-    assert!(doc.writer.encoder.is_none());
+    assert!(doc.writer.image_encoder.is_none());
     Ok(())
 }
 
@@ -730,13 +755,13 @@ fn small_image_planes_leave_only_compression_workspace() -> Result<()> {
 fn failed_compression_discards_partial_data() -> Result<()> {
     let mut w = Writer::new(Vec::new(), (1, 7), false)?;
     let err = w
-        .compress_small_with(|out| {
+        .compress_small_image_with(|out| {
             out.write_all(b"partial")?;
             Err(io::ErrorKind::UnexpectedEof.into())
         })
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-    assert!(w.encoder.is_none());
+    assert!(w.image_encoder.is_none());
     Ok(())
 }
 

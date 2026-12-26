@@ -26,3 +26,10 @@ path = "fuzz_targets/text_extraction.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vertical_text_extraction"
+path = "fuzz_targets/vertical_text_extraction.rs"
+test = false
+doc = false
+bench = false

@@ -100,4 +100,6 @@ jobs:
       - name: Publish with crates.io Trusted Publishing
         env:
           GIT_TOKEN: ${{ steps.app-token.outputs.token }}
+          # release-plz 0.3.172 resolves the publish allowlist as named registries.
+          CARGO_REGISTRIES_CRATES_IO_INDEX: sparse+https://index.crates.io/
         run: release-plz release --forge github

@@ -68,8 +68,8 @@ mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientGeometry, GradientId, GradientSpread, RgbaStop};
 pub use image::{
-    AlphaStream, ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, PixelStreams,
-    SampleDepth, gif_icc_bytes, image_orientation, jpeg_metadata,
+    AlphaStream, Image, ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes,
+    PixelStreams, SampleDepth, gif_icc_bytes, image_orientation, jpeg_metadata,
 };
 mod labels;
 pub mod layout;
@@ -175,7 +175,7 @@ use std::io::{Result, Write};
 use writer::{Writer, invalid};
 
 // Copyable handles must remain unambiguous after dropping a document or
-// recycling a font slot. Allocate once per document or registered font.
+// recycling a font slot. Allocate once per document, registered font or image source.
 fn handle_serial() -> Result<u64> {
     #[cfg(target_has_atomic = "64")]
     #[allow(deprecated)] // try_update is unavailable on Rust 1.89.
@@ -224,9 +224,10 @@ pub struct DocumentStats {
     pub widgets: usize,
     /// Image objects written, including re-registrations after cache eviction but excluding masks.
     pub images: usize,
-    /// Image identities currently available for content deduplication.
+    /// Image identities currently indexed by contents or by instance.
     pub cached_images: usize,
-    /// Encoded registrations that reused a validated image, including direct JPEGs.
+    /// Encoded byte registrations that reused a validated image, including direct JPEGs.
+    /// Reuses by [Image] instance bypass this shortcut and do not increment it.
     pub image_decode_cache_hits: u64,
     /// Heap storage for the image deduplication table.
     pub image_index_bytes: usize,
@@ -500,9 +501,9 @@ impl<W: Write> Document<W> {
             form_fields: self.fields.as_deref().map_or(0, forms::Fields::len),
             widgets: self.fields.as_deref().map_or(0, forms::Fields::widgets),
             images: self.images.count,
-            cached_images: self.images.index.len(),
+            cached_images: self.images.cached(),
             image_decode_cache_hits: self.images.decode_cache_hits,
-            image_index_bytes: self.images.index.bytes(),
+            image_index_bytes: self.images.index_bytes(),
             cached_gradients: self.gradients.len(),
             cached_gradient_patterns: self.gradient_patterns.len(),
             cached_graphics_states: self.states.len(),

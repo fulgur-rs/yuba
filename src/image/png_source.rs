@@ -173,10 +173,12 @@ fn keyed_row<const N: usize, const M: usize>(
 impl<W: Write> Document<W> {
     pub(super) fn direct_png(
         &mut self,
-        data: &[u8],
+        encoded: &super::Encoded<'_>,
         limits: &ImageLimits,
         mut options: ImageOptions,
     ) -> Result<Option<(ImageId, u32, u32)>> {
+        let data = encoded.data;
+        let read_embedded = options.profile.is_none() && encoded.assigned_profile.is_none();
         let err = |e| io::Error::new(io::ErrorKind::InvalidData, e);
         let budget = limits.max_alloc.unwrap_or(u64::MAX);
         let decoder_for = |ignore_icc| {
@@ -191,7 +193,7 @@ impl<W: Write> Document<W> {
             decoder.ignore_checksums(false);
             decoder
         };
-        let mut decoder = decoder_for(options.profile.is_some());
+        let mut decoder = decoder_for(!read_embedded);
         let header = decoder.read_header_info().map_err(err)?;
         let (width, height) = header.size();
         if width > i32::MAX as u32 || height > i32::MAX as u32 {
@@ -242,7 +244,7 @@ impl<W: Write> Document<W> {
         if decoded > budget {
             return Err(invalid("PNG exceeds image allocation budget"));
         }
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(encoded.reuse);
         let mut reader = decoder.read_info().map_err(err)?;
         let info = reader.info();
         if info.animation_control.is_some() || info.frame_control.is_some() {
@@ -304,17 +306,23 @@ impl<W: Write> Document<W> {
         } else {
             None
         };
-        if options.profile.is_none() {
+        // Only content registration needs the ICC identity before hashing rows.
+        // For instances, borrow the profile from the validated decoder later.
+        let defer_embedded =
+            read_embedded && encoded.reuse == super::Reuse::Instance && info.icc_profile.is_some();
+        if read_embedded {
             if let Some(icc) = info.icc_profile.as_deref() {
                 if (has_alpha || indexed || bits < 8) && icc.len() as u64 > budget - decoded {
                     return Err(invalid("PNG ICC profile exceeds image allocation budget"));
                 }
-                options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
+                if !defer_embedded {
+                    options.profile = Some(self.register_profile(icc, Some(channels as u8))?);
+                }
             } else if declares_profile(data) {
                 return Err(invalid("invalid or oversized PNG ICC profile"));
             }
         }
-        let space = self.image_space(channels, options, hash.as_mut())?;
+        let mut space = self.image_space(channels, options, hash.as_mut())?;
         if let Some(h) = &mut hash {
             h.update(&[format as u8, options.interpolate as u8, depth as u8])
                 .update(&width.to_le_bytes())
@@ -331,8 +339,8 @@ impl<W: Write> Document<W> {
         } else {
             Some(source.checked_length(expected)?)
         };
-        let replay = || {
-            let mut decoder = decoder_for(true);
+        let replay = |ignore_icc| {
+            let mut decoder = decoder_for(ignore_icc);
             if keyed || indexed {
                 decoder.set_transformations(png::Transformations::EXPAND);
             }
@@ -340,7 +348,7 @@ impl<W: Write> Document<W> {
         };
         if keyed && !indexed && key8.is_none() {
             drop(reader);
-            reader = replay()?;
+            reader = replay(!defer_embedded)?;
         }
         // Adam7 scatters each pass across the canvas. Retain only the packed
         // indices, with zeroed row padding, and visit them in display order.
@@ -432,6 +440,21 @@ impl<W: Write> Document<W> {
             return Err(invalid("unexpected PNG row"));
         }
         reader.finish().map_err(err)?;
+        let profile = if defer_embedded {
+            Some(
+                reader
+                    .info()
+                    .icc_profile
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing PNG ICC profile"))?,
+            )
+        } else {
+            encoded.assigned_profile
+        };
+        if let Some(icc) = profile {
+            let profile = self.register_profile(icc, Some(channels as u8))?;
+            space.profile = Some(self.icc_profile_ref(profile)?);
+        }
         drop(reader);
         if let (Some(samples), Some(h)) = (samples, &mut hash) {
             h.update(samples.finalize().as_bytes());
@@ -447,7 +470,7 @@ impl<W: Write> Document<W> {
                 interpolate: options.interpolate,
             };
             use alpha::{Plane, Rows};
-            let rows = |kind| -> Result<_> { Ok(Rows::new(replay()?, format, depth, kind)) };
+            let rows = |kind| -> Result<_> { Ok(Rows::new(replay(true)?, format, depth, kind)) };
             let canvas = adam7.then_some(adam7::Canvas {
                 data: &packed,
                 width: width as usize,

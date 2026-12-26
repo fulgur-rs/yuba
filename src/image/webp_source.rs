@@ -156,6 +156,7 @@ impl<W: Write> Document<W> {
         (width, height): (u32, u32),
         icc: Option<&[u8]>,
         mut options: ImageOptions,
+        reuse: super::Reuse,
     ) -> Result<(ImageId, u32, u32)> {
         let (canvas, pixels) = first_frame(data, width, height)?;
         if let Some(profile) = icc {
@@ -168,10 +169,21 @@ impl<W: Write> Document<W> {
             PixelFormat::Rgb
         };
         if canvas.full() {
-            let id = self.register_pixels_with_options(width, height, format, &pixels, options)?;
+            let id = self.register_planes(
+                PixelPlanes {
+                    width,
+                    height,
+                    format,
+                    depth: Depth::Eight,
+                    colors: &pixels,
+                    alpha: None,
+                },
+                options,
+                reuse,
+            )?;
             return Ok((id, width, height));
         }
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(reuse);
         let space = self.image_space(3, options, hash.as_mut())?;
         let key = if let Some(mut hash) = hash {
             hash.update(&[format as u8, options.interpolate as u8, Depth::Eight as u8])

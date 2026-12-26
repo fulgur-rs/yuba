@@ -66,10 +66,12 @@ impl<'a> Indices<'a> {
 impl<W: Write> Document<W> {
     pub(super) fn stream_gif(
         &mut self,
-        data: &[u8],
+        encoded: &super::Encoded<'_>,
         limits: &crate::ImageLimits,
         mut options: ImageOptions,
     ) -> Result<Option<(ImageId, u32, u32)>> {
+        let data = encoded.data;
+        let read_embedded = options.profile.is_none() && encoded.assigned_profile.is_none();
         let Some(header) = data.get(..10) else {
             return Err(invalid("truncated GIF header"));
         };
@@ -87,7 +89,7 @@ impl<W: Write> Document<W> {
         budget
             .reserve(decoded)
             .map_err(|_| invalid("GIF exceeds image allocation budget"))?;
-        let profile_size = if options.profile.is_none() {
+        let profile_size = if read_embedded {
             gif_icc_bytes(data)?
         } else {
             0
@@ -131,7 +133,7 @@ impl<W: Write> Document<W> {
         let transparent = frame.transparent;
         let mut palette = input.decoder.palette().map_err(bad)?.to_vec();
         let colors = palette.as_chunks::<3>().0;
-        let mut hash = self.images.hasher();
+        let mut hash = self.images.content_hasher(encoded.reuse);
         let mut samples = hash.as_ref().map(|_| blake3::Hasher::new());
         let mut used_key = None;
         let mut block = [0; BLOCK];
@@ -176,7 +178,9 @@ impl<W: Write> Document<W> {
         if input.decoder.fill_buffer(&mut [0]).map_err(bad)? {
             return Err(invalid("excess GIF pixels"));
         }
-        if profile_size > 0 {
+        if let Some(icc) = encoded.assigned_profile {
+            options.profile = Some(self.register_profile(icc, Some(3))?);
+        } else if profile_size > 0 {
             let icc = input
                 .decoder
                 .icc_profile()

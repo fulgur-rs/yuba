@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0](https://github.com/fulgur-rs/yuba/compare/v0.0.0...v0.1.0) - 2026-12-26
+## [0.1.0](https://github.com/fulgur-rs/yuba/releases/tag/v0.1.0) - 2026-12-26
 
 ### Added
 
@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - support forward references, external page resources and compressed content
 - share OpenType buffers and subset positioned glyphs after the final page
 - emit PDF pages to Write with a bounded page tree and streamed xref
+
+### Changed
+
+- Use Flate level 6 for compressed page content and keep fast compression for image samples. Each document reuses one compression workspace.
 
 ### Other
 

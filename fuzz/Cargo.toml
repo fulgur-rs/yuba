@@ -9,11 +9,20 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-yuba = { path = "..", default-features = false }
+flpdf = "0.11"
+unicode-normalization = "0.1"
+yuba = { path = ".." }
 
 [[bin]]
 name = "fit_media"
 path = "fuzz_targets/fit_media.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_extraction"
+path = "fuzz_targets/text_extraction.rs"
 test = false
 doc = false
 bench = false

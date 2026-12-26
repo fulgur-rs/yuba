@@ -1,0 +1,536 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/fulgur-rs/yuba/compare/v0.0.0...v0.1.0) - 2026-12-26
+
+### Added
+
+- draw and resolve deferred page layers as form XObjects
+- support forward references, external page resources and compressed content
+- share OpenType buffers and subset positioned glyphs after the final page
+- emit PDF pages to Write with a bounded page tree and streamed xref
+
+### Other
+
+- Merge pull request #148 from fulgur-rs/refactor/font-reader
+- Document streaming output and expose optional APIs on docs.rs
+- Continue Unicode subtable lookup past missing glyphs
+- Share Unicode cmap fallback with bitmap space detection
+- Normalize default variable font instances for COLR preflight and painting
+- Verify font fixtures with Fontations and drop ttf-parser from test dependencies
+- Check versioned font table lengths and header fields before embedding
+- Read font metrics, variations, mappings and outlines with Fontations
+- Use subset variation coordinates for MVAR descriptor metrics
+- Preserve source typographic heights in subset font descriptors
+- Document batch font cache scope, retention and single-core timings
+- Reuse a bounded outline subset across opt-in batch documents
+- Explain which deferred structure allocations the parent array counter measures
+- Defer allocation of parent slots until marked content gains an owner
+- Reject invalid multiline row heights before field registration
+- Validate form text before allocating normalized multiline values
+- Support multiline text widgets with explicit breaks and visible-row subsetting
+- Merge branch 'main' into feat/svg-glyph-palettes
+- Match SVG glyph attribute selectors against authored paint values
+- Merge pull request #137 from fulgur-rs/perf/webp-first-frame
+- Merge pull request #133 from fulgur-rs/perf/adam7-indexed
+- Merge pull request #142 from fulgur-rs/fix/sweep-sector-opacity
+- Merge pull request #136 from fulgur-rs/feat/pdf-table-summary
+- Merge pull request #132 from fulgur-rs/perf/stream-gif-canvas
+- Merge pull request #118 from fulgur-rs/feat/rgba-shadings
+- Merge pull request #131 from fulgur-rs/perf/stream-gif-palette
+- Merge pull request #117 from fulgur-rs/perf/borrow-opacity-stops
+- Merge pull request #143 from fulgur-rs/fix/consistent-verapdf-results
+- Merge pull request #141 from fulgur-rs/feat/attachment-byte-budget
+- Merge pull request #140 from fulgur-rs/test/vertical-column-extraction
+- Merge pull request #121 from fulgur-rs/perf/borrow-jpeg-icc
+- Merge pull request #116 from fulgur-rs/feat/gradient-group-intervals
+- Merge pull request #139 from fulgur-rs/perf/inline-unicode-mappings
+- Merge pull request #138 from fulgur-rs/fix/archive-attachment-mime
+- Merge pull request #135 from fulgur-rs/fix/surface-scope-transform
+- Merge pull request #134 from fulgur-rs/fix/import-null-filters
+- Merge pull request #127 from fulgur-rs/feat/stream-binary-masks
+- Merge pull request #120 from fulgur-rs/fix/jpeg-delayed-height
+- Merge pull request #125 from fulgur-rs/perf/compact-note-ids
+- Merge pull request #124 from fulgur-rs/perf/mixed-tag-runs
+- Merge pull request #123 from fulgur-rs/feat/reserved-streams
+- Merge pull request #129 from fulgur-rs/fix/nested-colr-mask-bounds
+- Merge pull request #128 from fulgur-rs/perf/pipe-split-import
+- Merge pull request #126 from fulgur-rs/feat/stream-pixel-planes
+- Merge pull request #119 from fulgur-rs/perf/reuse-direct-jpeg
+- Reject inconsistent veraPDF rule counts and batch summaries before finalization
+- Parse OpenType SVG palette functions as complete CSS tokens
+- Normalize CSS paint names when resolving SVG glyph palettes
+- Preserve repeated sweep sectors and composite translucent mesh edges once
+- Allow a cumulative source byte limit for streamed and in-memory attachments
+- Check vertical Japanese reading order in both Poppler extraction modes
+- Parse CSS comments around OpenType SVG palette indices and color fallbacks
+- Record Japanese mapping allocation and page retention measurements
+- Store short Unicode mappings inline in each subset code slot
+- Disconnect compressed output before dropping a failed stream producer
+- Report missing embedded MIME types for PDF/A-3 and PDF/A-4
+- Keep WebP results alongside the other raster measurements
+- Document animated WebP memory usage and raster comparisons
+- Group encoded image sources separately from image masks
+- Decode only the first WebP frame and stream canvas padding
+- Write a summary attribute for an open tagged table
+- Include enclosing page transforms in the reported surface CTM
+- Treat null filter entries as absent when importing PDF streams
+- Record Adam7 palette memory, output size and raster comparisons
+- Keep static Adam7 palette PNGs packed while emitting PDF image planes
+- Export only PixelStreams until binary mask support lands
+- Compare downsampled rows as fixed-size pixel arrays
+- Group pixel stream exports after image submodules to keep GIF imports independent
+- Record partial GIF memory, output size and raster comparisons
+- Stream partial GIF frames with transparent black padding and bounded masks
+- Document GIF memory use and single-core rendering measurements
+- Stream full GIF frames as indexed images and validate palette references
+- Resolve transparent COLR gradients and variable opacity when bounding inside masks
+- Walk COLR transform chains without retaining per-transform state
+- Resolve finite COLR inside masks through composite, layer and glyph references
+- Record split form memory use and source stability requirements
+- Pipe large unfiltered segments through validation and form output
+- Measure streamed mask representations across odd row widths
+- Stream explicit binary image masks and standalone stencils without seeking
+- Measure streamed pixel input including source allocation
+- Stream separate color and alpha planes from non-seekable readers
+- Record note index storage and peak memory at three document scales
+- Compress ordered note references and merge deferred IDs when writing the structure tree
+- Resolve SVG palette colors in XML-decoded CSS declarations
+- Measure mixed tag storage across page and span counts
+- Compact runs of structure elements interleaved with marked content
+- Write reserved PDF streams incrementally from non-seekable readers
+- Reject undefined and page references in raw trailer Info before finalization
+- Resolve CPAL entries and fallback colors in OpenType SVG glyphs
+- Borrow JPEG ICC fragments and reuse validated profiles across images
+- Resolve JPEG DNL height before checking limits and writing PDF images
+- Reuse validated direct JPEG registrations across image APIs
+- Register compact RGBA gradient layers directly from borrowed stops
+- Borrow gradient stops for color and opacity without a full ramp copy
+- Merge branch 'main' into fix/svg-file-font-reuse
+- Share explicit gradient intervals across ICC, spot and opacity shadings
+- Map padding and reflection to explicit gradient intervals including partial sweeps
+- Allow PDF antialias requests for gradient shadings and opacity masks
+- Merge pull request #113 from fulgur-rs/perf/compress-gradient-streams
+- Merge pull request #112 from fulgur-rs/perf/stream-dense-gradients
+- Merge pull request #111 from fulgur-rs/perf/stream-periodic-gradients
+- Merge pull request #110 from fulgur-rs/perf/stream-sweep-mesh
+- Merge pull request #89 from fulgur-rs/feat/profiled-gradient-opacity
+- Merge branch 'main' into fix/svg-file-font-reuse
+- Merge pull request #109 from fulgur-rs/perf/reuse-small-image-compressor
+- Merge pull request #108 from fulgur-rs/perf/stream-large-icc-profiles
+- Merge pull request #104 from fulgur-rs/fix/import-number-bounds
+- Merge pull request #100 from fulgur-rs/fix/path-operand-range
+- Merge pull request #105 from fulgur-rs/fix/check-segment-before-reading
+- Merge pull request #103 from fulgur-rs/perf/cluster-face-reuse
+- Merge pull request #102 from fulgur-rs/perf/reuse-shaping-buffer
+- Merge pull request #107 from fulgur-rs/feat/xmp-resource-events
+- Merge pull request #93 from fulgur-rs/fix/bitmap-strike-scale
+- Merge pull request #91 from fulgur-rs/perf/compact-xref
+- Merge pull request #99 from fulgur-rs/fix/checked-geometry-operands
+- Merge pull request #96 from fulgur-rs/feat/rgb-jpeg-passthrough
+- Merge pull request #94 from fulgur-rs/feat/pattern-text-stroke
+- Merge pull request #98 from fulgur-rs/fix/text-operand-range
+- Merge pull request #88 from fulgur-rs/feat/icc-gradients
+- Keep direct shaping measurements with the other font benchmarks
+- Apply content compression to generated gradient streams in bounded writes
+- Stream dense padded gradients and preserve narrow final intervals in PDF 1.4
+- Stream periodic gradient calculators and bound the number of conditional procedures
+- Check complete fixed-size patch records in the mesh regression test
+- Emit sweep shading patches in bounded blocks with a continuous ASCII85 stream
+- Reuse the document compressor for small image and soft mask streams
+- Stream large ICC profiles directly to the output in binary and ASCII modes
+- Record caller-supplied XMP resource events with archival profile checks
+- Validate standard XMP text before writing metadata or invoking verifiers
+- Check remaining decode budget before reading unfiltered PDF segments
+- Reject unencodable resource numbers and derived matrices during PDF import
+- Reuse a lazily parsed font face across unresolved text clusters
+- Reuse an empty HarfRust buffer for direct text drawing
+- Isolate the file-backed SVG font fixture across test processes
+- Validate SVG viewports and derived transforms before PDF serialization
+- Group RGB passthrough tests and measurements with image coverage
+- Group file-backed SVG tests and measurements with font coverage
+- Check path operands before emitting clip, fill or stroke operations
+- Reject unencodable navigation, widget and layout values before binding objects
+- Check page and graphics operands before pdf-writer integer conversion
+- Keep derived glyph positioning operands within PDF numeric limits
+- Read indexed PNG opacity from packed scanlines without expanding RGB
+- Stream RGB JPEG samples directly and preserve their color interpretation
+- Share active font buffers across file-backed SVG draws
+- Stroke selectable text with tiling and shading patterns across writing modes
+- Scale bitmap glyphs and bearings by the resolution of each axis
+- Use Type 3 programs and shared strike selection for outline-free sbix fonts
+- Store object offsets as block-local deltas with a wide fallback
+- Measure retained child references across tagged paragraph workloads
+- Store evenly spaced structure children as runs until their parent closes
+- Combine per-stop opacity with ICC profiles and single-ink gradients
+- Keep gradient opacity independent of the default gray tone curve
+- Merge branch 'feat/gradient-opacity' into feat/profiled-gradient-opacity
+- Select registered ICC profiles per gradient and share numeric functions
+- Compose reusable vector gradients with per-stop opacity
+- Merge pull request #86 from fulgur-rs/feat/import-page-tree-limits
+- Merge pull request #85 from fulgur-rs/fix/form-reference-cycles
+- Merge pull request #84 from fulgur-rs/fix/ua-tagged-form-uses
+- Merge pull request #79 from fulgur-rs/fix/svg-filter-budget
+- Merge pull request #74 from fulgur-rs/feat/optional-tagging
+- Document page index limits separately from stream transfer
+- Bound PDF page indexing and visit flpdf siblings one at a time
+- Reject cyclic form references and release resolved dependency chains
+- Guard tagged groups against raw form reuse across content streams
+- Check inline MCIDs against streamed page and form parent slots
+- Distinguish MCID keys from nested properties in PDF/UA content checks
+- Compare repeated glyph and first-use workloads across three revisions
+- Reuse consecutive glyph codes while preserving per-placement Unicode
+- Record Japanese glyph timings and memory by page count and repertoire
+- Index Unicode mappings directly in lazily allocated CID blocks
+- Keep the filter regressions together to avoid overlapping SVG test additions
+- Match SVG budget errors without formatting the output PDF
+- Bound SVG filter nesting and count primitives and merge inputs per use
+- Check per-stream byte and filter budgets before importing artwork
+- Pipe large flpdf streams directly to the PDF writer
+- Reuse shaping plans for whole-run OpenType feature overrides
+- Render single-ink tint gradients as native separation shadings
+- Show how to use one Japanese rendering path with or without tags
+- Allow structural tagging to be disabled before generating pages
+- Inline short solid SVG strokes with their original form clip
+- Exercise optional PDF, SVG and validation features in pull request CI
+- Dispatch PNG prediction once per imported row and preserve state on empty input
+- Stream every intermediate page filter through bounded windows
+- Stream compressed page filters into the final decoder in bounded blocks
+- Reuse the last validated encoded image before decoding pixels
+- Inline small opaque SVG fill groups in their parent stream
+- Account for character and word spacing when fitting standard font runs
+- Shape text with HarfRust over shared font data and cached variation instances
+- Bound intermediate byte filters when importing compressed page segments
+- Resume standard Brotli page imports in bounded blocks and validate the stream end
+- Resume ASCIIHex, ASCII85 and RunLength page imports at packet boundaries
+- Decode imported Flate and LZW predictors in row-aligned blocks
+- Stream indexed PNG transparency and interpolated pixels by row
+- Stream transparent grayscale and RGB PNGs using the original color data
+- Merge pull request #58 from fulgur-rs/feat/document-modified
+- Merge pull request #50 from fulgur-rs/feat/xref-stream
+- Merge pull request #57 from fulgur-rs/perf/stream-choice-options
+- Merge pull request #56 from fulgur-rs/perf/stream-reference-arrays
+- Merge pull request #55 from fulgur-rs/feat/checkbox-options
+- Merge pull request #54 from fulgur-rs/feat/text-field-options
+- Merge pull request #53 from fulgur-rs/feat/symbol-text
+- Support an independent document modification timestamp in Info and XMP
+- Merge pull request #52 from fulgur-rs/perf/vertical-relative-position
+- Merge pull request #51 from fulgur-rs/perf/reuse-shape-plan
+- Merge remote-tracking branch 'origin/main' into HEAD
+- Merge pull request #49 from fulgur-rs/deps/flpdf-011
+- Merge pull request #46 from fulgur-rs/perf/stream-xmp
+- Stream large choice arrays and borrow sorted list selections
+- Stream long structure child arrays without expanding MCID runs in memory
+- Write long parent and widget reference arrays in bounded blocks
+- Configure checkbox export names, reset states and submission flags
+- Configure single-line form resets, length limits and field flags
+- Encode Unicode runs for Symbol and ZapfDingbats in bounded blocks
+- Integrate bounded XMP writes with classic and streaming indexes
+- Use relative line moves for mixed-width vertical text when coordinates are exact
+- Reuse the last two OpenType plans without retaining text or glyphs
+- Parse each shared shaping face lazily once per font registration
+- Stream compact PDF cross-references and handle offsets above ten digits
+- Update flpdf to 0.11 and inspect pages through public object handles
+- Resolve sparse and empty bitmap slots before selecting each color glyph strike
+- Reuse empty TJ adjustment storage across text runs and release it with fonts
+- Write large checked XMP packets without copying their bodies into chunks
+- Release the XMP ID seed before building the final packet and stream large payloads
+- Merge pull request #45 from fulgur-rs/feat/import-page-settings
+- Merge pull request #44 from fulgur-rs/feat/pdf2-roles
+- Merge pull request #43 from fulgur-rs/perf/mixed-glyph-batches
+- Inspect source page settings without loading PDF artwork
+- Expose page boxes and physical dimensions with version-checked UserUnit
+- Support PDF 2.0 structure roles and PDF 1.x fallback mappings
+- Choose the largest available PNG per EBDT glyph before rendering
+- Batch horizontal and vertical outlines around color glyphs
+- Render PNG glyphs in 32-bit EBDT strikes and preserve monochrome text batching
+- Store consecutive page MCIDs as inline ranges in open tags
+- Merge pull request #38 from fulgur-rs/fix/import-indirect-resource-type
+- Merge pull request #37 from fulgur-rs/perf/shared-import-dictionaries
+- Merge pull request #36 from fulgur-rs/feat/page-graphics-scopes
+- Merge pull request #35 from fulgur-rs/feat/inline-compressed
+- Merge pull request #34 from fulgur-rs/perf/variable-font-runs
+- Merge pull request #32 from fulgur-rs/perf/import-decode-buffers
+- Merge pull request #30 from fulgur-rs/perf/import-brotli
+- Merge pull request #29 from fulgur-rs/feat/document-properties
+- Document compressed PNG support and indexed pixel budgets in the Rust API
+- Embed opaque palette PNGs as indexed images with bounded row processing
+- Stream packed grayscale PNGs without expanding the full image
+- Resolve indirect resource type names before checking imported artwork
+- Reuse indirect flpdf resource dictionaries across imported pages
+- Scope page transforms and clips across streamed drawing and transparency
+- Keep variable width coverage alongside the other glyph batching tests
+- Track Flate and RunLength inline images through page fitting and tag checks
+- Batch variable outline glyphs using the advances of the selected instance
+- Set validation fixture metadata after configuring the output intent
+- Render premultiplied CBDT glyphs and prefer color over monochrome strikes
+- Bound scratch space for large Flate and LZW page segments
+- Stream large uncompressed font programs and Unicode maps
+- Decode Brotli page segments into the reusable import buffer
+- Preserve revision IDs, print trapping status and private document fields
+- Share a page reference across MCIDs in single-page structure elements
+- Document link color support by PDF version
+- Merge remote-tracking branch 'origin/feat/link-borders' into review-local
+- Require DeviceRGB for link colors through PDF 1.6
+- Reconcile the seven guides with integrated PDF features and font checks
+- Merge remote-tracking branch 'origin/feat/fit-media' into review-local
+- Merge remote-tracking branch 'origin/feat/link-borders' into review-local
+- Merge remote-tracking branch 'origin/feat/artifact-properties' into review-local
+- Bound fitted strokes across transforms and closures and account for inherited text state
+- Encode PDF 1.4 annotation colors as RGB
+- Check PDF 1.7 background attachment coverage
+- Reset the small-stream compressor without retaining its output
+- Stream reusable packed one-bit stencils in the current fill color
+- Fit the page to transformed inline images and following graphics
+- Track PDF/UA coverage across bounded inline image data
+- Check deferred figure tags after fitted pages stream Japanese text
+- Share alpha images across packed samples, separate planes and PNGs
+- Combine compact tagged page storage with streamed images and fitted media
+- Fit page media boxes to drawing bounds across content flushes
+- Accept borrowed color and alpha planes including CMYK with transparency
+- Stream large PNG color and alpha planes from borrowed rows
+- Preserve 16-bit PNG and raw image samples in PDF 1.5 and later
+- Keep contiguous MCID parent assignments inline until a second range is needed
+- Exercise alternating hidden and painted Type 3 aliases in PDF 1.4
+- Integrate Index persistent structure identifiers and serialize abbreviation expansions
+- Integrate Share explicit forward destinations across links and bookmarks
+- Integrate Compact structure child lists and report retained heap capacity
+- Integrate Emit shared width-only glyph programs on first use
+- Integrate Reuse shaped text across pages and outline passes without retaining font data
+- Integrate Support colored link borders and check the final PDF/A-1 output intent
+- Integrate Separate visible and width-only Type 3 aliases in PDF 1.4
+- Integrate Stream span properties with immediate or deferred structure parents
+- Integrate Describe artifact bounds, page edges and inline subtypes in marked content
+- Integrate Emit reusable layout attributes on open structure elements
+- Integrate Preserve signed UTC offsets in PDF dates, XMP and attachments
+- Index persistent structure identifiers and serialize abbreviation expansions
+- Share explicit forward destinations across links and bookmarks
+- Compact structure child lists and report retained heap capacity
+- Emit shared width-only glyph programs on first use
+- Separate visible and width-only Type 3 aliases in PDF 1.4
+- Preserve selectable bitmap emoji with width-only Type 3 glyphs
+- Load split form payloads on demand and check file replay for changes
+- Reuse shaped text across pages and outline passes without retaining font data
+- Support colored link borders and check the final PDF/A-1 output intent
+- Preserve alternate text in PDF 1.4 through shared font programs
+- Stream split PDF page contents after bounded segment validation
+- Stream span properties with immediate or deferred structure parents
+- Describe artifact bounds, page edges and inline subtypes in marked content
+- Emit reusable layout attributes on open structure elements
+- Preserve signed UTC offsets in PDF dates, XMP and attachments
+- Apply streaming filters to large page, group and tile payloads
+- Stream large imported resources and form payloads directly to Write
+- Cull filled glyph outlines outside supplied clip bounds
+- Stream optional Flate compression for font subsets and Unicode maps
+- Preserve vertical column order in PDFium without per-glyph text matrices
+- Document vertical painting and positioned glyph batching
+- Locate mixed-writing font diagnostics on the originating Type 0 resource
+- Reuse the vertical font resource name across runs and pages
+- Separate writing mode from clustered glyph paint for vertical strokes and invisible text
+- Batch vertical text with Identity-V and share subsets across writing modes
+- Document external tools, profiles and fonts required by ignored tests
+- Show how Yuba handles long reports, forward links and accessible text
+- Shorten the README and organize the PDF reference into seven guides
+- Run default-feature Cargo tests on pull requests and main
+- Bound paint resource indexes and keep gradient handles usable after eviction
+- Reuse gradient functions across changing geometry and interleaved opacity ramps
+- Bound or release the image deduplication index without invalidating placements
+- Allow completed font subsets to be embedded and released between pages
+- Decode ASCII and RunLength segments directly and reject incomplete streams
+- Restore packed and 16-bit TIFF and PNG predictors in segmented PDF artwork
+- Decode indirect PDF content filters and predictors with strict Flate and LZW termination
+- Expose source and PDF locations for opt-in conformance diagnostics
+- Keep positioned text selectable in rasterized SVG filter groups
+- Use release GitHub App tokens so release PR checks run automatically
+- Allow release-plz to prepare PRs before the repository goes public
+- Set up release-plz with crates.io Trusted Publishing and lock GitHub Actions
+- Add MIT and Apache-2.0 licenses, package metadata and English documentation
+- Read selected PDF streams on demand with optional flpdf input
+- Preserve GIF ICC profiles across palette expansion and verify source and output streams separately
+- Scan hex strings in bulk when inspecting PDF/UA page content
+- Validate PDF/UA paint coverage per placement of nested and deferred forms
+- Detect unmarked page painting across split PDF/UA content streams
+- Verify embedded ICC bytes, channel counts and output intent references without repair
+- Describe printed form controls with version-aware PrintField attributes
+- Validate visible widget parents and Form children before declaring PDF/UA-1
+- Check document and structure language syntax before declaring PDF/UA-1
+- Assign unique IDs to Note elements and index them alongside table headers
+- Reject duplicate ICC tag signatures and partially overlapping data before embedding
+- Check PDF/UA table header associations against scope and explicit references
+- Merge contiguous occupied columns to avoid rescanning long row spans
+- Validate PDF/UA cell spans in logical order using sparse table intervals
+- Validate PDF/UA captions and table sections in logical sibling order
+- Register reusable SVG forms and reuse XObject bindings across placements
+- Read PNG and WebP Exif orientation without decoding pixels
+- Document image profile precedence and stream oriented JPEGs to stdout
+- Apply Exif rotations and reflections at image placement without changing samples
+- Honor embedded PNG and WebP profiles on direct and decoded image paths
+- Preserve embedded ICC profiles on direct JPEG images including split CMYK segments
+- Distinguish four rendering intents with CMYK image and vector pixel checks
+- Expose page rendering intents independently of document output conditions
+- Verify RGB and gray ICC transforms across images, fills and strokes
+- Allow bookmarks and low-level references to share forward named destinations
+- Select ICC profiles independently for fills and strokes and verify mixed inks
+- Parse canonical PDF/A and PDF/UA profile names for validation
+- Resolve per-glyph ToUnicode mappings from cluster text and the shared font cmap
+- Check shown glyphs and final Unicode mappings by PDF/A and PDF/UA profile
+- Check CMYK profile selection across 625 ink combinations in two renderers
+- Validate visible PDF/UA links across page and structure deferral
+- Validate PDF/UA heading sequences in logical order as tags close
+- Allow callers with decoded pixels to try JPEG passthrough without decoding again
+- Preserve Adobe CMYK and YCCK JPEGs and verify mixed inks under two ICC profiles
+- Associate page links with reserved structure elements before reading order is known
+- Batch fractional advances, kerned text and vertical glyph columns
+- Pack glyphs at natural horizontal advances into bounded PDF strings
+- Support multiline and rotated link regions from PDF 1.6
+- Expose registered face glyph counts and scoped glyph foreground state
+- Parse and display canonical PDF header versions
+- Expose transparency support for profile-aware document and page drawing
+- Verify every reverse annotation reference across ParentTree leaves
+- Stream tagged annotations before their structure elements enter reading order
+- Reserve optional annotation positions independently of object emission order
+- Report PDF/A-1 transparency violations once per graphics rule
+- Stream binary image masks for PDF/A-1 and diagnose partial coverage
+- Disable image interpolation before deduplication in PDF/A documents
+- Close nested drawings directly as reusable tiling patterns
+- Combine opaque SVG fill and stroke while preserving translucent overlaps
+- Fill and stroke a path with one scoped PDF operator
+- Return encoded image dimensions during document and page registration
+- Register gradients and raw pixels on demand while streaming a page
+- Register fonts and CPAL palettes while drawing a page
+- Expose retained table header keys and pending references in document stats
+- Resolve explicit table header references across streamed pages
+- Validate logical parent roles for UA lists, tables and contents during tagging
+- Check UA figure and formula alternatives before releasing structure elements
+- Check PDF/A embedded file presence and associations from the document index
+- Check document structure and UA title settings before releasing claims
+- Bound veraPDF candidate and report bytes with optional caller limits
+- Prevent implicit xref retries after a partial write failure
+- Fill rectangular pattern areas without a path buffer
+- Expand positioned glyph strokes with the current fill paint
+- Draw compound rectangles without allocating path buffers
+- Expose tagging requirements for combined validation profiles
+- Append encoded PDF pages with deferred backgrounds and annotations
+- Bind deferred form reservations to their output document
+- Share local stroke outline expansion between vector renderers
+- Check degenerate color lines and prioritize invalid COLR siblings over unsupported paints
+- Preserve mixed COLR Atop colors and isolate nested soft masks
+- Compose COLR Xor and Plus with bounded vector transparency groups
+- Validate discarded COLR Xor and Plus operands without requiring a renderer
+- Measure direct and deferred tagging through ten thousand pages
+- Allocate MCID parent arrays only when the first owner is known
+- Share typed PDF versions between streaming documents and validation targets
+- Render SVG miter-clip joins as vector outlines with stroke paint and dash spacing
+- Preserve gradient color and coverage in COLR SrcAtop and DestAtop
+- Parse PDF/A profile identifiers and share diagnostic labels with veraPDF
+- Preserve fractional base alpha in solid COLR Atop and recognize transformed mask brushes
+- Bound COLR mask operands with transformed sibling geometry during traversal
+- Allow custom vector rendering of OpenType SVG glyphs with per-glyph fallback
+- Set a page blending color space for checked PDF/A-2 and later output
+- Assign bitmap glyph codes independently of outline subset IDs
+- Preserve color glyph artwork in stroked text and align single foreground patterns
+- Clip nested COLR paint graphs with transformed glyph masks and bounded fills
+- Sample padded COLR sweeps over the visible turn and preserve hard color edges
+- Resolve COLR paints and clips at the outline variation coordinates
+- Render isolated COLR composites with bounded nesting and flattened over operations
+- Stream choice fields and share clipped list and combo appearances
+- Stream radio widgets with shared appearances and validate selection targets
+- Expose validated image sizes and normalized scalars alongside geometry
+- Index large font registries by shared source, axes and palette
+- Preserve SVG variable font instances, optical sizing and independent decorations
+- Honor SVG radial focal radii and skip coincident paint passes
+- Preserve root order and direction for shrinking radial gradient spreads
+- Measure first page text and retained memory for variable form values
+- Bound custom XMP expansion before serialization and validate namespace URIs
+- Emit form dictionaries up front and shape embedded text fields before registration
+- Stream PDF 1.x standard font runs and share faces across pages
+- Extend repeating equal-radius gradients along the projected axis
+- Stream tagged checkbox widgets with a shared field hierarchy and appearances
+- Validate private XMP text schemas and describe their PDF/A extensions
+- Derive report file IDs from delivered metadata and defer fallback XMP
+- Record PNG registration cost and row-wise memory measurements
+- Validate and reuse opaque PNG payloads without a full raster
+- Measure single-core image encoding and peak resident memory
+- Stream large raster planes and JPEG data in bounded writes
+- Share incremental stream filters and the object batching threshold
+- Keep public performance notes focused on standalone PDF generation
+- Measure compressed and raw reader attachments on one core
+- Embed reader attachments in bounded memory with deferred stream lengths
+- Validate display rotation in page settings and imported pages
+- Render tangent radial repeats over the swept half-plane
+- Derive reproducible XMP identifiers while writing PDF objects
+- Preserve standard pagination artifact subtypes by PDF version
+- Resolve foreground gradient stops and share color-independent glyphs
+- Interpolate premultiplied COLR gradients and share opacity masks
+- Record one-core delivery and memory for repeated COLR v1 gradients
+- Preflight requested COLR v1 glyphs before committing a page
+- Shade COLR v1 outlines with linear-light palette gradients
+- Paint static COLR v1 layers with bounded traversal and transformed clips
+- Render bounded OpenType SVG glyphs with reusable foreground-aware forms
+- Record single-core streaming measurements for reused color glyphs
+- Select CBDT images per glyph in fonts with scalable outlines
+- Reuse COLR layer outlines and resolve sbix aliases once per strike
+- Render sbix PNG and JPEG strikes with glyph image budgets
+- Paint COLR v0 glyphs with shared outlines, selectable palettes and extractable text
+- Bound repeating radial shadings with an exterior focus
+- Import trusted PDF page artwork as streamed pages or reusable forms
+- Intersect SVG mask chains and rasterize only opted-in filter layers
+- Embed selectable SVG text with shared font buffers and batched positioned glyphs
+- Render resolved SVG trees as vector groups with native paths, gradients, tiles and masks
+- Emit hierarchical bookmarks as branches close and validate destination page references
+- Resolve named forward links and share the catalog name tree with attachments
+- Embed borrowed attachments and index associated files with a bounded name tree
+- Provide optional veraPDF verification with a disk-backed candidate and structured diagnostics
+- Gate PDF/A and PDF/UA declarations on verification of the streamed candidate
+- Support reusable spot inks with ICC alternate colors and separated plate tests
+- Allow per-image ICC overrides without decoding supported JPEGs
+- Register shared ICC profiles, default color spaces and output intents
+- Support non-seekable seven-bit PDF output with per-stream ASCII85 encoding
+- Check the finished sweep PDF size including buffered objects and xref
+- Repeat a gradient interval with a bounded PDF calculator function
+- Preserve valid PostScript names on embedded font subsets
+- Share pending form ownership across marked content handles
+- Track marked content inside nested transparency forms and enforce single placement
+- Resolve annotation arrays and optional structural parents after page delivery
+- Resolve logical reading order after delivering marked page content
+- Add list and table semantics and verify streamed Japanese reading order
+- Stream logical structure, page marks and annotation references through a shared number tree
+- Stream page label ranges through a bounded number tree
+- Validate page layout and viewer preferences against the PDF version
+- Stream CBDT color glyphs as reusable Type 3 images with Unicode mappings
+- Paint glyphs with shared patterns and retain extraction for outline text
+- Stroke selectable glyph clusters and outline-only copies
+- Repeat and reflect axial and radial shading without expanding periods
+- Stroke paths with reusable tiling and shading patterns
+- Represent sharp gradient transitions with adjacent positive-width functions
+- Fill positioned glyph outlines without embedding duplicate text
+- Reject stale and foreign font handles before looking up a local face
+- Shape single-script text runs with optional Rustybuzz and map shared glyph clusters once
+- Preserve logical text for positioned glyph clusters across content streams
+- Stroke validated paths in the active PDF coordinate system
+- Allow tiles to be defined inside open pages and transparency groups
+- Support nested transparency groups within streamed pages
+- Expose clipping in the current PDF coordinate system
+- Support interpolated raster images and masks with image 0.25.6 compatibility
+- Share colored tiling patterns and their resources across streamed pages
+- Render sweep gradients with reusable Coons patch meshes
+- Paint reusable axial and radial shadings with stitched color stops
+- Composite reusable transparency groups with scoped opacity, blend modes and soft masks
+- Accept PNG, GIF, WebP and JPEG with configurable decoder limits and JPEG passthrough
+- Embed borrowed pixel buffers once per document and paint soft-masked images
+- Document page coordinates, vector painting and PDF 1.4 limits
+- Enforce PDF 1.4 numeric and container limits before streaming
+- Add scoped vector painting, path clips and print page boxes
+- Stream positioned glyph iterators without breaking text objects at segment boundaries
+- Write document info and XMP directly from borrowed metadata at finalization
+- Stream page content in segments and expose document resource statistics
+- Document forward-only rendering, regression coverage and measured memory limits
+- Preserve alternate Unicode sequences for reused glyphs
+- Measure page delivery and retained bytes, and verify files without PDF repair
+- bootstrap Yuba with mise and test-only flpdf

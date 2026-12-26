@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.1...yuba-v0.1.2) - 2026-12-26
+
+### Other
+
+- Check PDF text mappings with flpdf and fuzz multilingual text extraction
+
 ## [0.1.1](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.0...yuba-v0.1.1) - 2026-12-26
 
 ### Other

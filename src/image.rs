@@ -68,7 +68,8 @@ pub struct ImageOptions {
     /// Smooth the image and its soft mask when scaling. Ignored for PDF/A.
     pub interpolate: bool,
     /// Override the embedded image profile and document defaults. Match the
-    /// color channels excluding alpha. Samples are not converted.
+    /// color channels excluding alpha. This applies no ICC transform.
+    /// An RGB override selects RGB decoding for CMYK and YCCK JPEGs.
     pub profile: Option<crate::IccProfileId>,
 }
 
@@ -118,6 +119,9 @@ struct Encoded<'a> {
     data: &'a [u8],
     format: ::image::ImageFormat,
     reuse: Reuse,
+    // Keep the override borrowed until the decoder validates the image and
+    // determines the channel count. Output cannot be rolled back.
+    assigned_profile: Option<&'a [u8]>,
     digest: Option<blake3::Hash>,
 }
 
@@ -127,6 +131,7 @@ impl<'a> Encoded<'a> {
             data,
             format: encoded_format(data)?,
             reuse: Reuse::Content,
+            assigned_profile: None,
             digest: None,
         })
     }
@@ -1393,9 +1398,10 @@ impl<W: Write> Document<W> {
             (3, Some(ColorSpace::YCbCr)) => !metadata.has_app14 || metadata.adobe == Some(1),
             (3, Some(ColorSpace::RGB)) => !metadata.has_app14 || metadata.adobe == Some(0),
             (4, Some(color @ (ColorSpace::CMYK | ColorSpace::YCCK))) => {
-                let keep_inks = match options.profile {
-                    Some(profile) => profile.channels() == 4,
-                    None => {
+                let keep_inks = match (source.assigned_profile, options.profile) {
+                    (Some(icc), _) => crate::color::inspect(icc, self.version())?.0 == 4,
+                    (_, Some(profile)) => profile.channels() == 4,
+                    (None, None) => {
                         metadata.icc_bytes != 0
                             || self.colors.profile(4).is_some()
                             || self.colors.profile(3).is_none()
@@ -1417,7 +1423,9 @@ impl<W: Write> Document<W> {
             if data.len() > i32::MAX as usize - extra {
                 return Err(invalid("stream too long"));
             }
-            if options.profile.is_none() && metadata.icc_bytes != 0 {
+            if let Some(icc) = source.assigned_profile {
+                options.profile = Some(self.register_profile(icc, Some(channels))?);
+            } else if options.profile.is_none() && metadata.icc_bytes != 0 {
                 options.profile = Some(if let Some(parts) = parts {
                     JpegIcc::order(parts)?;
                     self.register_profile_parts(parts, channels)?
@@ -1565,18 +1573,18 @@ impl<W: Write> Document<W> {
             bytes.extend_from_slice(d.suffix);
             let reader =
                 ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), ImageFormat::Jpeg);
-            self.decode_image(&bytes, reader, budget, options, reuse)?
+            self.decode_image(&bytes, reader, budget, options, &source)?
         } else if source.format == ImageFormat::Gif
-            && let Some(image) = self.stream_gif(data, &limits, options, reuse)?
+            && let Some(image) = self.stream_gif(&source, &limits, options)?
         {
             image
         } else if source.format == ImageFormat::Png
-            && let Some(image) = self.direct_png(data, &limits, options, reuse)?
+            && let Some(image) = self.direct_png(&source, &limits, options)?
         {
             image
         } else {
             let reader = ImageReader::with_format(std::io::Cursor::new(data), source.format);
-            self.decode_image(data, reader, limits.clone(), options, reuse)?
+            self.decode_image(data, reader, limits.clone(), options, &source)?
         };
         if reuse == Reuse::Content && self.images.enabled() {
             if self.images.cached() > 1 {
@@ -1600,17 +1608,20 @@ impl<W: Write> Document<W> {
         mut reader: ::image::ImageReader<std::io::Cursor<&[u8]>>,
         limits: crate::ImageLimits,
         mut options: ImageOptions,
-        reuse: Reuse,
+        source: &Encoded<'_>,
     ) -> Result<(ImageId, u32, u32)> {
         use ::image::{DynamicImage, ImageDecoder, ImageFormat};
         use std::borrow::Cow;
+        let reuse = source.reuse;
         let error = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
         let encoded = reader.format();
         reader.limits(limits.clone());
         let mut decoder = reader.into_decoder().map_err(error)?;
         let mut budget = limits;
         budget.reserve(decoder.total_bytes()).map_err(error)?;
-        let icc = if options.profile.is_some() {
+        let icc = if let Some(icc) = source.assigned_profile {
+            Some(Cow::Borrowed(icc))
+        } else if options.profile.is_some() {
             None
         } else {
             match encoded {
@@ -1677,12 +1688,8 @@ impl<W: Write> Document<W> {
             _ => return Err(invalid("expected 8-bit or 16-bit image samples")),
         };
         if let Some(icc) = icc {
-            let channels = if matches!(format, PixelFormat::Gray | PixelFormat::GrayAlpha) {
-                1
-            } else {
-                3
-            };
-            options.profile = Some(self.register_profile(&icc, Some(channels))?);
+            depth.check(self.version())?;
+            options.profile = Some(self.register_profile(&icc, Some(format.channels().0 as u8))?);
         }
         let id = self.register_planes(
             PixelPlanes {

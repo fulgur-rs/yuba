@@ -2660,3 +2660,106 @@ fn instance_index_uses_smaller_keys_and_one_shared_budget() -> std::io::Result<(
     assert_eq!(owned.stats().image_index_bytes, 0);
     Ok(())
 }
+
+#[test]
+fn instance_profile_rejected_encoded_images_leave_no_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    use image::{DynamicImage, ImageFormat};
+    let check = |bytes: &[u8], limits, icc: &[u8]| -> std::io::Result<()> {
+        let mut doc = Document::new(Vec::new())?;
+        let image = Image::from_encoded(Arc::from(bytes), limits)?.with_profile(Arc::from(icc))?;
+        let before = doc.stats().objects;
+        assert!(doc.register_image_ref(&image, false).is_err());
+        assert_eq!(doc.stats().images, 0);
+        assert_eq!(doc.stats().cached_images, 0);
+        assert_eq!(
+            doc.stats().objects,
+            before,
+            "rejected image emitted a profile"
+        );
+        Ok(())
+    };
+    let mut missing_dnl = delayed_height_jpeg(RGB_JPEG);
+    missing_dnl.drain(missing_dnl.len() - 8..missing_dnl.len() - 2);
+    check(&missing_dnl, Default::default(), yuba::SRGB)?;
+    for format in [
+        ImageFormat::Jpeg,
+        ImageFormat::Png,
+        ImageFormat::Gif,
+        ImageFormat::WebP,
+    ] {
+        let mut input = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(130, 130).write_to(&mut input, format)?;
+        let bytes = input.into_inner();
+        let mut limits = yuba::ImageLimits::default();
+        limits.max_image_width = Some(129);
+        check(&bytes, limits, yuba::SRGB)?;
+        check(&bytes, Default::default(), yuba::SGRAY)?;
+        if format == ImageFormat::Png {
+            // The frame header passes, but there is no complete IEND chunk.
+            check(&bytes[..bytes.len() - 12], Default::default(), yuba::SRGB)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_profile_rgb_override_decodes_ink_jpeg_without_converting_the_source()
+-> std::io::Result<()> {
+    let jpeg = Image::from_encoded(Arc::from(INKS[1]), Default::default())?;
+    let rgb = jpeg.with_profile(Arc::from(yuba::SRGB))?;
+    let mut doc = Document::new(Vec::new())?;
+    let converted = doc.register_image_ref(&rgb, false)?;
+    let original = doc.register_image_ref(&jpeg, false)?;
+    assert_ne!(converted, original);
+    let mut page = doc.start_page(64., 32.)?;
+    page.draw_image(converted, PageBox::new(0., 0., 64., 16.))?;
+    page.draw_image(original, PageBox::new(0., 16., 64., 32.))?;
+    page.finish()?;
+    let pdf = doc.finish()?;
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/DCTDecode").count(), 1);
+    assert_eq!(text.matches("/ColorSpace /DeviceCMYK").count(), 1);
+    assert_eq!(text.matches("/ColorSpace [/ICCBased").count(), 1);
+    assert!(pdf.windows(INKS[1].len()).any(|b| b == INKS[1]));
+    Ok(())
+}
+
+#[test]
+fn instance_profile_png_validates_rows_before_emitting_an_embedded_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    for keyed in [false, true] {
+        // A 16-bit color key reopens the decoder for expanded alpha rows.
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Grayscale;
+        info.bit_depth = png::BitDepth::Sixteen;
+        info.icc_profile = Some(yuba::SGRAY.into());
+        if keyed {
+            info.trns = Some(vec![0x7f, 1].into());
+        }
+        let mut bytes = Vec::new();
+        png::Encoder::with_info(&mut bytes, info)?
+            .write_header()?
+            .write_image_data(&[0x7f, 1, 0x7f, 2])?;
+        let broken =
+            Image::from_encoded(Arc::from(&bytes[..bytes.len() - 12]), Default::default())?;
+        let mut doc = Document::new(Vec::new())?;
+        let before = doc.stats().objects;
+        assert!(doc.register_image_ref(&broken, false).is_err());
+        assert_eq!(doc.stats().objects, before);
+        let image = Image::from_encoded(bytes.into(), Default::default())?;
+        let id = doc.register_image_ref(&image, false)?;
+        let after = doc.stats().objects;
+        let icc = doc.register_icc_profile(yuba::SGRAY)?;
+        assert_eq!(doc.stats().objects, after);
+        let reference = doc.icc_profile_ref(icc)?.get();
+        let mut page = doc.start_page(20., 10.)?;
+        page.draw_image(id, PageBox::new(0., 0., 20., 10.))?;
+        page.finish()?;
+        let pdf = doc.finish()?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains(&format!("/ColorSpace [/ICCBased {reference} 0 R]")));
+        assert_eq!(text.contains("/SMask "), keyed);
+    }
+    Ok(())
+}

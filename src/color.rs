@@ -184,7 +184,7 @@ fn u32_at(data: &[u8], start: usize) -> usize {
     u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize
 }
 
-fn inspect(data: &[u8], version: (u8, u8)) -> Result<(u8, bool)> {
+pub(crate) fn inspect(data: &[u8], version: (u8, u8)) -> Result<(u8, bool)> {
     if data.len() < 132
         || data.len() != u32_at(data, 0)
         || &data[36..40] != b"acsp"

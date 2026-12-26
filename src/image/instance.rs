@@ -96,9 +96,11 @@ impl Image {
         })
     }
 
-    /// Assign a new ICC profile without changing the samples or the original image.
-    /// The result shares the source but has a new identity. Each document validates
-    /// the profile and its channel count when the image is first registered.
+    /// Assign an ICC profile without modifying the original image or performing
+    /// an ICC transform. The result shares the source but has a new identity.
+    /// An RGB override selects RGB decoding for CMYK and YCCK JPEGs.
+    /// Each document validates the profile and decoded channel count on use.
+    /// See [Document::register_image_with_options] for the JPEG rules.
     pub fn with_profile(&self, icc: Arc<[u8]>) -> Result<Self> {
         Ok(Self {
             key: ImageKey::new()?,
@@ -121,40 +123,39 @@ impl<W: Write> Document<W> {
         if let Some(id) = self.images.find(key) {
             return Ok(id);
         }
-        let expected = match image.source {
-            Source::Pixels { format, .. } => Some(format.channels().0 as u8),
-            Source::Encoded { .. } => None,
-        };
-        let options = ImageOptions {
+        let mut options = ImageOptions {
             interpolate,
-            profile: image
-                .profile
-                .as_deref()
-                .map(|bytes| self.register_profile(bytes, expected))
-                .transpose()?,
+            profile: None,
         };
+        let profile = image.profile.as_deref();
         let id = match &image.source {
             Source::Pixels {
                 width,
                 height,
                 format,
-            } => self.register_planes(
-                PixelPlanes {
-                    width: *width,
-                    height: *height,
-                    format: *format,
-                    depth: Depth::Eight,
-                    colors: &image.data,
-                    alpha: None,
-                },
-                options,
-                Reuse::Instance,
-            )?,
+            } => {
+                options.profile = profile
+                    .map(|icc| self.register_profile(icc, Some(format.channels().0 as u8)))
+                    .transpose()?;
+                self.register_planes(
+                    PixelPlanes {
+                        width: *width,
+                        height: *height,
+                        format: *format,
+                        depth: Depth::Eight,
+                        colors: &image.data,
+                        alpha: None,
+                    },
+                    options,
+                    Reuse::Instance,
+                )?
+            }
             Source::Encoded { format, limits } => {
                 let source = Encoded {
                     data: &image.data,
                     format: *format,
                     reuse: Reuse::Instance,
+                    assigned_profile: profile,
                     digest: None,
                 };
                 self.embed_encoded(source, limits.clone(), options)?.0

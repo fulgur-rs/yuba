@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "yuba"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Streaming PDF generation for Rust"
 license = "MIT OR Apache-2.0"

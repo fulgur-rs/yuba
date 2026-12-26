@@ -2125,6 +2125,13 @@ fn decoded_jpeg_hit_cannot_be_returned_as_direct() -> std::io::Result<()> {
     );
     assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
     assert_eq!(doc.stats().image_decode_cache_hits, 1);
+    doc.register_image(INKS[1], Default::default())?;
+    assert!(
+        doc.register_direct_jpeg(INKS[0], Default::default(), Default::default())?
+            .is_none()
+    );
+    assert_eq!(doc.register_image(INKS[0], Default::default())?, id);
+    assert_eq!(doc.stats().image_decode_cache_hits, 2);
     Ok(())
 }
 
@@ -2252,5 +2259,45 @@ fn jpeg_line_count_skips_escaped_bytes_and_restarts() -> std::io::Result<()> {
     let end = expected.len() - 2;
     expected.splice(end..end, scan_tail);
     assert!(bytes.windows(expected.len()).any(|w| w == expected));
+    Ok(())
+}
+
+#[test]
+fn alternating_images_reuse_validated_sources() -> Result<(), Box<dyn std::error::Error>> {
+    let encode = |v| -> image::ImageResult<Vec<u8>> {
+        let pixels = image::RgbaImage::from_pixel(8, 4, image::Rgba([v, 16, 8, 127]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::WebP)?;
+        Ok(bytes.into_inner())
+    };
+    let [a, b, c] = [encode(1)?, encode(2)?, encode(3)?];
+    let mut doc = Document::new(Vec::new())?;
+    doc.set_image_cache_limit(Some(2));
+    let first = doc.register_image(&a, Default::default())?;
+    let second = doc.register_image(&b, Default::default())?;
+    assert_ne!(first, second);
+    let mut limits = yuba::ImageLimits::default();
+    limits.max_image_width = Some(7);
+    assert!(doc.register_image(&a, limits).is_err());
+    assert_eq!(doc.register_image(&a, Default::default())?, first);
+    assert_eq!(doc.register_image(&b, Default::default())?, second);
+    assert_eq!(doc.stats().image_decode_cache_hits, 2);
+    let third = doc.register_image(&c, Default::default())?;
+    assert_ne!(doc.register_image(&a, Default::default())?, first);
+    doc.clear_image_cache();
+    assert_ne!(doc.register_image(&c, Default::default())?, third);
+    // With no index eviction, revisiting A keeps it hot when C replaces B.
+    doc.set_image_cache_limit(None);
+    let a_id = doc.register_image(&a, Default::default())?;
+    let b_id = doc.register_image(&b, Default::default())?;
+    assert_eq!(doc.register_image(&a, Default::default())?, a_id);
+    doc.register_image(&c, Default::default())?;
+    assert_eq!(doc.register_image(&a, Default::default())?, a_id);
+    assert_eq!(doc.register_image(&b, Default::default())?, b_id);
+    assert_eq!(doc.stats().image_decode_cache_hits, 4);
+    doc.set_image_cache_limit(Some(1));
+    assert_ne!(doc.register_image(&a, Default::default())?, a_id);
+    assert_ne!(doc.register_image(&b, Default::default())?, b_id);
+    assert_eq!(doc.stats().image_decode_cache_hits, 4);
     Ok(())
 }

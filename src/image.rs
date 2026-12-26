@@ -37,8 +37,8 @@ pub struct ImageId {
     pub(crate) reference: Ref,
 }
 
-// The last successfully validated encoded input. Retain neither the source
-// nor its raster. A change of decoder limits must re-run all admission checks.
+// Keep the most recent validated inputs first, without the original bytes
+// or pixels. A change of decoder limits must re-run all admission checks.
 struct EncodedImage {
     digest: blake3::Hash,
     direct_jpeg: bool,
@@ -53,7 +53,7 @@ pub(crate) struct Images {
     pub count: usize,
     pub decode_cache_hits: u64,
     pub index: crate::cache::Index<blake3::Hash, Ref>,
-    last_encoded: Option<EncodedImage>,
+    recent: [Option<EncodedImage>; 2],
 }
 impl Images {
     pub fn new(owner: u64) -> Self {
@@ -62,7 +62,7 @@ impl Images {
             count: 0,
             decode_cache_hits: 0,
             index: Default::default(),
-            last_encoded: None,
+            recent: [None, None],
         }
     }
     fn hasher(&self) -> Option<blake3::Hasher> {
@@ -78,7 +78,7 @@ impl Images {
         if let Some(key) = key
             && self.index.insert(key, reference)
         {
-            self.last_encoded = None;
+            self.recent = [None, None];
         }
         self.count += 1;
         ImageId {
@@ -758,7 +758,7 @@ impl<W: Write> Document<W> {
     /// draw their original objects, but re-registering data creates a new one.
     pub fn clear_image_cache(&mut self) {
         self.images.index.clear();
-        self.images.last_encoded = None;
+        self.images.recent = [None, None];
     }
 
     /// Bound the number of image identities kept for deduplication.
@@ -768,7 +768,7 @@ impl<W: Write> Document<W> {
     /// Lowering the limit below the current entry count releases the table.
     pub fn set_image_cache_limit(&mut self, limit: Option<usize>) {
         if self.images.index.set_limit(limit) {
-            self.images.last_encoded = None;
+            self.images.recent = [None, None];
         }
     }
 
@@ -1363,18 +1363,25 @@ impl<W: Write> Document<W> {
             _ => return Err(invalid("unsupported image format")),
         };
         let mut digest = None;
-        if let Some(last) = &self.images.last_encoded
-            && last.len == data.len()
-            && last.limits == limits
-            && last.options == options
-            && *digest.get_or_insert_with(|| blake3::hash(data)) == last.digest
-        {
+        for (slot, entry) in self.images.recent.iter().enumerate() {
+            let Some(last) = entry else { continue };
+            if last.len != data.len()
+                || last.limits != limits
+                || last.options != options
+                || *digest.get_or_insert_with(|| blake3::hash(data)) != last.digest
+            {
+                continue;
+            }
             // A decoded JPEG must still decline direct embedding.
             if direct_only && !last.direct_jpeg {
                 return Ok(None);
             }
             self.images.decode_cache_hits = self.images.decode_cache_hits.saturating_add(1);
-            return Ok(Some(last.result));
+            let result = last.result;
+            if slot != 0 {
+                self.images.recent.swap(0, slot);
+            }
+            return Ok(Some(result));
         }
         let mut delayed = None;
         let direct = if jpeg {
@@ -1428,7 +1435,10 @@ impl<W: Write> Document<W> {
             self.decode_image(data, reader, limits.clone(), options)?
         };
         if self.images.index.enabled() {
-            self.images.last_encoded = Some(EncodedImage {
+            if self.images.index.len() > 1 {
+                self.images.recent[1] = self.images.recent[0].take();
+            }
+            self.images.recent[0] = Some(EncodedImage {
                 digest: digest.unwrap_or_else(|| blake3::hash(data)),
                 direct_jpeg: direct.is_some(),
                 len: data.len(),

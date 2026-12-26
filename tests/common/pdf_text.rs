@@ -1,4 +1,4 @@
-//! Semantic check for one horizontal Yuba run on a page with one Type 0 font.
+//! Semantic check for Yuba text runs on a page with one Type 0 font.
 //! Use the emitted PDF alone to recover units in drawing order. The caller
 //! supplies direction because the PDF does not encode the shaping direction.
 use flpdf::{DecodeLevel, ObjectHandle, ParseControl, parse_content_operations};
@@ -35,7 +35,7 @@ fn cmap(font: ObjectHandle) -> flpdf::Result<Map> {
     Ok(map)
 }
 
-fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
+pub fn extract(bytes: Vec<u8>, vertical: bool) -> flpdf::Result<Vec<(f64, String)>> {
     let mut pdf = flpdf::Pdf::open_with_options(
         Cursor::new(bytes),
         flpdf::PdfOpenOptions {
@@ -52,6 +52,7 @@ fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
     let mut units = Vec::new();
     let mut replacement = None;
     let mut shown = false;
+    let mut x = 0.;
     let streams = page
         .try_get_key(b"/Contents")?
         .try_wrap_in_array()?
@@ -60,7 +61,22 @@ fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
         let bytes = stream.get_stream_data(DecodeLevel::Generalized)?;
         parse_content_operations(&bytes, |args, op| {
             match op {
-                b"Tf" => active = Some(cmap(fonts.try_get_key(&args[0].try_get_name()?)?)?),
+                b"Tf" => {
+                    let font = fonts.try_get_key(&args[0].try_get_name()?)?;
+                    if vertical {
+                        assert_eq!(
+                            font.try_get_key(b"/Encoding")?.try_get_name()?,
+                            b"/Identity-V"
+                        );
+                    }
+                    active = Some(cmap(font)?);
+                }
+                // The fixtures use translation-only text matrices. In Identity-V,
+                // glyph advances, Tc and TJ adjustments leave the line's x unchanged.
+                b"BT" => x = 0.,
+                b"Tm" => x = args[4].try_get_numeric_value()?,
+                b"Td" => x += args[0].try_get_numeric_value()?,
+                b"Tc" if vertical => {}
                 b"BDC" => {
                     assert!(replacement.is_none(), "nested replacement");
                     let value = args[1].try_get_key(b"/ActualText")?.try_get_utf8_value()?;
@@ -69,7 +85,7 @@ fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
                 }
                 b"EMC" => {
                     assert!(shown, "empty replacement span");
-                    units.push(replacement.take().unwrap());
+                    units.push((x, replacement.take().unwrap()));
                 }
                 b"Tj" | b"TJ" => {
                     let map = active.as_ref().expect("missing Tf");
@@ -84,16 +100,17 @@ fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
                         if replacement.is_none() {
                             for &code in codes {
                                 let cid = u16::from_be_bytes(code);
-                                units.push(
+                                units.push((
+                                    x,
                                     map.get(&cid)
                                         .unwrap_or_else(|| panic!("missing CID {cid}"))
                                         .clone(),
-                                );
+                                ));
                             }
                         }
                     }
                 }
-                b"BT" | b"ET" | b"Tm" | b"Td" | b"q" | b"Q" => {}
+                b"ET" | b"q" | b"Q" => {}
                 _ => panic!("unexpected text operator {op:?}"),
             }
             Ok(ParseControl::Continue)
@@ -101,10 +118,7 @@ fn extract(bytes: Vec<u8>, rtl: bool) -> flpdf::Result<String> {
     }
     assert!(replacement.is_none(), "unclosed ActualText");
     assert!(!pdf.any_warnings());
-    if rtl {
-        units.reverse();
-    }
-    Ok(units.concat())
+    Ok(units)
 }
 
 // Diagnose differences without normalizing away a failure.
@@ -128,7 +142,11 @@ fn difference(expected: &str, actual: &str) -> &'static str {
 }
 
 pub fn check(pdf: Vec<u8>, expected: &str, rtl: bool) {
-    let actual = extract(pdf, rtl).unwrap();
+    let mut units = extract(pdf, false).unwrap();
+    if rtl {
+        units.reverse();
+    }
+    let actual: String = units.into_iter().map(|(_, text)| text).collect();
     assert_eq!(
         actual,
         expected,

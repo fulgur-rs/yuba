@@ -60,6 +60,23 @@ Type 0 fonts. It does not predict how viewers infer spaces or reading order.
 Replay and minimize failures as above using `text_extraction` and the same
 font files. Add regression cases to `tests/text.rs`.
 
+#### Vertical text extraction
+
+Use Noto Sans CJK JP (face 0 of NotoSansCJK-Regular.ttc). Set
+`YUBA_TEST_FONT` if the file is outside `/usr/share/fonts/noto-cjk`.
+
+```sh
+cargo test --locked --test text vertical_columns_round_trip -- --ignored
+cargo +nightly fuzz run --dev vertical_text_extraction -- -runs=500 -max_len=37 -seed=123
+```
+
+The first byte selects one to three columns, batching and compression.
+Subsequent bytes select up to 12 fragments per column in round-robin order.
+The check requires Identity-V and uses the x positions from Tm and Td to
+assign text to the expected right-to-left columns. It compares text in
+drawing order within each column. It does not check vertical advances or
+predict line breaks inserted by viewers.
+
 ### External PDF checks
 
 Generate a sample PDF and check it with qpdf.

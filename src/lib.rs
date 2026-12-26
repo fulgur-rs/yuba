@@ -68,8 +68,8 @@ mod inline_image;
 pub use ::image::{Limits as ImageLimits, metadata::Orientation as ImageOrientation};
 pub use gradient::{Gradient, GradientGeometry, GradientId, GradientSpread, RgbaStop};
 pub use image::{
-    AlphaStream, ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes, PixelStreams,
-    SampleDepth, gif_icc_bytes, image_orientation, jpeg_metadata,
+    AlphaStream, Image, ImageId, ImageOptions, JpegMetadata, PixelFormat, PixelPlanes,
+    PixelStreams, SampleDepth, gif_icc_bytes, image_orientation, jpeg_metadata,
 };
 mod labels;
 pub mod layout;
@@ -175,7 +175,7 @@ use std::io::{Result, Write};
 use writer::{Writer, invalid};
 
 // Copyable handles must remain unambiguous after dropping a document or
-// recycling a font slot. Allocate once per document or registered font.
+// recycling a font slot. Allocate once per document, registered font or image source.
 fn handle_serial() -> Result<u64> {
     #[cfg(target_has_atomic = "64")]
     #[allow(deprecated)] // try_update is unavailable on Rust 1.89.

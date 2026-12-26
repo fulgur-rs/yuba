@@ -1,11 +1,13 @@
 mod canvas;
 mod gif_source;
+mod instance;
 mod png_source;
 mod webp_source;
 
 mod stencil;
 mod streams;
 use crate::{Document, Page, PageBox, color::Space, writer::invalid};
+pub use instance::Image;
 use pdf_writer::{Name, Ref};
 use std::io::{Read, Result, Write};
 pub use streams::{AlphaStream, PixelStreams};
@@ -18,6 +20,42 @@ pub enum PixelFormat {
     Rgb,
     Rgba,
     Cmyk,
+}
+
+struct PixelLayout {
+    colors: usize,
+    alpha: bool,
+    stride: usize,
+}
+
+impl PixelFormat {
+    fn layout(self, width: u32, height: u32, depth: Depth, len: usize) -> Result<PixelLayout> {
+        use PixelFormat::*;
+        let (colors, alpha) = match self {
+            Gray => (1, false),
+            GrayAlpha => (1, true),
+            Rgb => (3, false),
+            Rgba => (3, true),
+            Cmyk => (4, false),
+        };
+        let stride = (colors + usize::from(alpha)) * depth.bytes();
+        if width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(stride))
+                != Some(len)
+        {
+            return Err(invalid("invalid image dimensions or sample count"));
+        }
+        Ok(PixelLayout {
+            colors,
+            alpha,
+            stride,
+        })
+    }
 }
 
 /// Per-image interpretation of samples, without changing document defaults.
@@ -916,25 +954,11 @@ impl<W: Write> Document<W> {
         depth.check(self.version())?;
         let interpolate = options.interpolate && !self.archival;
         use PixelFormat::*;
-        let (colors, alpha) = match format {
-            Gray => (1, false),
-            GrayAlpha => (1, true),
-            Rgb => (3, false),
-            Rgba => (3, true),
-            Cmyk => (4, false),
-        };
-        let stride = (colors + usize::from(alpha)) * depth.bytes();
-        if width == 0
-            || height == 0
-            || width > i32::MAX as u32
-            || height > i32::MAX as u32
-            || (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(stride))
-                != Some(data.len())
-        {
-            return Err(invalid("invalid image dimensions or sample count"));
-        }
+        let PixelLayout {
+            colors,
+            alpha,
+            stride,
+        } = format.layout(width, height, depth, data.len())?;
         if let Some(opacity) = separate
             && (alpha || opacity.len() != data.len() / colors)
         {

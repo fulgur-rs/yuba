@@ -6,7 +6,7 @@ For bug reports, include a minimal example, the expected and actual results, the
 
 ## Checking your changes
 
-Use stable Rust with rustfmt and Clippy. From the repository root, run `mise run check` or run the checks individually.
+Use the development toolchain pinned in `rust-toolchain.toml` and `mise.toml`. From the repository root, run `mise run check` or run the checks individually.
 
 ```sh
 cargo fmt --all -- --check

@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
       - name: Prepare release-plz
         run: |
-          rustup default stable
+          rustup toolchain install
           bash tools/release/install-release-plz.sh
       # PRs created with the default GITHUB_TOKEN require approval to run CI.
       - name: Create release PR token
@@ -82,7 +82,7 @@ jobs:
           persist-credentials: false
       - name: Prepare release-plz
         run: |
-          rustup default stable
+          rustup toolchain install
           bash tools/release/install-release-plz.sh
       - name: Create release token
         id: app-token

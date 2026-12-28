@@ -1,5 +1,5 @@
 [tools]
-rust = "latest"
+rust = "1.101.0"
 
 [tasks.fmt]
 description = "Format Rust sources"

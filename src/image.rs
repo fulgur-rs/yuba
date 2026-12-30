@@ -796,6 +796,7 @@ impl ImagePlane {
             })?;
             return Ok(id);
         }
+        let level = writer.image_compression;
         let (bits, predictor, palette, transparent) = match data {
             PlaneData::Png { bits, palette, .. } => {
                 let channels = if palette.is_some() { 1 } else { space.channels };
@@ -879,7 +880,7 @@ impl ImagePlane {
                     crate::stream_data::copy(samples, out, ascii, false)
                 }
                 PlaneData::Indexed { samples, .. } | PlaneData::Samples(samples) => {
-                    crate::stream_data::copy(samples, out, ascii, true)
+                    crate::stream_data::copy_with_level(samples, out, ascii, Some(level))
                 }
                 PlaneData::Deflated(_) => unreachable!(),
             },
@@ -889,6 +890,31 @@ impl ImagePlane {
 }
 
 impl<W: Write> Document<W> {
+    /// Set the Flate compression level for newly encoded image samples,
+    /// including palette indices, opacity masks and stencils. The default is 1.
+    /// Level 0 stores the samples in a zlib stream without compressing them.
+    /// Higher levels can trade encoding time for smaller files.
+    ///
+    /// Returns an error for levels outside `0..=9` or after the first image
+    /// registration, even if the image cache has been cleared. This setting
+    /// leaves directly embedded JPEG and PNG data and page content unchanged.
+    ///
+    /// ```
+    /// let mut doc = yuba::Document::new(Vec::new())?;
+    /// doc.set_image_compression_level(2)?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    pub fn set_image_compression_level(&mut self, level: u32) -> Result<()> {
+        if level > 9 {
+            return Err(invalid("image compression level must be between 0 and 9"));
+        }
+        if self.images.count != 0 {
+            return Err(invalid("set image compression before registering images"));
+        }
+        self.writer.image_compression = flate2::Compression::new(level);
+        Ok(())
+    }
+
     /// Release the image deduplication index. Existing [ImageId]s still
     /// draw their original objects, but re-registering data creates a new one.
     pub fn clear_image_cache(&mut self) {

@@ -229,7 +229,7 @@ pub(crate) fn copy(
     copy_with_level(input, out, ascii, compress.then(flate2::Compression::fast))
 }
 
-fn copy_with_level(
+pub(crate) fn copy_with_level(
     input: &mut dyn Read,
     out: &mut dyn Write,
     ascii: bool,

@@ -3,6 +3,80 @@ use std::sync::Arc;
 use yuba::{Document, Image, PageBox, PixelFormat};
 
 #[test]
+fn image_compression_applies_to_color_and_alpha_at_both_buffer_sizes() -> std::io::Result<()> {
+    use flate2::{Compression, read, write};
+    use std::io::{Read, Write};
+
+    for side in [32, 128] {
+        let count = (side * side) as usize;
+        let rgba = [23, 47, 91, 128].repeat(count);
+        let render = |level: Option<u32>| -> std::io::Result<Vec<u8>> {
+            let mut doc = Document::new(Vec::new())?;
+            if let Some(level) = level {
+                doc.set_image_compression_level(level)?;
+            }
+            let id = doc.register_pixels(side, side, PixelFormat::Rgba, &rgba)?;
+            let mut page = doc.start_page(10., 10.)?;
+            page.draw_image(id, PageBox::new(0., 0., 10., 10.))?;
+            page.finish()?;
+            doc.finish()
+        };
+        assert!(render(None)? == render(Some(1))?);
+        for level in [0, 2, 9] {
+            let pdf = render(Some(level))?;
+            let compression = Compression::new(level);
+            for samples in [[23, 47, 91].repeat(count), vec![128; count]] {
+                let mut expected = Vec::new();
+                if side == 32 {
+                    let mut z = write::ZlibEncoder::new(&mut expected, compression);
+                    z.write_all(&samples)?;
+                    z.finish()?;
+                } else {
+                    read::ZlibEncoder::new(&samples[..], compression).read_to_end(&mut expected)?;
+                }
+                assert!(
+                    pdf.windows(expected.len()).any(|w| w == expected),
+                    "side={side}, level={level}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn image_compression_is_fixed_after_registration() -> std::io::Result<()> {
+    let mut doc = Document::new(Vec::new())?;
+    assert!(doc.set_image_compression_level(10).is_err());
+    doc.set_image_compression_level(2)?;
+    doc.register_stencil(8, 1, &[0xaa])?;
+    doc.clear_image_cache();
+    assert!(doc.set_image_compression_level(1).is_err());
+    Ok(())
+}
+
+#[test]
+fn image_compression_preserves_direct_images_and_compressed_content()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(32, 32).write_to(&mut png, image::ImageFormat::Png)?;
+    let render = |level| -> std::io::Result<Vec<u8>> {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_compression_level(level)?;
+        doc.compress_content(true);
+        let jpeg = doc.register_image(RGB_JPEG, Default::default())?;
+        let rgb = doc.register_image(png.get_ref(), Default::default())?;
+        let mut page = doc.start_page(20., 10.)?;
+        page.draw_image(jpeg, PageBox::new(0., 0., 10., 10.))?;
+        page.draw_image(rgb, PageBox::new(10., 0., 20., 10.))?;
+        page.finish()?;
+        doc.finish()
+    };
+    assert!(render(0)? == render(9)?);
+    Ok(())
+}
+
+#[test]
 fn shared_rgba_is_written_once_and_released() {
     let mut doc = Document::new(Vec::new()).unwrap();
     let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 0, 255, 64]);

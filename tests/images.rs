@@ -2442,6 +2442,48 @@ fn instance_encoded_reuses_clones_without_populating_the_byte_shortcut()
 }
 
 #[test]
+fn shared_encoded_registration_checks_and_embeds_one_slice() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ChangingBytes(AtomicUsize);
+
+    impl AsRef<[u8]> for ChangingBytes {
+        fn as_ref(&self) -> &[u8] {
+            match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 | 3 => RGB_JPEG,
+                1 => b"GIF89a",
+                _ => &[],
+            }
+        }
+    }
+
+    let bytes = Arc::new(ChangingBytes(AtomicUsize::new(0)));
+    let image = Image::from_encoded_shared(bytes.clone(), Default::default())?;
+    let mut doc = Document::new(Vec::new())?;
+    let before = doc.stats().objects;
+    for calls in [2, 3] {
+        assert!(doc.register_image_ref(&image, false).is_err());
+        assert_eq!(bytes.0.load(Ordering::Relaxed), calls);
+        assert_eq!(doc.stats().objects, before);
+        assert_eq!(doc.stats().images, 0);
+    }
+    let id = doc.register_image_ref(&image, false)?;
+    assert_eq!(id, doc.register_image_ref(&image.clone(), false)?);
+    assert_eq!(bytes.0.load(Ordering::Relaxed), 4);
+
+    let mut expected = Document::new(Vec::new())?;
+    let original = Image::from_encoded(Arc::from(RGB_JPEG), Default::default())?;
+    let other = expected.register_image_ref(&original, false)?;
+    for (document, handle) in [(&mut doc, id), (&mut expected, other)] {
+        let mut page = document.start_page(10., 10.)?;
+        page.draw_image(handle, PageBox::new(0., 0., 10., 10.))?;
+        page.finish()?;
+    }
+    assert_eq!(doc.finish()?, expected.finish()?);
+    Ok(())
+}
+
+#[test]
 fn instance_encoded_errors_do_not_publish_a_registration() -> std::io::Result<()> {
     assert!(Image::from_encoded(Arc::from(&b"not an image"[..]), Default::default()).is_err());
     let truncated = Image::from_encoded(Arc::from(&b"\x89PNG\r\n\x1a\n"[..]), Default::default())?;

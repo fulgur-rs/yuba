@@ -28,9 +28,24 @@ impl ImageKey {
 #[derive(Clone)]
 pub struct Image {
     key: ImageKey,
-    data: Arc<[u8]>,
+    data: ImageData,
     profile: Option<Arc<[u8]>>,
     source: Source,
+}
+
+#[derive(Clone)]
+enum ImageData {
+    Slice(Arc<[u8]>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl ImageData {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Slice(data) => data,
+            Self::Shared(data) => data.as_ref().as_ref(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +66,7 @@ impl fmt::Debug for Image {
         f.debug_struct("Image")
             .field("key", &self.key)
             .field("source", &self.source)
-            .field("bytes", &self.data.len())
+            .field("bytes", &self.data.bytes().len())
             .field("profile_override", &self.profile.is_some())
             .finish()
     }
@@ -69,7 +84,7 @@ impl Image {
         format.layout(width, height, Depth::Eight, data.len())?;
         Ok(Self {
             key: ImageKey::new()?,
-            data,
+            data: ImageData::Slice(data),
             profile: None,
             source: Source::Pixels {
                 width,
@@ -87,7 +102,24 @@ impl Image {
     /// take precedence over the document defaults unless overridden with
     /// [Self::with_profile]. Orientation is up to the caller.
     pub fn from_encoded(data: Arc<[u8]>, limits: ImageLimits) -> Result<Self> {
-        let format = encoded_format(&data)?;
+        Self::encoded(ImageData::Slice(data), limits)
+    }
+
+    /// Like [Self::from_encoded], but shares a buffer such as `Arc<Vec<u8>>`
+    /// without copying its bytes into an `Arc<[u8]>`.
+    ///
+    /// The buffer should return the same bytes throughout the image's lifetime.
+    /// Cache hits reuse the previous embedding without reading the buffer.
+    /// On a miss, registration reads one slice and rejects a changed format.
+    pub fn from_encoded_shared(
+        data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        limits: ImageLimits,
+    ) -> Result<Self> {
+        Self::encoded(ImageData::Shared(data), limits)
+    }
+
+    fn encoded(data: ImageData, limits: ImageLimits) -> Result<Self> {
+        let format = encoded_format(data.bytes())?;
         Ok(Self {
             key: ImageKey::new()?,
             data,
@@ -143,7 +175,7 @@ impl<W: Write> Document<W> {
                         height: *height,
                         format: *format,
                         depth: Depth::Eight,
-                        colors: &image.data,
+                        colors: image.data.bytes(),
                         alpha: None,
                     },
                     options,
@@ -151,8 +183,13 @@ impl<W: Write> Document<W> {
                 )?
             }
             Source::Encoded { format, limits } => {
+                // A custom AsRef can return a different slice on each call.
+                let data = image.data.bytes();
+                if matches!(image.data, ImageData::Shared(_)) && encoded_format(data)? != *format {
+                    return Err(super::invalid("image format changed since construction"));
+                }
                 let source = Encoded {
-                    data: &image.data,
+                    data,
                     format: *format,
                     reuse: Reuse::Instance,
                     assigned_profile: profile,
@@ -207,6 +244,19 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn encoded_images_share_the_original_buffers() -> std::io::Result<()> {
+        let bytes = b"GIF89a";
+        let vector = Arc::new(bytes.to_vec());
+        let image = Image::from_encoded_shared(vector.clone(), Default::default())?;
+        assert!(std::ptr::eq(vector.as_slice(), image.data.bytes()));
+
+        let slice: Arc<[u8]> = Arc::from(&bytes[..]);
+        let image = Image::from_encoded(slice.clone(), Default::default())?;
+        assert!(std::ptr::eq(&*slice, image.data.bytes()));
+        Ok(())
+    }
+
+    #[test]
     fn instance_identity_tracks_clones_and_profile_changes() -> std::io::Result<()> {
         let data: Arc<[u8]> = Arc::from([42, 24, 123]);
         let a = Image::from_pixels(1, 1, PixelFormat::Rgb, data.clone())?;
@@ -215,8 +265,8 @@ mod tests {
         assert_eq!(a.key, a.clone().key);
         assert_ne!(a.key, b.key);
         assert_ne!(a.key, c.key);
-        assert!(Arc::ptr_eq(&data, &a.data));
-        assert!(Arc::ptr_eq(&data, &c.data));
+        assert!(std::ptr::eq(&*data, a.data.bytes()));
+        assert!(std::ptr::eq(&*data, c.data.bytes()));
         assert!(a.profile.is_none());
         assert_eq!(c.profile.as_deref(), Some(crate::SRGB));
         Ok(())

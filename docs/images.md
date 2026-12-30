@@ -23,7 +23,7 @@ assert_eq!(doc.stats().images, 1);
 let pdf = doc.finish()?;
 ```
 
-Use `Image::from_encoded(bytes, limits)?` for JPEG, PNG, GIF or WebP in an `Arc<[u8]>`. This checks the signature and fixes the decoder limits. The first registration validates and embeds the image using the [encoded image rules](#encoded-images). Each document registers the image independently. The document index holds no source bytes or decoded pixels. Drop the last clone to release the image's ownership of the buffers.
+Use `Image::from_encoded(bytes, limits)?` for JPEG, PNG, GIF or WebP in an `Arc<[u8]>`. For an `Arc<Vec<u8>>`, use `Image::from_encoded_shared(bytes.clone(), limits)?` to share the original allocation. Both constructors check the signature and fix the decoder limits. The first registration validates and embeds the image using the [encoded image rules](#encoded-images). Each document registers the image independently. The document index holds no source bytes or decoded pixels. Drop the last clone to release the image's ownership of the buffers.
 
 `image.with_profile(icc)?` creates a new identity sharing the source. The ICC override takes precedence over an embedded profile and then the document default. Each document validates and deduplicates profiles by content. Assigning a profile preserves the source bytes and performs no ICC transform. An RGB override selects RGB decoding for [CMYK and YCCK JPEGs](#encoded-images).
 

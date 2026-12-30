@@ -1,25 +1,18 @@
 # Yuba
 
-Yuba is a Rust library for streaming PDFs one page at a time to any synchronous `std::io::Write`. You can start sending a report through a pipe or an HTTP response while you generate the remaining pages. Yuba never seeks or reads back completed pages.
+Yuba streams PDFs one page at a time to any synchronous Rust writer (`std::io::Write`). You can send the first page through a pipe or an HTTP response while you generate the rest. Yuba never seeks in the output or reads back completed pages.
 
-[Getting started](#getting-started) · [Cargo features](#cargo-features) · [Guides](#guides) · [Examples](examples/) · [Contributing](CONTRIBUTING.md) · [License](#license)
-
-## Highlights
-
-- **Link to pages you haven't written yet.** Write a table of contents first, then [define each destination](docs/document.md#named-destinations-and-links) as you reach the corresponding chapter.
-- **Control memory use in long documents.** Reuse a logo across pages, [limit the image cache](docs/images.md#image-reuse-and-memory) for one-off photos and [release fonts](docs/text.md#releasing-fonts-between-sections) after each section.
-- **Keep text selectable.** [Shape horizontal or vertical text](docs/text.md#text-shaping-and-extraction) or supply positioned glyphs from your own layout engine. Yuba subsets embedded fonts to keep the PDF small.
-- **Preserve reading order across pages.** [Tag a paragraph](docs/accessibility.md#tagged-pdf) once and reuse its ID when it continues on the next page. For PDF/A or PDF/UA, [validate the document](docs/accessibility.md#pdfa-and-pdfua-validation) before declaring conformance.
+[crates.io](https://crates.io/crates/yuba) · [API reference](https://docs.rs/yuba/) · [Getting started](#getting-started) · [Cargo features](#cargo-features) · [Guides](#guides) · [Examples](examples/) · [Contributing](CONTRIBUTING.md) · [License](#license)
 
 ## Getting started
 
-In your Rust project, add Yuba as a Git dependency.
+Add Yuba from crates.io to a Rust binary project.
 
 ```sh
-cargo add yuba --git https://github.com/fulgur-rs/yuba
+cargo add yuba
 ```
 
-Save this example as `src/main.rs` and run `cargo run > sample.pdf`. The PDF contains three pages, each with a progressively longer bar.
+Save this example as `src/main.rs`. It writes a three-page PDF to standard output, with a longer bar on each page.
 
 ```rust
 use std::io::{self, Write};
@@ -38,9 +31,22 @@ fn main() -> io::Result<()> {
 }
 ```
 
-`page.finish()` writes the page content. Call `doc.flush()` between pages if you need to flush buffered output early. Always call `doc.finish()` to complete the PDF and recover the writer. If a write fails, discard the partial output.
+Redirect the output to a file.
 
-Yuba defaults to PDF 1.7 and supports PDF 1.4 through 1.7 and 2.0. It creates new documents, including PDFs that reuse pages from existing files. It does not support in-place editing, incremental updates or linearized PDFs.
+```sh
+cargo run > sample.pdf
+```
+
+`page.finish()` writes the page content. To send buffered bytes before the next page is ready, call `doc.flush()` between pages. At the end, `doc.finish()` writes the remaining resources, index and trailer. Flush the returned writer to catch buffered output errors. If a write or flush fails, discard the partial PDF.
+
+Yuba creates new PDFs and defaults to PDF 1.7. It also supports PDF 1.4, 1.5, 1.6 and 2.0. You can [import pages](docs/document.md#importing-pdf-pages) from trusted PDFs with the `pdf` feature. In-place editing, incremental updates and linearized output are unsupported.
+
+## Highlights
+
+- **Link to pages you haven't written yet.** Write a table of contents first, then [define each destination](docs/document.md#named-destinations-and-links) as you reach the corresponding chapter.
+- **Control memory use in long documents.** Reuse a logo across pages, [limit the image cache](docs/images.md#image-reuse-and-memory) for one-off photos and [release fonts](docs/text.md#releasing-fonts-between-sections) after each section.
+- **Keep text selectable.** [Shape horizontal or vertical text](docs/text.md#text-shaping-and-extraction) or supply positioned glyphs from your own layout engine. Yuba subsets embedded fonts to keep the PDF small.
+- **Preserve reading order across pages.** [Tag a paragraph](docs/accessibility.md#tagged-pdf) once and reuse its ID when it continues on the next page. For PDF/A or PDF/UA, [validate the document](docs/accessibility.md#pdfa-and-pdfua-validation) before declaring conformance.
 
 ## Cargo features
 
@@ -50,13 +56,13 @@ Yuba defaults to PDF 1.7 and supports PDF 1.4 through 1.7 and 2.0. It creates ne
 | `svg` | Draw SVG trees and OpenType SVG glyphs | [SVG rendering](examples/svg.rs) |
 | `pdf` | Import pages from trusted, unencrypted PDFs using lopdf | [Page import](examples/import.rs) |
 | `flpdf` | Read PDF streams on demand from a seekable input. Enables `pdf`. | [Input handling](docs/document.md#input-handling-and-limits) |
-| `verapdf` | Use the veraPDF CLI to check PDF/A and PDF/UA conformance | [Validation](docs/accessibility.md#pdfa-and-pdfua-validation) |
+| `verapdf` | Use a separately installed veraPDF CLI to check PDF/A and PDF/UA conformance | [Validation](docs/accessibility.md#pdfa-and-pdfua-validation) |
 
-Add `--features svg,pdf` to the `cargo add` command to enable both formats. If your application already shapes text, use `--no-default-features` and [pass positioned glyphs directly](docs/text.md#text-shaping-and-extraction).
+Run `cargo add yuba --features svg,pdf` to enable SVG rendering and PDF import. If your application already shapes text, install with `cargo add yuba --no-default-features` and [pass positioned glyphs directly](docs/text.md#text-shaping-and-extraction).
 
 ## Guides
 
-Run the example commands in these guides from the repository root. For the full list of runnable programs, see [examples](examples/).
+Run the example commands in these guides from the root of the [Yuba repository](https://github.com/fulgur-rs/yuba). For the full list of runnable programs, see [examples](examples/).
 
 | Guide | Topics |
 | --- | --- |

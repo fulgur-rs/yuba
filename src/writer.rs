@@ -78,6 +78,7 @@ pub(crate) struct Writer<W> {
     pub(crate) ascii: bool,
     pub(crate) version: (u8, u8),
     pub(crate) xref_stream: bool,
+    pub(crate) image_compression: flate2::Compression,
     pos: u64,
     offsets: Offsets,
     chunk: Chunk,
@@ -101,6 +102,7 @@ impl<W: Write> Writer<W> {
             ascii: false,
             version,
             xref_stream: false,
+            image_compression: flate2::Compression::fast(),
             pos: header.len() as u64,
             offsets: Offsets::new(),
             chunk: Chunk::with_capacity(16 * 1024),
@@ -122,7 +124,7 @@ impl<W: Write> Writer<W> {
         &mut self,
         write: impl FnOnce(&mut flate2::write::ZlibEncoder<Vec<u8>>) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        self.compress_with(flate2::Compression::fast(), write)
+        self.compress_with(self.image_compression, write)
     }
 
     fn compress_with(

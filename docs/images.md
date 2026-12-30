@@ -33,6 +33,10 @@ Separate constructors give separate identities even for the same bytes. The borr
 
 ## Pixel buffers
 
+Call `doc.set_image_compression_level(2)?` before registering the first image to select a Flate level for the document. The default is 1. Levels 0 through 9 are supported. Level 0 stores samples without compression inside the zlib stream. The size and speed tradeoff depends on the flate2 backend. For example, with zlib-rs, level 2 can reduce the size of photographs at the cost of more encoding time.
+
+The setting applies to color samples, palette indices, opacity masks and stencils, including streamed input. Clearing the cache keeps the level fixed. Directly embedded JPEG and PNG streams retain their original compression. Page content uses its own compression setting.
+
 `Document::register_pixels` borrows 8-bit Gray, GrayAlpha, RGB, RGBA or CMYK pixels in top-to-bottom row order. Use straight alpha. During drawing, register pixels with `page.register_pixels_with_options(width, height, format, data, options)?`. Release the source after registration and reuse the `ImageId` throughout the document. `Page::draw_image` takes a rectangle in PDF coordinates. See the [three-page transparent image example](../examples/pixels.rs).
 
 For a reusable one-bit mask, call `doc.register_stencil(width, height, bits)?` or the same method on a page. Pack rows from top to bottom, most significant bit first, starting each row on a byte boundary. A one paints the current fill color and a zero leaves the background untouched. For example, `doc.register_stencil(2, 2, &[0x80, 0x40])?` paints the upper left and lower right. Change the fill color between `draw_image` calls to reuse the same mask. Unused low bits in each row are cleared before embedding and ignored for deduplication.

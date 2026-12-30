@@ -8,6 +8,7 @@ pub(super) fn write<W: Write>(
     mut packed: impl Read,
 ) -> Result<Ref> {
     let ascii = writer.ascii;
+    let level = writer.image_compression;
     let (id, ()) = writer.stream(
         |dict| {
             dict.pair(Name(b"Type"), Name(b"XObject"))
@@ -18,7 +19,7 @@ pub(super) fn write<W: Write>(
                 .pair(Name(b"ImageMask"), true);
             crate::stream_data::filters(dict, ascii, Some(Name(b"FlateDecode")));
         },
-        |out| crate::stream_data::copy(&mut packed, out, ascii, true),
+        |out| crate::stream_data::copy_with_level(&mut packed, out, ascii, Some(level)),
     )?;
     Ok(id)
 }

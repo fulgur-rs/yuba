@@ -154,14 +154,7 @@ fn unicode_symbolic_runs_match_native_codes() -> std::io::Result<()> {
 }
 
 #[test]
-#[ignore = "requires Poppler"]
-fn extract_native_symbol_repertoires() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-    let mut doc = Document::new(Vec::new())?;
-    let mut expected = Vec::new();
+fn native_symbol_repertoires_have_unique_codes() {
     for (font, count) in [
         (StandardFont::Symbol, 159),
         (StandardFont::ZapfDingbats, 188),
@@ -171,8 +164,27 @@ fn extract_native_symbol_repertoires() -> Result<(), Box<dyn std::error::Error>>
             let Some(code) = font.encode(c) else { continue };
             assert!(!seen[code as usize], "{font:?} duplicate code {code}");
             seen[code as usize] = true;
-            if c == ' ' {
-                assert_eq!(code, 32);
+        }
+        assert_eq!(font.encode(' '), Some(32));
+        assert_eq!(seen.iter().filter(|&&v| v).count(), count);
+    }
+    for (c, code) in [('∆', 0x44), ('Ω', 0x57), ('µ', 0x6d)] {
+        assert_eq!(StandardFont::Symbol.encode(c), Some(code));
+    }
+}
+
+#[test]
+#[ignore = "requires Poppler"]
+fn extract_native_symbol_repertoires() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut doc = Document::new(Vec::new())?;
+    let mut expected = Vec::new();
+    for font in [StandardFont::Symbol, StandardFont::ZapfDingbats] {
+        for c in char::MIN..=char::MAX {
+            if c == ' ' || font.encode(c).is_none() {
                 continue;
             }
             let mut page = doc.start_page(100., 100.)?;
@@ -180,7 +192,6 @@ fn extract_native_symbol_repertoires() -> Result<(), Box<dyn std::error::Error>>
             page.finish()?;
             expected.push(c.to_string());
         }
-        assert_eq!(seen.iter().filter(|&&v| v).count(), count);
     }
     let mut child = Command::new("pdftotext")
         .args(["-raw", "-", "-"])

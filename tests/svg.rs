@@ -46,9 +46,7 @@ fn vector_paint_and_group_opacity() -> Result<(), Box<dyn std::error::Error>> {
         5,
     )
 }
-#[test]
-#[ignore = "requires Ghostscript and Poppler"]
-fn pattern_dashes_and_alpha_gradient() -> Result<(), Box<dyn std::error::Error>> {
+fn pattern_and_mask_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = usvg::Tree::from_str(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
  <defs>
@@ -67,10 +65,25 @@ fn pattern_dashes_and_alpha_gradient() -> Result<(), Box<dyn std::error::Error>>
     let mut page = doc.start_page(100., 100.)?;
     page.draw_svg(&tree, PageBox::new(0., 0., 100., 100.), &Options::default())?;
     page.finish()?;
-    let bytes = doc.finish()?;
-    assert!(!String::from_utf8_lossy(&bytes).contains("/Subtype /Image"));
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn pattern_and_alpha_gradient_use_vector_masks() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = pattern_and_mask_pdf()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/ShadingType 2"));
+    assert!(text.contains("/S /Luminosity"));
+    assert!(!text.contains("/Subtype /Image"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn pattern_dashes_and_alpha_gradient() -> Result<(), Box<dyn std::error::Error>> {
     common::check_pixels(
-        bytes,
+        pattern_and_mask_pdf()?,
         100,
         100,
         &[
@@ -246,9 +259,7 @@ fn japanese_svg_text() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Ghostscript and Poppler"]
-fn intersect_referenced_clips_and_masks() -> Result<(), Box<dyn std::error::Error>> {
+fn nested_masks_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = usvg::Tree::from_str(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
  <defs>
@@ -265,8 +276,23 @@ fn intersect_referenced_clips_and_masks() -> Result<(), Box<dyn std::error::Erro
     let mut page = doc.start_page(100., 100.)?;
     page.draw_svg(&tree, PageBox::new(0., 0., 100., 100.), &Options::default())?;
     page.finish()?;
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn nested_clips_and_masks_keep_each_mask_type() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = nested_masks_pdf()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.matches("/S /Alpha").count(), 3);
+    assert_eq!(text.matches("/S /Luminosity").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn intersect_referenced_clips_and_masks() -> Result<(), Box<dyn std::error::Error>> {
     common::check_pixels(
-        doc.finish()?,
+        nested_masks_pdf()?,
         100,
         100,
         &[
@@ -398,9 +424,7 @@ fn filter_is_local_and_respects_dimensions() -> Result<(), Box<dyn std::error::E
     )
 }
 
-#[test]
-#[ignore = "requires Ghostscript and Poppler"]
-fn embedded_png_is_upright_and_shared() -> Result<(), Box<dyn std::error::Error>> {
+fn embedded_png_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = usvg::Tree::from_str(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="40">
  <image width="20" height="40" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=="/>
@@ -418,8 +442,20 @@ fn embedded_png_is_upright_and_shared() -> Result<(), Box<dyn std::error::Error>
     }
     page.finish()?;
     assert_eq!(doc.stats().images, 1);
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn repeated_svg_images_share_one_resource() -> Result<(), Box<dyn std::error::Error>> {
+    embedded_png_pdf()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn embedded_png_is_upright_and_shared() -> Result<(), Box<dyn std::error::Error>> {
     common::check_pixels(
-        doc.finish()?,
+        embedded_png_pdf()?,
         40,
         40,
         &[(10, 4, [255, 0, 0]), (30, 35, [0, 0, 255])],
@@ -582,9 +618,7 @@ fn svg_decoration_survives_an_unpainted_span() -> Result<(), Box<dyn std::error:
     })
 }
 
-#[test]
-#[ignore = "requires Ghostscript and Poppler"]
-fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Error>> {
+fn miter_clip_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = usvg::Tree::from_str(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="140" height="100">
         <defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>
@@ -599,10 +633,25 @@ fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Er
     let mut page = doc.start_page(140., 100.)?;
     page.draw_svg(&tree, PageBox::new(0., 0., 140., 100.), &Options::default())?;
     page.finish()?;
-    let bytes = doc.finish()?;
-    assert!(!String::from_utf8_lossy(&bytes).contains("/Subtype /Image"));
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn miter_clip_expands_strokes_into_vector_fills() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = miter_clip_pdf()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("/Subtype /Image"));
+    assert!(!text.lines().any(|line| line == "S"));
+    assert!(text.lines().filter(|line| *line == "f").count() >= 3);
+    assert!(text.contains("/ShadingType 2"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Error>> {
     common::check_pixels(
-        bytes,
+        miter_clip_pdf()?,
         140,
         100,
         &[
@@ -619,9 +668,7 @@ fn miter_clip_keeps_the_tip_and_dash_gaps() -> Result<(), Box<dyn std::error::Er
     )
 }
 
-#[test]
-#[ignore = "requires Ghostscript and Poppler"]
-fn solid_paths_combine_only_opaque_fill_first_paints() -> Result<(), Box<dyn std::error::Error>> {
+fn solid_paths_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = usvg::Tree::from_str(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="150" height="50">
         <g fill="lime" stroke="red" stroke-width="10">
@@ -635,12 +682,24 @@ fn solid_paths_combine_only_opaque_fill_first_paints() -> Result<(), Box<dyn std
     let mut page = doc.start_page(150., 50.)?;
     page.draw_svg(&tree, PageBox::new(0., 0., 150., 50.), &Options::default())?;
     page.finish()?;
-    let bytes = doc.finish()?;
+    Ok(doc.finish()?)
+}
+
+#[test]
+fn only_opaque_fill_first_paths_use_a_combined_operator() -> Result<(), Box<dyn std::error::Error>>
+{
+    let bytes = solid_paths_pdf()?;
     let text = String::from_utf8_lossy(&bytes);
     assert_eq!(text.lines().filter(|s| *s == "B*").count(), 1);
     assert_eq!(text.lines().filter(|s| *s == "S").count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Ghostscript and Poppler"]
+fn solid_paths_combine_only_opaque_fill_first_paints() -> Result<(), Box<dyn std::error::Error>> {
     common::check_pixels(
-        bytes,
+        solid_paths_pdf()?,
         150,
         50,
         &[
@@ -982,5 +1041,72 @@ fn svg_interior_stops_extend_both_ends_and_skip_rounded_opaque_mask()
     assert!(pdf.contains("/Bounds [0.25 0.75]"));
     assert!(!pdf.contains("/SMask"));
     assert_eq!(pdf.matches("/ShadingType 2").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn svg_blend_modes_map_to_pdf_names() -> Result<(), Box<dyn std::error::Error>> {
+    for (css, pdf) in [
+        ("multiply", "Multiply"),
+        ("screen", "Screen"),
+        ("overlay", "Overlay"),
+        ("darken", "Darken"),
+        ("lighten", "Lighten"),
+        ("color-dodge", "ColorDodge"),
+        ("color-burn", "ColorBurn"),
+        ("hard-light", "HardLight"),
+        ("soft-light", "SoftLight"),
+        ("difference", "Difference"),
+        ("exclusion", "Exclusion"),
+        ("hue", "Hue"),
+        ("saturation", "Saturation"),
+        ("color", "Color"),
+        ("luminosity", "Luminosity"),
+    ] {
+        let tree = usvg::Tree::from_str(
+            &format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+            <rect width="20" height="20" style="mix-blend-mode:{css}"/></svg>"#
+            ),
+            &usvg::Options::default(),
+        )?;
+        let mut doc = Document::new(Vec::new())?;
+        let mut page = doc.start_page(20., 20.)?;
+        page.draw_svg(&tree, PageBox::new(0., 0., 20., 20.), &Options::default())?;
+        page.finish()?;
+        let bytes = doc.finish()?;
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!("/BM /{pdf}\n")),
+            "{css}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gradient_strokes_preserve_caps_and_joins() -> Result<(), Box<dyn std::error::Error>> {
+    let tree = usvg::Tree::from_str(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs>
+        <radialGradient id="r" spreadMethod="repeat"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient>
+        <linearGradient id="g" spreadMethod="reflect"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        </defs>
+        <g fill="none" stroke-width="4">
+        <path d="M10 10L30 30L50 10" stroke="url(#r)" stroke-linejoin="round" stroke-linecap="square"/>
+        <path d="M10 60L30 80L50 60" stroke="url(#g)" stroke-linejoin="bevel" stroke-linecap="round"/>
+        </g></svg>"##,
+        &usvg::Options::default(),
+    )?;
+    let mut doc = Document::new(Vec::new())?;
+    let mut page = doc.start_page(100., 100.)?;
+    page.draw_svg(&tree, PageBox::new(0., 0., 100., 100.), &Options::default())?;
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for op in ["1 J", "2 J", "1 j", "2 j"] {
+        assert!(text.lines().any(|line| line == op), "{op}");
+    }
+    assert_eq!(text.matches(" SCN").count(), 2);
+    assert_eq!(text.lines().filter(|line| *line == "S").count(), 2);
     Ok(())
 }

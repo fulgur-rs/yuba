@@ -2552,6 +2552,28 @@ fn instance_profile_rejects_incompatible_channels() -> std::io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn page_image_handle_reuses_one_embedding_at_any_cache_limit() -> std::io::Result<()> {
+    let image = Image::from_encoded(Arc::from(RGB_JPEG), Default::default())?;
+    for limit in [None, Some(1), Some(0)] {
+        let mut doc = Document::new(Vec::new())?;
+        doc.set_image_cache_limit(limit);
+        let mut page = doc.start_page(100., 10.)?;
+        let id = page.register_image_ref(&image, false)?;
+        for i in 0..10 {
+            let x = i as f32 * 10.;
+            page.draw_image(id, PageBox::new(x, 0., x + 10., 10.))?;
+        }
+        page.finish()?;
+        assert_eq!(doc.stats().images, 1);
+        let pdf = doc.finish()?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Subtype /Image").count(), 1);
+        assert_eq!(text.matches(" Do").count(), 10);
+    }
+    Ok(())
+}
+
 fn placed_instance_pdf() -> std::io::Result<Vec<u8>> {
     let image = Image::from_pixels(1, 1, PixelFormat::Rgba, Arc::from([255, 0, 0, 128]))?;
     let mut doc = Document::new(Vec::new())?;

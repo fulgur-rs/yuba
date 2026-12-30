@@ -4,7 +4,7 @@
 
 ## Reusable images
 
-When your application already owns an image, keep it as a `yuba::Image` and pass it to each page. Cloning an image shares its bytes and identity. In one document, repeated placements of the same instance with the same effective interpolation reuse one PDF image object. A hit needs no decoding or scan of the source bytes.
+When your application already owns an image, keep it as a `yuba::Image` and pass it to each page. Cloning an image shares its bytes and identity. With the default cache, repeated placements of the same instance with the same effective interpolation reuse one PDF image object. A hit needs no decoding or scan of the source bytes.
 
 ```rust
 use std::sync::Arc;
@@ -27,7 +27,7 @@ Use `Image::from_encoded(bytes, limits)?` for JPEG, PNG, GIF or WebP in an `Arc<
 
 `image.with_profile(icc)?` creates a new identity sharing the source. The ICC override takes precedence over an embedded profile and then the document default. Each document validates and deduplicates profiles by content. Assigning a profile preserves the source bytes and performs no ICC transform. An RGB override selects RGB decoding for [CMYK and YCCK JPEGs](#encoded-images).
 
-The last argument of `draw_image_ref` selects interpolation for color and alpha. PDF/A always disables it. For rotation or reflection, call `doc.register_image_ref(&logo, true)?` before starting the page and pass the returned `ImageId` to `page.draw_image_oriented`. Placement and orientation have no effect on reuse.
+The last argument of `draw_image_ref` selects interpolation for color and alpha. PDF/A always disables it. With `doc.set_image_cache_limit(Some(0))`, each `draw_image_ref` call embeds the image again. To reuse one embedding, call `page.register_image_ref(&logo, true)?` once and pass the returned `ImageId` to `page.draw_image` or `page.draw_image_oriented` for each placement. Placement and orientation have no effect on reuse.
 
 Separate constructors give separate identities even for the same bytes. The borrowed registration methods below deduplicate by content and have their own keys. Both kinds of key count toward the [same cache limit](#image-reuse-and-memory). A cleared, evicted or disabled entry requires a new registration on the next draw.
 

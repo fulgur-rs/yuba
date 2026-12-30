@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.3...yuba-v0.1.4) - 2026-12-30
+
+### Other
+
+- Allow documents to select the Flate level for image samples
+- Merge pull request #167 from fulgur-rs/feat/shared-encoded-image
+- Share encoded image buffers without copying Arc<Vec<u8>>
+- Expose image registration on Page for repeated placements
+- Show how to get started with Yuba from crates.io
+- Propagate final flush errors in the streaming guide
+
 ## [0.1.3](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.2...yuba-v0.1.3) - 2026-12-28
 
 ### Other

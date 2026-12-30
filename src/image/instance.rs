@@ -167,11 +167,22 @@ impl<W: Write> Document<W> {
 }
 
 impl<W: Write> Page<'_, W> {
-    /// Draw an image in PDF coordinates, registering it on first use.
+    /// Register an image while drawing a page, as in [Document::register_image_ref].
+    /// The returned handle remains valid throughout this document, even if
+    /// the image cache is disabled or cleared.
+    pub fn register_image_ref(&mut self, image: &Image, interpolate: bool) -> Result<ImageId> {
+        self.doc.register_image_ref(image, interpolate)
+    }
+
+    /// Draw an image in PDF coordinates, registering it on a cache miss.
+    ///
+    /// With `set_image_cache_limit(Some(0))`, each call embeds the image again.
+    /// For repeated placements, call [Self::register_image_ref] once and pass
+    /// the returned handle to [Self::draw_image] for each placement.
     ///
     /// Changing the rectangle does not change the image identity. Interpolation
     /// applies to both color and alpha. For rotations and reflections, use
-    /// [Document::register_image_ref] and [Self::draw_image_oriented].
+    /// [Self::register_image_ref] and [Self::draw_image_oriented].
     ///
     /// ```
     /// use std::sync::Arc;
@@ -195,7 +206,7 @@ impl<W: Write> Page<'_, W> {
         interpolate: bool,
     ) -> Result<()> {
         let matrix = Self::image_matrix(bounds, ImageOrientation::NoTransforms)?;
-        let id = self.doc.register_image_ref(image, interpolate)?;
+        let id = self.register_image_ref(image, interpolate)?;
         self.paint_image(id.reference, matrix)
     }
 }

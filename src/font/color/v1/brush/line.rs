@@ -150,3 +150,91 @@ pub(super) fn prepare(
     }
     Ok(Some(lo..hi))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GradientSpread::{Pad, Reflect, Repeat};
+
+    fn stop(offset: f32, red: u8) -> Stop {
+        Stop {
+            offset,
+            rgb: [red, 0, 0],
+            alpha: 1.,
+        }
+    }
+
+    fn colors(stops: &[Stop]) -> Vec<(f32, u8)> {
+        stops.iter().map(|s| (s.offset, s.rgb[0])).collect()
+    }
+
+    #[test]
+    fn padding_keeps_both_sides_of_a_hard_edge() -> Result<()> {
+        let mut stops = vec![stop(0., 10), stop(0., 20)];
+        assert!(prepare(&mut stops, Pad, None, &mut 1).is_err());
+        let mut left = 2;
+        assert_eq!(prepare(&mut stops, Pad, None, &mut left)?, Some(-1.0..1.0));
+        assert_eq!(left, 0);
+        assert_eq!(colors(&stops), [(0., 10), (0.5, 10), (0.5, 20), (1., 20)]);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_clips_to_inward_colors_at_discontinuities() -> Result<()> {
+        let mut stops = vec![stop(1., 30), stop(0., 10), stop(0., 20), stop(1., 40)];
+        assert_eq!(
+            prepare(&mut stops, Pad, Some([-1., 1.]), &mut 0)?,
+            Some(0.0..1.0)
+        );
+        assert_eq!(colors(&stops), [(0., 20), (1., 30)]);
+        Ok(())
+    }
+
+    #[test]
+    fn clockwise_sweep_pads_only_the_missing_endpoints() -> Result<()> {
+        let mut stops = vec![stop(0., 10), stop(1., 20)];
+        let mut left = 2;
+        prepare(&mut stops, Pad, Some([0.5, -0.5]), &mut left)?;
+        assert_eq!(left, 0);
+        assert_eq!(colors(&stops), [(0., 20), (0.25, 20), (0.75, 10), (1., 10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_boundary_interpolates_in_premultiplied_linear_light() -> Result<()> {
+        let mut stops = vec![
+            stop(-1., 0),
+            stop(1., 255),
+            Stop {
+                alpha: 0.,
+                ..stop(3., 0)
+            },
+        ];
+        prepare(&mut stops, Pad, Some([-1., 0.]), &mut 0)?;
+        assert_eq!(colors(&stops), [(0., 188), (0.5, 255), (1., 255)]);
+        assert_eq!(stops[2].alpha, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn reversed_period_discards_outer_colors_and_mirrors_offsets() -> Result<()> {
+        for spread in [Repeat, Reflect] {
+            let mut stops = vec![
+                stop(0., 1),
+                stop(0., 2),
+                stop(0.25, 3),
+                stop(1., 4),
+                stop(1., 5),
+            ];
+            assert_eq!(
+                prepare(&mut stops, spread, Some([1., 0.]), &mut 0)?,
+                Some(0.5..1.0)
+            );
+            assert_eq!(colors(&stops), [(0., 4), (0.75, 3), (1., 2)]);
+            assert_eq!(prepare(&mut stops, spread, Some([0., 0.]), &mut 0)?, None);
+            let mut coincident = vec![stop(1., 1), stop(1., 2)];
+            assert_eq!(prepare(&mut coincident, spread, None, &mut 0)?, None);
+        }
+        Ok(())
+    }
+}

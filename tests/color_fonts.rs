@@ -1514,3 +1514,97 @@ fn bitmap_space_in_trimmed_unicode_cmap_needs_no_strike() -> Test {
     doc.finish()?;
     Ok(())
 }
+
+#[test]
+fn mixed_outline_passes_paint_color_only_when_requested() -> Test {
+    use yuba::geom::{Stroke, Transform};
+    for expanded in [false, true] {
+        for paint in [false, true] {
+            let mut doc = Document::new(Vec::new())?;
+            let id = doc.register_font(font(u16::MAX), 0, &[])?;
+            let mut page = doc.start_page(200., 100.)?;
+            let glyphs = [
+                GLYPH,
+                Glyph {
+                    id: 2,
+                    x: 100.,
+                    ..GLYPH
+                },
+            ];
+            if expanded {
+                page.fill_expanded_glyph_strokes(
+                    id,
+                    80.,
+                    glyphs,
+                    &Stroke::default(),
+                    Transform::identity(),
+                    paint,
+                )?;
+            } else {
+                page.stroke_mixed_glyph_outlines(
+                    id,
+                    80.,
+                    glyphs,
+                    &yuba::paint::Stroke::default(),
+                    paint,
+                )?;
+            }
+            assert_eq!(page.content().state_nesting_depth(), 0);
+            page.finish()?;
+            assert_eq!(doc.stats().glyphs, 0);
+            // Unused color forms may still contain Do. Inspect only the page.
+            let mut pdf = flpdf::Pdf::open_with_options(
+                std::io::Cursor::new(doc.finish()?),
+                flpdf::PdfOpenOptions {
+                    repair: false,
+                    ..Default::default()
+                },
+            )?;
+            let pages = flpdf::PageDocumentHelper::new(&mut pdf).get_all_pages()?;
+            let mut ops = Vec::new();
+            for stream in pages[0].get_page_contents()? {
+                let bytes = stream.get_stream_data(flpdf::DecodeLevel::Generalized)?;
+                flpdf::parse_content_operations(&bytes, |_, op| {
+                    if matches!(op, b"Do" | b"f" | b"S") {
+                        ops.push(op.to_vec());
+                    }
+                    Ok(flpdf::ParseControl::Continue)
+                })?;
+            }
+            let mut expected = Vec::new();
+            if paint {
+                expected.push(b"Do".as_slice());
+            }
+            expected.push(if expanded { b"f" } else { b"S" });
+            assert_eq!(ops, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn solid_strokes_distinguish_base_outlines_from_selectable_text() -> Test {
+    let mut doc = Document::new(Vec::new())?;
+    let id = doc.register_font(fixture(vec![]), 0, &[])?;
+    let mut page = doc.start_page(200., 100.)?;
+    let stroke = yuba::paint::Stroke::default();
+    assert!(page.draw_glyph_outlines(id, f32::NAN, [GLYPH]).is_err());
+    page.stroke_glyph_outlines(id, 40., [Glyph { id: 0, ..GLYPH }, GLYPH], &stroke)?;
+    for (x, fill) in [(60., false), (120., true)] {
+        page.stroke_clustered_glyphs_with(
+            id,
+            40.,
+            [(0, Glyph { x, ..GLYPH })].into_iter(),
+            yuba::WritingMode::Horizontal,
+            &stroke,
+            fill,
+        )?;
+    }
+    page.finish()?;
+    let bytes = doc.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(text.lines().filter(|line| *line == "S").count(), 1);
+    assert_eq!(text.matches(" Tj").count(), 2);
+    assert!(text.contains("1 Tr") && text.contains("2 Tr"));
+    Ok(())
+}

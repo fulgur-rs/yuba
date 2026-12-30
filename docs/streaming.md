@@ -7,11 +7,13 @@
 This example writes 100 pages to standard output. It flushes the first page immediately so the receiver can start reading bytes while Yuba generates the remaining pages.
 
 ```rust
+use std::io::Write;
+
 fn main() -> std::io::Result<()> {
     render(std::io::stdout().lock())
 }
 
-fn render(out: impl std::io::Write) -> std::io::Result<()> {
+fn render(out: impl Write) -> std::io::Result<()> {
     let mut doc = yuba::Document::new(out)?;
     for n in 1..=100 {
         let mut page = doc.start_page(600., 800.)?;
@@ -21,14 +23,13 @@ fn render(out: impl std::io::Write) -> std::io::Result<()> {
             doc.flush()?;
         }
     }
-    doc.finish()?;
-    Ok(())
+    doc.finish()?.flush()
 }
 ```
 
 `Document::new` defaults to PDF 1.7. Use `Document::with_version(out, PdfVersion::V2_0)?` to select PDF 1.4 through 1.7 or 2.0. For conformance checks, call `Targets::pdf_version()` to determine the output version in advance.
 
-`Page::finish` writes the page content to the output. Call `Document::flush` to flush the underlying writer and `Document::finish` to complete the PDF. Discard the output if a write fails. Yuba does not produce linearized PDFs for viewing before the download finishes.
+`Page::finish` writes the page content to the output. Call `Document::flush` to flush the underlying writer during generation. `Document::finish` completes the PDF and returns the writer. Flush it to catch any buffered output errors. Discard the output if a write or flush fails. Yuba does not produce linearized PDFs for viewing before the download finishes.
 
 Yuba builds each font subset and ToUnicode map in memory. Large uncompressed streams are written in chunks from those buffers, avoiding a second full copy for the PDF object. This also applies to ASCII output.
 
@@ -51,7 +52,9 @@ For long documents, you can [release embedded fonts](text.md#releasing-fonts-bet
 Use `Document::reserve` when the page is ready before its content or a resource is available. Pass the reference to `write_stream` once the reader is ready. For example, this function accepts a reader of uncompressed PDF drawing commands and a non-seekable destination.
 
 ```rust
-fn page(input: impl std::io::Read, output: impl std::io::Write) -> std::io::Result<()> {
+use std::io::Write;
+
+fn page(input: impl std::io::Read, output: impl Write) -> std::io::Result<()> {
     let mut doc = yuba::Document::new(output)?;
     let body = doc.reserve()?;
     doc.write_page(|page| {
@@ -59,8 +62,7 @@ fn page(input: impl std::io::Read, output: impl std::io::Write) -> std::io::Resu
             .contents(body).resources();
     })?;
     doc.write_stream(body, true, |_| {}, input)?;
-    doc.finish()?;
-    Ok(())
+    doc.finish()?.flush()
 }
 ```
 

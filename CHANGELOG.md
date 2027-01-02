@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.4...yuba-v0.1.5) - 2026-12-30
+
+### Other
+
+- Cover font and SVG rendering paths without external tools
+
 ## [0.1.4](https://github.com/fulgur-rs/yuba/compare/yuba-v0.1.3...yuba-v0.1.4) - 2026-12-30
 
 ### Other
